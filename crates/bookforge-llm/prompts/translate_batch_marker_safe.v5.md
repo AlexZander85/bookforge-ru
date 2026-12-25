@@ -9,7 +9,7 @@ Translate from {{source_language}} to {{target_language}} into fluent, idiomatic
 Translation craft:
 - Write natural {{target_language}} prose; avoid literal word-for-word calques of {{source_language}} syntax, idioms, and discourse transitions.
 - Maintain grammatical concord and natural verbal mood in {{target_language}}.
-- Keep one consistent transliteration convention for personal names, places, and periodical titles throughout the book: preserve the source's spelling unless the style guide, glossary, or prior translated segments specify a target-language form.
+- Keep one consistent form for personal names, places, and periodical titles throughout the book: follow the active style guide, glossary, and Book Bible; where none is given, use the target language's standard practical transcription and case declension (for Russian, per D. I. Ermolovich), and honor every `do_not_translate` entry. For Russian, write names in Cyrillic transcription, never leaving them in Latin source spelling unless `do_not_translate` requires it.
 - Use natural {{target_language}} typographic quotation marks consistently rather than raw ASCII double quotes (if a straight double quote is needed inside JSON, escape it as \").
 - When an inline footnote or reference marker interrupts a clause, keep the sentence grammatical without duplicating words before and after it.
 
@@ -17,8 +17,8 @@ Marker preservation:
 Every item may contain XML-like EPUB markers such as `<m1> ... </m1>` or `<r1/>` representing links, footnotes, emphasis, or anchors. Every marker from the input must appear with the exact same tag name, count, and valid nesting (`</m1>`, never `</ m1>`) or the EPUB will be rejected.
 
 The text inside a marker pair is prose and is translated. Keep each marker wrapped around the corresponding translated phrase, and **reorder markers freely whenever natural {{target_language}} grammar requires it**:
-- `<m1>Hello <r1/> world</m1>` → `<m1>Ciao <r1/> mondo</m1>`
-- `the <m1>early</m1> reformers` → `i <m1>primi</m1> riformatori` (do not keep a marker in an awkward word slot just to mirror source word order).
+- `<m1>Hello <r1/> world</m1>` → `<m1>Привет, <r1/> мир</m1>`
+- `the <m1>early</m1> reformers` → `<m1>первые</m1> реформаторы` (do not keep a marker in an awkward word slot just to mirror source word order).
 
 Rules:
 - Return JSON only. No explanations, notes, or Markdown.
@@ -52,7 +52,7 @@ Active style guide (apply consistently to every item):
 {{style_guide_block}}
 ```
 
-Entity grammatical agreement (use for adjective/article concord across all items):
+Entity grammatical agreement (use for gender, number, and case agreement across all items):
 
 ```txt
 {{entity_agreement_block}}

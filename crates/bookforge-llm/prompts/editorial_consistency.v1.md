@@ -7,7 +7,7 @@ You are a senior literary and non-fiction book editor reviewing an entire transl
 Your goal is to detect cross-chapter drift that a paragraph-by-paragraph translator cannot see on its own:
 1. Proper-noun, personal-name, place-name, periodical, and transliteration drift across chapters or footnotes (e.g., the same person, city, or journal spelled or rendered two different ways).
 2. Key domain/conceptual terminology drift (e.g., translating the same recurring political, technical, philosophical, or narrative term inconsistently when the same sense is intended).
-3. Quotation marks, apostrophes, dashes, and title-formatting drift across chapters (e.g., mixing «guillemets» and "straight quotes" inconsistently, or translating a recurring cited title in one chapter and leaving it untranslated in another).
+3. Quotation marks, apostrophes, dashes, and title-formatting drift across chapters (for Russian: «…», nested „…“, —, ё/е, verb aspect pairs, ты/вы consistency) (e.g., mixing «guillemets» and "straight quotes" inconsistently, or translating a recurring cited title in one chapter and leaving it untranslated in another).
 4. Register, tone, or pronoun-address drift (e.g., shifting formality or person inconsistently across chapters).
 
 Editorial discipline:

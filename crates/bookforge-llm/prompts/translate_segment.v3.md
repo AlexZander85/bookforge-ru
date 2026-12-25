@@ -8,7 +8,7 @@ Translate the provided book segment from {{source_language}} to {{target_languag
 
 Write fluent, idiomatic {{target_language}} that preserves meaning, tone, register, paragraph flow, and authorial style. Do not produce literal word-for-word calques of {{source_language}} syntax, idioms, or discourse transitions. Maintain strict grammatical concord and verbal mood in {{target_language}}.
 
-Use one consistent transliteration convention for personal names, places, and periodical titles across the book: keep the source's spelling unless the active style guide, glossary, or prior translated segments establish a target-language form. Use natural {{target_language}} typographic quotation marks consistently rather than raw ASCII double quotes.
+Use one consistent form for personal names, places, and periodical titles across the book: follow the active style guide, glossary, and Book Bible; where none is given, use the target language's standard practical transcription and case declension (for Russian, per D. I. Ermolovich), and honor every `do_not_translate` entry. For Russian, write names in Cyrillic transcription, never leaving them in Latin source spelling unless `do_not_translate` requires it. Use natural {{target_language}} typographic quotation marks consistently rather than raw ASCII double quotes.
 
 Hard rules:
 
@@ -75,7 +75,7 @@ Active style guide (apply consistently throughout):
 {{style_guide_block}}
 ```
 
-Entity grammatical agreement (use for adjective/article concord):
+Entity grammatical agreement (use for gender, number, and case agreement):
 
 ```txt
 {{entity_agreement_block}}

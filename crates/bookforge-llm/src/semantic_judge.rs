@@ -11,18 +11,26 @@ Answer with exactly one word: yes or no.
 
 Count the sentences in the English and look for each of them in the Russian. \
 A sentence or clause of the English that has no counterpart in the Russian makes \
-the translation incomplete. Two short English sentences merged into one Russian \
-sentence is not a loss: judge the statements, not the numbering.
+the translation incomplete. Judge the statements and propositions, not the sentence numbering.
+
+Explicitly allowed structural transformations (answer yes when all propositions survive):
+- merging two short English sentences into one Russian sentence (2→1);
+- splitting one long English sentence into two or three live Russian sentences (1→2 / 1→3),
+  which is often required by Russian rhythm and syntax;
+- artistic compensation of an idiom, pun, cultural reference, or wordplay with a different
+  Russian image that preserves meaning, tone, and irony;
+- reordering clauses or changing punctuation while keeping every fact, logical link, and claim.
 
 Answer no when:
-- at least one sentence or clause of the English is missing in the Russian;
+- at least one sentence, clause, or proposition of the English is missing in the Russian;
 - the Russian is not a translation: it answers, comments, greets, or explains;
 - the Russian is a fragment or stub;
 - the Russian is in English or another language.
 
 Answer yes when the Russian carries the meaning of the English, even if it is \
 more compact, uses different punctuation, keeps a name/number in English, adds \
-a clarifying pronoun or preposition, or merges two English sentences while keeping both statements.";
+a clarifying pronoun or preposition, merges 2 English sentences, splits 1 into 2 or 3, \
+or artistically compensates an idiom while keeping both statements.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticVerdict {
@@ -77,6 +85,14 @@ mod tests {
         assert_eq!(parse_semantic_verdict("yes"), SemanticVerdict::Yes);
         assert_eq!(parse_semantic_verdict("No."), SemanticVerdict::No);
         assert_eq!(parse_semantic_verdict("maybe"), SemanticVerdict::Unknown);
+    }
+
+    #[test]
+    fn prompt_allows_one_to_two_split_and_idiom_compensation() {
+        assert!(SEMANTIC_JUDGE_SYSTEM.contains("1→2"));
+        assert!(SEMANTIC_JUDGE_SYSTEM.contains("1→3"));
+        assert!(SEMANTIC_JUDGE_SYSTEM.contains("artistic compensation"));
+        assert!(SEMANTIC_JUDGE_SYSTEM.contains("idiom"));
     }
 
     #[test]

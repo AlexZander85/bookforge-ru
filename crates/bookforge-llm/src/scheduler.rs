@@ -117,6 +117,7 @@ impl EngineRuntimeSettings {
 pub struct StyleRunConfig {
     pub rendered_block: String,
     pub fingerprint: String,
+    pub genre: Option<bookforge_core::style::BookGenre>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -953,9 +954,21 @@ fn render_qa_prompt(
     .raw("source_text", &segment.source.text)
     .raw("translation_text", translation.joined_text());
 
-    template
+    let mut rendered = template
         .render(&vars)
-        .map_err(|err| LlmError::Provider(format!("QA prompt render failed: {err}")))
+        .map_err(|err| LlmError::Provider(format!("QA prompt render failed: {err}")))?;
+    let style_hint = config
+        .style
+        .as_ref()
+        .map(|s| s.rendered_block.as_str())
+        .unwrap_or("");
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
+        &mut rendered.system,
+        &config.target_language,
+        style_hint,
+        config.style.as_ref().and_then(|s| s.genre),
+    );
+    Ok(rendered)
 }
 
 /// Carried across one segment's attempts: every billed response's usage, the
@@ -1423,10 +1436,11 @@ pub(crate) fn render_prompt(
         .as_ref()
         .map(|s| s.rendered_block.as_str())
         .unwrap_or("");
-    crate::ru_prompts::inject_ru_system_addendum(
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
         &mut rendered.system,
         &config.target_language,
         style_hint,
+        config.style.as_ref().and_then(|s| s.genre),
     );
     Ok(rendered)
 }
@@ -3846,5 +3860,50 @@ mod tests {
             translations[0].blocks[0].text.contains("<m1>"),
             "both preserved marker opens must survive identity translation"
         );
+    }
+
+    #[test]
+    fn ru_prompts_inject_contract_in_plain_marker_safe_and_qa() {
+        let seg = segment(
+            "seg_ru",
+            0,
+            vec![("b0", "Dr. Arton stepped out in New Haven.")],
+        );
+        let mut ru = config();
+        ru.target_language = "Russian".to_string();
+        ru.style = Some(crate::StyleRunConfig {
+            rendered_block: "=== Active style guide ===\nGenre: sci_fi.".to_string(),
+            fingerprint: "ru".to_string(),
+            genre: Some(crate::ru_prompts::BookGenre::SciFi),
+        });
+        for (template, mode) in [
+            (&PromptLibrary::global().plain, TranslationMode::Plain),
+            (
+                &PromptLibrary::global().marker_safe,
+                TranslationMode::MarkerSafe,
+            ),
+            (
+                &PromptLibrary::global().run_preserving,
+                TranslationMode::RunPreserving,
+            ),
+        ] {
+            let rendered = render_prompt(template, &seg, &ru, mode, &[]).expect("renders");
+            assert!(
+                rendered
+                    .system
+                    .contains("[RU LITERARY & EDITORIAL CONTRACT]")
+            );
+            assert!(rendered.system.contains("Ермоловичу"));
+            assert!(rendered.system.contains("GENRE: FICTION"));
+            assert!(!rendered.system.contains("default to source spelling"));
+        }
+        let translation = translation_for(
+            &seg,
+            "Доктор Артон вышел в Нью-Хейвене.",
+            SegmentStatus::Succeeded,
+        );
+        let qa = render_qa_prompt(&PromptLibrary::global().qa, &seg, &translation, &ru)
+            .expect("qa renders");
+        assert!(qa.system.contains("[RU LITERARY & EDITORIAL CONTRACT]"));
     }
 }

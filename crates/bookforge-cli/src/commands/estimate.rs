@@ -3,7 +3,7 @@ use bookforge_core::config::{
     ContextScope, DoubleCheckMode, ProviderPreset, ReasoningMode, SegmentationConfig,
     TranslationProfile,
 };
-use bookforge_core::entity::{merge_scope_entities, render_entity_agreement_block};
+use bookforge_core::entity::merge_scope_entities;
 use bookforge_core::glossary::{GlossaryFormat, merge_scope_terms, select_glossary_for_segments};
 use bookforge_core::providers::default_model_id;
 use bookforge_core::segment::{SEGMENT_UNIT_NAME, build_segments};
@@ -528,9 +528,11 @@ fn load_readonly_style(
     if rendered_block.is_empty() {
         return Ok(None);
     }
+    let genre = bookforge_llm::ru_prompts::genre_from_style_block(&rendered_block);
     Ok(Some(StyleRunConfig {
         rendered_block,
         fingerprint: String::new(),
+        genre,
     }))
 }
 
@@ -588,7 +590,8 @@ fn load_readonly_entities(
         })
         .collect();
     let merged = merge_scope_entities(&filtered);
-    let rendered_block = render_entity_agreement_block(&merged);
+    let rendered_block =
+        bookforge_core::entity::render_entity_agreement_block_for_target(&merged, target_language);
     if rendered_block.is_empty() {
         return Ok(None);
     }

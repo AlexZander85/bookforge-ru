@@ -612,10 +612,20 @@ where
     )
     .json_compact("items_json", &items);
 
-    let rendered = library
+    let mut rendered = library
         .double_check_batch
         .render(&vars)
         .map_err(|e| LlmError::Provider(e.to_string()))?;
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
+        &mut rendered.system,
+        &config.target_language,
+        config
+            .style
+            .as_ref()
+            .map(|s| s.rendered_block.as_str())
+            .unwrap_or(""),
+        config.style.as_ref().and_then(|s| s.genre),
+    );
 
     wait_for_double_check_pause(config, "double-check audit").await?;
     let (runtime_config_revision, provider_max_attempts) = config.request_runtime_metadata();
@@ -767,10 +777,20 @@ where
     .json_compact("items_json", &item_inputs)
     .json_compact("issues_json", &issue_inputs);
 
-    let rendered = library
+    let mut rendered = library
         .correct_batch
         .render(&vars)
         .map_err(|e| LlmError::Provider(e.to_string()))?;
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
+        &mut rendered.system,
+        &config.target_language,
+        config
+            .style
+            .as_ref()
+            .map(|s| s.rendered_block.as_str())
+            .unwrap_or(""),
+        config.style.as_ref().and_then(|s| s.genre),
+    );
 
     wait_for_double_check_pause(config, "double-check correction").await?;
     let (runtime_config_revision, provider_max_attempts) = config.request_runtime_metadata();
@@ -1897,5 +1917,52 @@ mod tests {
             "the second round should rescue the rejected first attempt"
         );
         assert_eq!(records[0].item_id, "seg:b");
+    }
+
+    #[tokio::test]
+    async fn ru_double_check_and_correct_prompts_carry_russian_contract() {
+        let provider = SequenceProvider::new(vec![
+            r#"{"items":[{"id":"seg:b","verdict":"fail","issues":[{"severity":"major","kind":"style","message":"fix","source_excerpt":null,"translation_excerpt":null,"needs_correction":true}]}]}"#.to_string(),
+            r#"{"items":[{"id":"seg:b","corrected_translation":"исправлено"}]}"#.to_string(),
+        ]);
+        let requests = provider.requests.clone();
+        let double_check = DoubleCheckConfig {
+            mode: DoubleCheckMode::Formatting,
+            model: None,
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+            reasoning_mode: None,
+            consistency_pass: true,
+            concurrency: 1,
+            batch_target_tokens: 8_000,
+            auto_correct: true,
+            correction_rounds: 1,
+        };
+        let mut config = run_config();
+        config.target_language = "Russian".to_string();
+        config.style = Some(crate::StyleRunConfig {
+            rendered_block: "=== Active style guide ===\nGenre: fiction.".to_string(),
+            fingerprint: "ru".to_string(),
+            genre: Some(crate::ru_prompts::BookGenre::Fiction),
+        });
+        run_double_check(
+            provider,
+            &[segment()],
+            &[translation()],
+            &config,
+            &double_check,
+        )
+        .await
+        .expect("ru double-check should succeed");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for request in captured.iter() {
+            assert!(
+                request
+                    .system
+                    .contains("[RU LITERARY & EDITORIAL CONTRACT]")
+            );
+        }
     }
 }

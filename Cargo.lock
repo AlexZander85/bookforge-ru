@@ -394,6 +394,7 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "anyseg",
+ "bookforge-core",
  "enmorph",
  "ensyntax",
  "flate2",

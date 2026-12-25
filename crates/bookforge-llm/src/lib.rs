@@ -63,7 +63,11 @@ pub use patch_judge::{
     parse_judge_verdict, parse_patches,
 };
 pub use prompt::{PromptLibrary, PromptTemplate, Rendered, Substitutions};
-pub use ru_prompts::{inject_ru_system_addendum, is_russian_target, russian_system_addendum};
+pub use ru_prompts::{
+    BookGenre, default_temperature_for_target, inject_ru_system_addendum,
+    inject_ru_system_addendum_for_genre, is_russian_target, russian_system_addendum,
+    russian_system_addendum_for_genre,
+};
 pub use semantic_judge::{
     SEMANTIC_JUDGE_SYSTEM, SemanticVerdict, build_semantic_judge_user, judge_pair_semantic,
     parse_semantic_verdict,

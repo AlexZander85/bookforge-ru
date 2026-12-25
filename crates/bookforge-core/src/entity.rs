@@ -27,6 +27,8 @@ pub enum EntityGender {
     Feminine,
     #[serde(rename = "n")]
     Neuter,
+    #[serde(rename = "they", alias = "nonbinary", alias = "nb", alias = "pl")]
+    PluralNonBinary,
 }
 
 impl EntityGender {
@@ -35,6 +37,7 @@ impl EntityGender {
             EntityGender::Masculine => "masculine",
             EntityGender::Feminine => "feminine",
             EntityGender::Neuter => "neuter",
+            EntityGender::PluralNonBinary => "plural non-binary",
         }
     }
 
@@ -43,7 +46,45 @@ impl EntityGender {
             EntityGender::Masculine => "m",
             EntityGender::Feminine => "f",
             EntityGender::Neuter => "n",
+            EntityGender::PluralNonBinary => "they",
         }
+    }
+
+    /// Russian past-tense example form used by the RU prompt contract.
+    pub fn ru_example(self) -> &'static str {
+        match self {
+            EntityGender::Masculine => "он (сказал)",
+            EntityGender::Feminine => "она (сказала)",
+            EntityGender::Neuter => "оно (сказало)",
+            EntityGender::PluralNonBinary => "они (сказали)",
+        }
+    }
+}
+
+/// Single gender parser shared by the Book Bible, entities, and RU prompts.
+/// Accepts canonical short/long labels, pronouns and Russian forms.
+pub fn normalize_gender(raw: &str) -> Option<EntityGender> {
+    let g = raw.trim().to_lowercase();
+    match g.as_str() {
+        "m" | "male" | "masculine" | "masc" | "he" | "он" | "м" | "муж" | "мужской" => {
+            Some(EntityGender::Masculine)
+        }
+        "f" | "female" | "feminine" | "fem" | "she" | "она" | "ж" | "жен" | "женский" => {
+            Some(EntityGender::Feminine)
+        }
+        "n" | "neuter" | "neutral" | "it" | "оно" | "ср" | "средний" => {
+            Some(EntityGender::Neuter)
+        }
+        "they"
+        | "them"
+        | "nonbinary"
+        | "non-binary"
+        | "plural"
+        | "pl"
+        | "они"
+        | "небинарный"
+        | "небинарная" => Some(EntityGender::PluralNonBinary),
+        _ => None,
     }
 }
 
@@ -103,7 +144,7 @@ pub fn render_entity_agreement_block(entities: &[Entity]) -> String {
         return String::new();
     }
     let mut out = String::from(
-        "=== Entity grammatical agreement (use this for adjective/article concord) ===\n",
+        "=== Entity grammatical agreement (use this for gender, number, and case agreement) ===\n",
     );
     for entity in entities {
         let mut line = format!("- {}", entity.target_name);
@@ -143,6 +184,63 @@ pub fn render_entity_agreement_block(entities: &[Entity]) -> String {
     }
     out.push_str("=== End ===\n");
     out
+}
+
+/// Render merged entities for Russian targets as `Имя — она (сказала)` lines,
+/// which models copy into past-tense agreement far more reliably than an
+/// abstract `feminine` label.
+pub fn render_entity_agreement_block_ru(entities: &[Entity]) -> String {
+    if entities.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "=== Согласование рода (глаголы, прилагательные, причастия, местоимения) ===\n",
+    );
+    for entity in entities {
+        let mut line = format!("- {}", entity.target_name);
+        if let Some(gender) = entity.gender_target {
+            line.push_str(&format!(" — {}", gender.ru_example()));
+        }
+        if entity.target_name != entity.source_name {
+            line.push_str(&format!(" ({})", entity.source_name));
+        }
+        if let Some(role) = entity.role.as_deref().filter(|r| !r.is_empty()) {
+            line.push_str(&format!(" [{role}]"));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        let mut note_lines = entity
+            .notes
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|note| !note.is_empty());
+        if let Some(first) = note_lines.next() {
+            out.push_str("  Заметки: ");
+            out.push_str(first);
+            out.push('\n');
+            for note in note_lines {
+                out.push_str("           ");
+                out.push_str(note);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str("=== End ===\n");
+    out
+}
+
+/// Pick the agreement block format for the target language.
+pub fn render_entity_agreement_block_for_target(
+    entities: &[Entity],
+    target_language: &str,
+) -> String {
+    if crate::language::is_russian_language(target_language) {
+        render_entity_agreement_block_ru(entities)
+    } else {
+        render_entity_agreement_block(entities)
+    }
 }
 
 fn has_note_guidance(entity: &Entity) -> bool {
@@ -402,5 +500,90 @@ mod tests {
         e.role = Some("elf-queen".to_string());
         let rendered = render_entity_agreement_block(&[e]);
         assert!(rendered.contains("[elf-queen]"));
+    }
+
+    #[test]
+    fn plural_non_binary_gender_round_trips_through_serde() {
+        let json = serde_json::to_string(&EntityGender::PluralNonBinary).unwrap();
+        assert_eq!(json, r#""they""#);
+        let parsed: EntityGender = serde_json::from_str(r#""they""#).unwrap();
+        assert_eq!(parsed, EntityGender::PluralNonBinary);
+        let alias: EntityGender = serde_json::from_str(r#""nonbinary""#).unwrap();
+        assert_eq!(alias, EntityGender::PluralNonBinary);
+        assert_eq!(EntityGender::PluralNonBinary.as_short(), "they");
+    }
+
+    #[test]
+    fn normalize_gender_accepts_all_aliases() {
+        for raw in ["m", "male", "masculine", "он", "м", "муж"] {
+            assert_eq!(
+                normalize_gender(raw),
+                Some(EntityGender::Masculine),
+                "{raw}"
+            );
+        }
+        for raw in ["f", "female", "feminine", "она", "ж", "жен"] {
+            assert_eq!(normalize_gender(raw), Some(EntityGender::Feminine), "{raw}");
+        }
+        for raw in ["n", "neuter", "neutral", "it", "оно", "ср"] {
+            assert_eq!(normalize_gender(raw), Some(EntityGender::Neuter), "{raw}");
+        }
+        for raw in ["they", "nonbinary", "они", "pl"] {
+            assert_eq!(
+                normalize_gender(raw),
+                Some(EntityGender::PluralNonBinary),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn russian_entity_block_uses_verb_examples() {
+        let entities = vec![
+            entity(
+                "Ann",
+                "Анна",
+                GlossaryScopeKind::Book,
+                EntityGender::Feminine,
+            ),
+            entity(
+                "Bob",
+                "Боб",
+                GlossaryScopeKind::Book,
+                EntityGender::Masculine,
+            ),
+            entity("It", "Нечто", GlossaryScopeKind::Book, EntityGender::Neuter),
+            entity(
+                "They",
+                "Сэм",
+                GlossaryScopeKind::Book,
+                EntityGender::PluralNonBinary,
+            ),
+        ];
+        let rendered = render_entity_agreement_block_ru(&entities);
+        assert!(rendered.contains("- Анна — она (сказала)"));
+        assert!(rendered.contains("- Боб — он (сказал)"));
+        assert!(rendered.contains("- Нечто — оно (сказало)"));
+        assert!(rendered.contains("- Сэм — они (сказали)"));
+        assert!(!rendered.contains("feminine"));
+        assert!(!rendered.contains("article concord"));
+    }
+
+    #[test]
+    fn russian_target_selects_russian_entity_block() {
+        let entities = vec![entity(
+            "Ann",
+            "Анна",
+            GlossaryScopeKind::Book,
+            EntityGender::Feminine,
+        )];
+        assert!(
+            render_entity_agreement_block_for_target(&entities, "Russian")
+                .contains("Анна — она (сказала)")
+        );
+        assert!(
+            render_entity_agreement_block_for_target(&entities, "Italian")
+                .contains("Анна (Ann): feminine")
+        );
     }
 }

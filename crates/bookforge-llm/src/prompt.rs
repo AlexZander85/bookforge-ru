@@ -202,6 +202,7 @@ const EDITORIAL_CONSISTENCY_TEMPLATE_SOURCE: &str =
     include_str!("../prompts/editorial_consistency.v1.md");
 const EDITORIAL_AUDIT_TEMPLATE_SOURCE: &str = include_str!("../prompts/editorial_audit.v1.md");
 const BOOK_BIBLE_TEMPLATE_SOURCE: &str = include_str!("../prompts/book_bible.v1.md");
+const BOOK_BIBLE_RU_TEMPLATE_SOURCE: &str = include_str!("../prompts/book_bible.ru.v1.md");
 
 #[derive(Debug, Clone)]
 pub struct PromptLibrary {
@@ -223,6 +224,7 @@ pub struct PromptLibrary {
     pub editorial_consistency: PromptTemplate,
     pub editorial_audit: PromptTemplate,
     pub book_bible: PromptTemplate,
+    pub book_bible_ru: PromptTemplate,
 }
 
 impl PromptLibrary {
@@ -311,6 +313,9 @@ impl PromptLibrary {
                 .expect("embedded editorial audit template must parse");
         let book_bible = PromptTemplate::parse("book_bible", "v1", BOOK_BIBLE_TEMPLATE_SOURCE)
             .expect("embedded book bible template must parse");
+        let book_bible_ru =
+            PromptTemplate::parse("book_bible_ru", "v1", BOOK_BIBLE_RU_TEMPLATE_SOURCE)
+                .expect("embedded Russian book bible template must parse");
 
         Self {
             plain,
@@ -331,6 +336,7 @@ impl PromptLibrary {
             editorial_consistency,
             editorial_audit,
             book_bible,
+            book_bible_ru,
         }
     }
 }
@@ -600,5 +606,83 @@ mod tests {
         assert!(prompt.contains("{{items_json}}"));
         assert!(prompt.contains("{{guidance_json}}"));
         assert!(prompt.contains("{{target_language}}"));
+    }
+
+    #[test]
+    fn bundled_prompts_have_no_italian_legacy_terms() {
+        let prompt_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        let banned = [
+            "Ciao",
+            "riformatori",
+            "passato",
+            "article concord",
+            "presente storico",
+        ];
+        for entry in std::fs::read_dir(&prompt_dir).expect("prompt directory") {
+            let entry = entry.expect("entry");
+            if !entry.file_type().expect("type").is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(entry.path()).expect("utf-8 prompt");
+            for needle in banned {
+                assert!(
+                    !text.contains(needle),
+                    "{} still contains banned Italian legacy term {needle:?}",
+                    entry.file_name().to_string_lossy()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ru_book_bible_template_is_native_and_has_genre_and_style_fields() {
+        let library = PromptLibrary::embedded();
+        let mut vars = Substitutions::new();
+        vars.string("source_language", "English")
+            .string("target_language", "Russian")
+            .string("book_digest", "digest")
+            .number("max_entities", 10)
+            .number("max_glossary_terms", 10);
+        let rendered = library
+            .book_bible_ru
+            .render(&vars)
+            .expect("ru book bible renders");
+        assert!(library.book_bible_ru.name == "book_bible_ru");
+        assert!(rendered.system.contains("Ермоловичу"));
+        assert!(rendered.user.contains("\"genre\""));
+        assert!(rendered.user.contains("\"tu_vy_pairs\""));
+        assert!(rendered.user.contains("\"narrator_gender\""));
+        assert!(rendered.user.contains("\"yo_policy\""));
+        assert!(!rendered.user.contains('’'));
+        assert!(!rendered.system.contains("passato"));
+    }
+
+    #[test]
+    fn translate_prompts_no_longer_default_to_source_spelling_for_russian() {
+        let library = PromptLibrary::embedded();
+        for template in [
+            &library.plain,
+            &library.marker_safe,
+            &library.run_preserving,
+            &library.batch_plain,
+            &library.batch_plain_compact,
+            &library.batch_marker_safe,
+            &library.batch_marker_safe_compact,
+            &library.batch_run_preserving,
+            &library.batch_run_preserving_compact,
+        ] {
+            assert!(
+                !template.system.contains("default to source spelling"),
+                "{}",
+                template.name
+            );
+            assert!(
+                !template.system.contains("source's spelling"),
+                "{}",
+                template.name
+            );
+        }
+        assert!(library.batch_plain.system.contains("Ermolovich"));
+        assert!(library.plain.system.contains("Ermolovich"));
     }
 }

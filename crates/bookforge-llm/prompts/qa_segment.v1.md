@@ -72,7 +72,7 @@ Active style guide (review for adherence to register and dialogue conventions):
 {{style_guide_block}}
 ```
 
-Entity grammatical agreement (flag any disagreement on adjective/article concord):
+Entity grammatical agreement (flag any disagreement in gender, number, case, or person agreement):
 
 ```txt
 {{entity_agreement_block}}

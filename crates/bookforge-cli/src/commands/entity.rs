@@ -3,10 +3,7 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result};
 use bookforge_core::{
     GlossaryScopeKind,
-    entity::{
-        Entity, EntityGender, entities_fingerprint, merge_scope_entities,
-        render_entity_agreement_block,
-    },
+    entity::{Entity, EntityGender, entities_fingerprint, merge_scope_entities},
 };
 use bookforge_store::{JobStore, NewEntity, StoredEntity};
 use clap::{Args, Subcommand};
@@ -358,7 +355,10 @@ fn show_entities(store: &JobStore, args: ShowArgs) -> Result<()> {
         })
         .collect();
     let merged = merge_scope_entities(&entities);
-    let block = render_entity_agreement_block(&merged);
+    let block = bookforge_core::entity::render_entity_agreement_block_for_target(
+        &merged,
+        &args.target_language,
+    );
     if block.is_empty() {
         println!("Active entities present but produced no agreement block.");
     } else {

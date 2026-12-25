@@ -33,10 +33,14 @@ pub use glossary_master::{
 pub use morph_qa::{GlossaryCheckResult, MorphEngine, RhythmStats};
 pub use numbers::missing_numbers;
 pub use prompts_ru::{
-    COMMON_RULES_FULL, CRITIC_PROMPT_TEMPLATE, EDITOR_PROMPT_TEMPLATE, INSTRUCT_FICTION_FULL,
+    COMMON_RULES_FULL, CRITIC_PROMPT_TEMPLATE, EDITOR_PROMPT_TEMPLATE, FEW_SHOT_DRAMA_DIALOGUE,
+    FEW_SHOT_FICTION_IRONY_YA, FEW_SHOT_FICTION_LITERARY, FEW_SHOT_FICTION_SCIFI_ACTION,
+    FEW_SHOT_NONFICTION_BIO, FEW_SHOT_NONFICTION_BUSINESS, FEW_SHOT_NONFICTION_FINANCE,
+    FEW_SHOT_NONFICTION_GENERAL, FEW_SHOT_NONFICTION_HEALTH, FEW_SHOT_NONFICTION_JOURNALISM,
+    FEW_SHOT_NONFICTION_PSYCHOLOGY, FEW_SHOT_NONFICTION_SCIENCE, INSTRUCT_FICTION_FULL,
     INSTRUCT_NONFICTION_FULL, NEGATIVE_RULES_BLOCK, PROOFREADER_PROMPT_TEMPLATE,
-    few_shot_for_subgenre, format_character_gender_ru, format_characters_block_ru,
-    normalize_gender,
+    few_shot_for_genre, few_shot_for_subgenre, format_character_gender_ru,
+    format_characters_block_ru, normalize_gender,
 };
 pub use script_guard::{
     find_chat_artifacts, find_mixed_words, find_prompt_leaks, find_unexpected_latin_words,

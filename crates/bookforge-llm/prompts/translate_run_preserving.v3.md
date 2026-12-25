@@ -79,7 +79,7 @@ Active style guide (apply consistently throughout):
 {{style_guide_block}}
 ```
 
-Entity grammatical agreement (use for adjective/article concord):
+Entity grammatical agreement (use for gender, number, and case agreement):
 
 ```txt
 {{entity_agreement_block}}

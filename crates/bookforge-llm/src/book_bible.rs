@@ -4,8 +4,9 @@ use bookforge_core::{
     entity::EntityGender,
     glossary::{GlossaryCategory, GlossaryScopeKind, extract_glossary_candidates},
     ir::{Block, BlockKind, Book},
+    language::is_russian_language,
     segment::estimate_tokens,
-    style::{DoNotFields, RegisterFields, StyleSheet, VoiceFields},
+    style::{BookGenre, DoNotFields, RegisterFields, StyleSheet, VoiceFields},
 };
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +105,18 @@ pub struct BookBibleStyle {
     pub preserve_punctuation: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_text_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<BookGenre>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tu_vy_pairs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banned_calques: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_recap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yo_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrator_gender: Option<String>,
 }
 
 impl BookBibleStyle {
@@ -119,6 +132,12 @@ impl BookBibleStyle {
             && self.do_not_translate.is_empty()
             && self.preserve_punctuation.is_empty()
             && self.free_text_instructions.is_none()
+            && self.genre.is_none()
+            && self.tu_vy_pairs.is_empty()
+            && self.banned_calques.is_empty()
+            && self.chapter_recap.is_none()
+            && self.yo_policy.is_none()
+            && self.narrator_gender.is_none()
     }
 
     pub fn to_style_sheet(
@@ -154,6 +173,14 @@ impl BookBibleStyle {
                 translate_terms: clean_vec(&self.do_not_translate),
                 preserve_punctuation: clean_vec(&self.preserve_punctuation),
             },
+            tu_vy_pairs: clean_vec(&self.tu_vy_pairs),
+            banned_calques: clean_vec(&self.banned_calques),
+            chapter_recap: clean_opt(self.chapter_recap.clone()),
+            genre: self.genre,
+            yo_policy: clean_opt(self.yo_policy.clone()).map(|p| p.to_lowercase()),
+            narrator_gender: clean_opt(self.narrator_gender.clone()).and_then(|g| {
+                bookforge_core::entity::normalize_gender(&g).map(|g| g.as_short().to_string())
+            }),
         }
     }
 }
@@ -244,6 +271,18 @@ struct RawBibleStyle {
     preserve_punctuation: Vec<String>,
     #[serde(default)]
     free_text_instructions: Option<String>,
+    #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    tu_vy_pairs: Vec<String>,
+    #[serde(default)]
+    banned_calques: Vec<String>,
+    #[serde(default)]
+    chapter_recap: Option<String>,
+    #[serde(default)]
+    yo_policy: Option<String>,
+    #[serde(default)]
+    narrator_gender: Option<String>,
 }
 
 /// Generate a pre-translation Book Bible (entities, conceptual glossary, and
@@ -296,14 +335,20 @@ where
             .number("max_glossary_terms", config.max_glossary_terms.max(1))
             .raw("book_digest", &digest);
 
-        let rendered = library
-            .book_bible
+        let template = if is_russian_language(&config.target_language) {
+            &library.book_bible_ru
+        } else {
+            &library.book_bible
+        };
+        let rendered = template
             .render(&vars)
             .map_err(|err| LlmError::InvalidResponse(err.to_string()))?;
+        let mut system = rendered.system;
+        crate::ru_prompts::inject_ru_system_addendum(&mut system, &config.target_language, "");
 
         match provider
             .complete(CompletionRequest {
-                system: rendered.system,
+                system,
                 user: rendered.user,
                 response_format: ResponseFormat::Json,
                 temperature: 0.15,
@@ -316,8 +361,8 @@ where
                     segment_ids: Vec::new(),
                     phase: Some(AttemptPhase::Primary),
                     block_ids: Vec::new(),
-                    prompt_template: Some("book_bible".to_string()),
-                    prompt_version: Some(library.book_bible.version.clone()),
+                    prompt_template: Some(template.name.clone()),
+                    prompt_version: Some(template.version.clone()),
                     ..RequestMetadata::default()
                 },
             })
@@ -610,6 +655,12 @@ fn normalize_proposal(
         do_not_translate: clean_vec(&raw.style.do_not_translate),
         preserve_punctuation: clean_vec(&raw.style.preserve_punctuation),
         free_text_instructions: clean_opt(raw.style.free_text_instructions),
+        genre: raw.style.genre.as_deref().and_then(BookGenre::parse),
+        tu_vy_pairs: clean_vec(&raw.style.tu_vy_pairs),
+        banned_calques: clean_vec(&raw.style.banned_calques),
+        chapter_recap: clean_opt(raw.style.chapter_recap),
+        yo_policy: clean_opt(raw.style.yo_policy),
+        narrator_gender: clean_opt(raw.style.narrator_gender),
     };
 
     BookBibleProposal {
@@ -621,12 +672,7 @@ fn normalize_proposal(
 }
 
 fn parse_gender(raw: &str) -> Option<EntityGender> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "m" | "masculine" | "male" => Some(EntityGender::Masculine),
-        "f" | "feminine" | "female" => Some(EntityGender::Feminine),
-        "n" | "neuter" | "neutral" => Some(EntityGender::Neuter),
-        _ => None,
-    }
+    bookforge_core::entity::normalize_gender(raw)
 }
 
 fn clean_opt(value: Option<String>) -> Option<String> {
@@ -891,5 +937,125 @@ mod tests {
         );
         assert_eq!(report.input_tokens, 1200);
         assert_eq!(report.output_tokens, 320);
+    }
+
+    #[test]
+    fn gender_aliases_parse_identically_in_bible_and_ru_prompts() {
+        for raw in [
+            "m",
+            "male",
+            "masculine",
+            "he",
+            "он",
+            "м",
+            "f",
+            "female",
+            "feminine",
+            "she",
+            "она",
+            "ж",
+            "n",
+            "neuter",
+            "neutral",
+            "it",
+            "оно",
+            "ср",
+            "they",
+            "nonbinary",
+            "они",
+            "pl",
+        ] {
+            let core = bookforge_core::entity::normalize_gender(raw);
+            assert_eq!(parse_gender(raw), core, "{raw}");
+            let ru_qa = bookforge_ru_qa::normalize_gender(raw);
+            let expected = core.map(|g| match g {
+                EntityGender::Masculine => "he",
+                EntityGender::Feminine => "she",
+                EntityGender::Neuter => "it",
+                EntityGender::PluralNonBinary => "they",
+            });
+            assert_eq!(ru_qa, expected, "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ru_book_bible_uses_russian_template_and_contract() {
+        struct CapturingBibleProvider {
+            systems: Arc<Mutex<Vec<String>>>,
+            templates: Arc<Mutex<Vec<String>>>,
+        }
+        impl LlmProvider for CapturingBibleProvider {
+            async fn complete(
+                &self,
+                req: CompletionRequest,
+            ) -> crate::provider::Result<CompletionResponse> {
+                self.systems.lock().unwrap().push(req.system);
+                self.templates
+                    .lock()
+                    .unwrap()
+                    .push(req.metadata.prompt_template.unwrap_or_default());
+                Ok(CompletionResponse {
+                    content: r#"{
+                      "summary": "Литературный роман.",
+                      "entities": [
+                        {"source_name": "Ann", "target_name": "Анна", "gender_target": "она"}
+                      ],
+                      "glossary_terms": [],
+                      "style": {
+                        "genre": "sci_fi",
+                        "narrator_gender": "f",
+                        "yo_policy": "keep",
+                        "tu_vy_pairs": ["Анна ↔ читатель: вы"],
+                        "banned_calques": ["делать разницу"]
+                      }
+                    }"#
+                    .to_string(),
+                    input_tokens: Some(10),
+                    input_cached_tokens: Some(0),
+                    output_tokens: Some(5),
+                    finish_reason: FinishReason::Stop,
+                    provider_latency_ms: 1,
+                    raw: serde_json::Value::Null,
+                })
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    supports_json_response_format: true,
+                    supports_usage_tokens: true,
+                }
+            }
+        }
+
+        let systems = Arc::new(Mutex::new(Vec::new()));
+        let templates = Arc::new(Mutex::new(Vec::new()));
+        let provider = CapturingBibleProvider {
+            systems: systems.clone(),
+            templates: templates.clone(),
+        };
+        let cfg = BookBibleConfig::new(Some("English".into()), "Russian", "test", "test");
+        let report = generate_book_bible(provider, &make_test_book(), &cfg)
+            .await
+            .expect("ru bible should generate");
+        let systems = systems.lock().unwrap();
+        assert!(systems[0].contains("Ермоловичу"));
+        assert!(systems[0].contains("[RU LITERARY & EDITORIAL CONTRACT]"));
+        assert!(!systems[0].contains("Вашти"));
+        assert!(!systems[0].contains("Артон"));
+        assert_eq!(templates.lock().unwrap()[0], "book_bible_ru");
+        assert_eq!(
+            report.proposal.entities[0].gender_target,
+            Some(EntityGender::Feminine)
+        );
+        assert_eq!(report.proposal.style.genre, Some(BookGenre::SciFi));
+        let sheet = report.proposal.style.to_style_sheet(
+            GlossaryScopeKind::Book,
+            Some("book_x".into()),
+            "Russian",
+        );
+        assert_eq!(sheet.genre, Some(BookGenre::SciFi));
+        assert_eq!(sheet.narrator_gender.as_deref(), Some("f"));
+        assert_eq!(sheet.yo_policy.as_deref(), Some("keep"));
+        assert_eq!(sheet.tu_vy_pairs, vec!["Анна ↔ читатель: вы".to_string()]);
+        assert_eq!(sheet.banned_calques, vec!["делать разницу".to_string()]);
     }
 }

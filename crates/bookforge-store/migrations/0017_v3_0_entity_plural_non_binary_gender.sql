@@ -1,0 +1,11 @@
+-- v3.0 (RU Book Bible): allow plural non-binary (`they`) entity gender.
+--
+-- This file documents the schema delta; it is NOT executed at runtime
+-- (schema.rs rebuilds the entities table procedurally - see STORE-5 and
+-- migration 17 in schema.rs).
+--
+-- Existing stores created with CHECK(gender_target IN ('m','f','n')) are
+-- rebuilt once: rows are copied verbatim into a new entities table whose
+-- CHECK also accepts 'they', then idx_entity_lookup and
+-- ux_entities_global_identity are recreated. Fresh stores create the same
+-- widened CHECK directly in the entities DDL.

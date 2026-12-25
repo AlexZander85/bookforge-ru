@@ -790,12 +790,7 @@ fn glossary_candidate_from_row(
 }
 
 fn parse_gender_short(value: &str) -> Option<EntityGender> {
-    match value {
-        "m" => Some(EntityGender::Masculine),
-        "f" => Some(EntityGender::Feminine),
-        "n" => Some(EntityGender::Neuter),
-        _ => None,
-    }
+    bookforge_core::entity::normalize_gender(value)
 }
 
 fn parse_row_enum<T>(value: &str, column: usize) -> rusqlite::Result<T>

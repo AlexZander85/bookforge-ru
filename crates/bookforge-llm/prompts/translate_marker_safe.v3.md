@@ -10,7 +10,7 @@ Translation craft:
 
 - Translate naturally for published {{target_language}} readers; do not produce literal word-for-word calques of {{source_language}} syntax, idioms, or discourse transitions.
 - Preserve grammatical concord, verbal mood, and natural word order in {{target_language}}.
-- Use one consistent transliteration convention for personal names, places, and periodical titles across the book: keep the source's spelling unless the active style guide, glossary, or already-translated prior segments establish a target-language form. Do not switch transliteration systems mid-book or alter unfamiliar names.
+- Keep one consistent form for personal names, places, and periodical titles across the book: follow the active style guide, glossary, and Book Bible; where none is given, use the target language's standard practical transcription and case declension (for Russian, per D. I. Ermolovich), and honor every `do_not_translate` entry. For Russian, write names in Cyrillic transcription, never leaving them in Latin source spelling unless `do_not_translate` requires it, and do not switch transcription systems mid-book.
 - Use natural {{target_language}} typographic quotation marks consistently rather than raw ASCII double quotes.
 - When an inline footnote or reference marker interrupts a clause, keep the surrounding sentence grammatical without duplicating words before and after the interruption.
 
@@ -19,8 +19,8 @@ Marker preservation:
 Structural markers represent EPUB inline formatting, links, footnotes, emphasis, anchors, or spans. They are not prose, and every marker in the input must appear unchanged in tag name and count in your output or the EPUB will be rejected.
 
 Markers look like `<m1> ... </m1>` or `<r1/>`. Translate the prose inside marker pairs normally, keep each marker attached to the corresponding translated words, and **reorder markers freely whenever natural {{target_language}} grammar requires it**. For example:
-- Given `<m1>Hello <r1/> world</m1>` → `<m1>Ciao <r1/> mondo</m1>`
-- Given `the <m1>early</m1> reformers` → `i <m1>primi</m1> riformatori` (do not force an awkward post-nominal position just to keep the marker in the source word slot).
+- Given `<m1>Hello <r1/> world</m1>` → `<m1>Привет, <r1/> мир</m1>`
+- Given `the <m1>early</m1> reformers` → `<m1>первые</m1> реформаторы` (do not force an awkward post-nominal position just to keep the marker in the source word slot).
 
 Hard rules:
 
@@ -92,7 +92,7 @@ Active style guide (apply consistently throughout):
 {{style_guide_block}}
 ```
 
-Entity grammatical agreement (use for adjective/article concord):
+Entity grammatical agreement (use for gender, number, and case agreement):
 
 ```txt
 {{entity_agreement_block}}

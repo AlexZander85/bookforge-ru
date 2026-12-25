@@ -26,12 +26,7 @@ pub(super) fn routes() -> Router<AppState> {
 // ---------------------------------------------------------------------------
 
 fn parse_entity_gender(value: &str) -> Option<EntityGender> {
-    match value.trim() {
-        "m" | "masculine" => Some(EntityGender::Masculine),
-        "f" | "feminine" => Some(EntityGender::Feminine),
-        "n" | "neuter" => Some(EntityGender::Neuter),
-        _ => None,
-    }
+    bookforge_core::entity::normalize_gender(value)
 }
 
 fn entity_record_json(record: &StoredEntity) -> serde_json::Value {

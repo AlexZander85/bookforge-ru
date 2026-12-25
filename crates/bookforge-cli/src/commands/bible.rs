@@ -156,6 +156,18 @@ struct StyleTomlOut {
     do_not: DoNotFields,
     #[serde(skip_serializing_if = "Option::is_none")]
     free_text: Option<FreeTextOut>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tu_vy_pairs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    banned_calques: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chapter_recap: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    genre: Option<bookforge_core::style::BookGenre>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yo_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    narrator_gender: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -250,6 +262,12 @@ pub(crate) fn serialize_style_sheet_toml(sheet: &StyleSheet) -> Result<String> {
         voice: sheet.voice.clone(),
         do_not: sheet.do_not.clone(),
         free_text,
+        tu_vy_pairs: sheet.tu_vy_pairs.clone(),
+        banned_calques: sheet.banned_calques.clone(),
+        chapter_recap: sheet.chapter_recap.clone(),
+        genre: sheet.genre,
+        yo_policy: sheet.yo_policy.clone(),
+        narrator_gender: sheet.narrator_gender.clone(),
     };
     toml::to_string_pretty(&doc).context("failed to serialize style sheet TOML")
 }

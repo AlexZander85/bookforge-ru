@@ -114,6 +114,12 @@ pub struct TranslateArgs {
     #[arg(long, default_value_t = false)]
     pub auto_bible: bool,
 
+    /// Explicit book genre for RU prompt routing (`fiction`, `sci_fi`, `drama`,
+    /// `ya`, `bio_memoir`, `nonfiction`, `tech`, `science`, `history`,
+    /// `health`, `psych`, `business`, `finance`, `journalism`).
+    #[arg(long)]
+    pub genre: Option<String>,
+
     #[arg(long)]
     pub series_id: Option<String>,
 

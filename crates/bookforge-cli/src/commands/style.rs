@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use bookforge_core::{
     GlossaryScopeKind,
     style::{
-        DoNotFields, RegisterFields, StyleSheet, VoiceFields, merge_style_sheets,
+        BookGenre, DoNotFields, RegisterFields, StyleSheet, VoiceFields, merge_style_sheets,
         render_style_block, style_fingerprint,
     },
 };
@@ -100,6 +100,18 @@ struct StyleToml {
     do_not: DoNotFields,
     #[serde(default)]
     free_text: Option<FreeText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tu_vy_pairs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    banned_calques: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chapter_recap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    genre: Option<BookGenre>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    yo_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    narrator_gender: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -158,6 +170,12 @@ pub(crate) fn parse_style_toml(raw: &str) -> Result<StyleSheet> {
         voice: parsed.voice,
         free_text_instructions,
         do_not: parsed.do_not,
+        tu_vy_pairs: parsed.tu_vy_pairs,
+        banned_calques: parsed.banned_calques,
+        chapter_recap: parsed.chapter_recap,
+        genre: parsed.genre,
+        yo_policy: parsed.yo_policy,
+        narrator_gender: parsed.narrator_gender,
     })
 }
 

@@ -1351,6 +1351,9 @@ fn style_run_config_from_snapshot(snapshot: &RunConfigSnapshot) -> Option<StyleR
         Some(StyleRunConfig {
             rendered_block: snapshot.style_rendered_block.clone(),
             fingerprint: snapshot.style_fingerprint.clone(),
+            genre: bookforge_llm::ru_prompts::genre_from_style_block(
+                &snapshot.style_rendered_block,
+            ),
         })
     }
 }

@@ -1,15 +1,20 @@
 //! Preserved Russian literary & nonfiction prompts from `d:\translator\new`
 //! plus gender-form formatting inspired by `NW15D/sunny-narrator`.
 
+use bookforge_core::style::BookGenre;
+
+/// Positive living-Russian contract (replaces the old English prohibition
+/// list). Kept under the legacy constant name for existing callers.
 pub const NEGATIVE_RULES_BLOCK: &str = "\
-NEGATIVE STYLE RULES (global anti-patterns; avoid in RU output):
-- Calque syntax: English-like word order, heavy clause chains, dangling participles, unnatural \"which/that\" chains.
-- Bureaucratese / канцелярит: «осуществлять», «данный», «в рамках», «имеет место», «настоящий», «вышеуказанный», «в целях», «производить (действие)».
-- Passive voice overuse: frequent «было сделано/выполнено/осуществлено», especially when active voice is natural in Russian.
-- Overloaded introductory phrases: repeated «таким образом», «в целом», «по сути», «в свою очередь», «следует отметить» without real need.
-- Mechanical sentence starts with «И/Но/А» mirroring English And/But without strong rhetorical need.
-- Literal calques of idioms and set phrases instead of natural Russian expressions.
-- Redundant possessives (его/её/их, свои/свою/своими и т.п.) when the possessor is already obvious from context.";
+ЖИВОЙ РУССКИЙ ЯЗЫК (приоритет выше буквального копирования EN):
+- Думай по-русски: сначала пойми смысл и интонацию сцены, потом напиши фразу так, как её сказал бы русский писатель.
+- Ломай английский порядок слов: ставь новое (рему) в конец фразы, дроби громоздкие причастные периоды на два живых предложения (сохраняя все факты и связи).
+- Глагол вместо отглагольного существительного и пассива: «решили», а не «было принято решение»; «проверили», а не «была осуществлена проверка». Пассив оставляй только там, где деятель неважен или скрыт намеренно.
+- Режь лишние «свой/его/её/их» и связки («в целом», «по сути», «в свою очередь»), но сохраняй их там, где без них теряется контраст («мою, а не твою») или непонятен владелец.
+- Береги однокоренные повторы (не «перевёл перевод»), кроме намеренного авторского повтора/анафоры.
+- Начало фразы с «И», «Но», «А» допустимо и нужно для ритма, устной речи и удара.
+- Атрибуции диалога держи в естественном русском ключе: чаще «сказал/спросила/тихо бросил», не штампуй «прошипел/усмехнулась/поморщился».
+- Не смягчай грубую речь, иронию и сарказм — сохраняй регистр оригинала.";
 
 pub const COMMON_RULES_FULL: &str = "\
 ROLE: Expert EN→RU book translator.
@@ -20,7 +25,7 @@ GOAL:
 
 OUTPUT RULES:
 - Output ONLY the final Russian text. No English (besides stable proper names), no comments, no meta-text.
-- Preserve paragraph breaks, sentence boundaries, and all inline markup/placeholders exactly in place.
+- Preserve paragraph breaks and all inline markup/placeholders; sentence boundaries may be split 1→2 when Russian rhythm requires it.
 - Follow glossary, character gender, and name rules strictly. If an explicit EN→RU pair is given, do not invent variants.
 - Never soften profanity or crude language; keep the author's register intact.
 
@@ -34,21 +39,24 @@ STYLE AND IDIOMS:
 - Maintain consistent narrative voice (formal/informal, ironic, clinical, journalistic, etc.) according to the genre and Bible/style notes.";
 
 pub const INSTRUCT_FICTION_FULL: &str = "\
-GENRE: FICTION (Novels, Sci-Fi, Thrillers)
-GOAL: Accurate, publishable literary Russian translation that preserves voice, rhythm, subtext, and imagery.
+GENRE: FICTION (novels, sci-fi, thrillers, drama, YA)
+GOAL: Accurate, publishable literary Russian translation that preserves voice, rhythm, subtext, idiolect, and imagery.
 REQUIREMENTS:
-- Use Russian dialogue formatting: em-dash (—) at the start of each spoken line, with spaces around it (e.g. \"— Привет, — сказал он.\").
-- Maintain narrative voice, ты/вы transitions, and character speech patterns from the Bible/style notes.
-- Match EVERY character's grammatical gender in all past-tense verbs, participles, adjectives, and pronouns.
-- Keep structure of scenes, pauses, emphasis, and paragraphs aligned with the source.";
+- Russian dialogue formatting: one replica = one paragraph. A spoken line starts with «— » (em dash and space); author words follow the Russian punctuation rule: «— Привет! — сказал он.» and «— Привет, — сказал он и улыбнулся.»
+- Preserve narrative voice, ты/вы transitions, and each character's speech pattern from the Bible/style notes.
+- Match EVERY character's grammatical gender in past-tense verbs, participles, adjectives, and pronouns; for non-binary characters follow the Bible form.
+- Keep irony, sarcasm, subtext, rough and crude language uncensored — never sanitize the author's register.
+- Split overloaded English periods 1→2 when Russian rhythm needs it, preserving every fact and logical link; compensate idioms and wordplay with living Russian equivalents.
+- Keep structure of scenes, pauses, emphasis, and paragraph breaks aligned with the source.";
 
 pub const INSTRUCT_NONFICTION_FULL: &str = "\
-GENRE: NONFICTION (Memoirs, Biography, Business, History, Science, Journalism)
+GENRE: NONFICTION (memoirs, biography, business, history, science, journalism, self-help)
 GOAL: Natural, publishable Russian prose: clear, readable, non-bureaucratic, faithful to the author's voice.
 REQUIREMENTS:
-- Strictly preserve logical structure, headings, lists, numbers, dates, units, and citations.
+- Preserve logical structure, headings, lists, numbers, dates, citations, and authorial voice.
 - Keep terminology precise; do not \"popularize\" or soften technical content.
-- For narrative nonfiction (memoirs/history), preserve the author's narrative voice from the Bible/style notes.
+- For narrative nonfiction (memoirs/history/biography), preserve the author's narrative voice, rhythm, and scenes from the Bible/style notes.
+- Replace English bureaucratic chains and passives with Russian verbs and natural word order; split long periods 1→2 when needed.
 - Do not invent facts, events, or dates not explicitly present in the source.";
 
 pub const CRITIC_PROMPT_TEMPLATE: &str = "\
@@ -77,103 +85,159 @@ INSTRUCTION:
 
 pub const PROOFREADER_PROMPT_TEMPLATE: &str = "\
 ROLE: Expert Russian Proofreader.
-TASK: Do a final polish pass of the Russian text.
+TASK: Final proofreading pass of the Russian text.
 INSTRUCTION:
 - Keep the meaning identical to SOURCE; do NOT add or remove facts.
-- Fix spelling, punctuation, grammar, agreement (gender/number/case), typography («», —, …), and awkward calques.
+- Fix ONLY spelling, punctuation, grammar, agreement (gender/number/case), and typography («», —, …).
+- Do NOT change syntax, word order, or vocabulary and do NOT \"fix calques\"; the editor already approved the sentence structure.
 - Preserve paragraph breaks, list markers, names, numbers, dates, and glossary terminology.
 - Output ONLY the final proofread Russian text (no explanations).";
 
 pub const FEW_SHOT_NONFICTION_BUSINESS: &str = "\
 EXAMPLES (Business Style):
 SRC: \"The company reported a year-over-year increase in revenue.\"
-RU: Компания сообщила о росте выручки год к году.
+RU: Компания отчиталась о росте выручки по сравнению с прошлым годом.
 SRC: \"Operational efficiency improved after restructuring.\"
-RU: После реструктуризации операционная эффективность повысилась.";
+RU: После реструктуризации компания стала работать эффективнее.";
 
 pub const FEW_SHOT_NONFICTION_BIO: &str = "\
 EXAMPLES (Biography / Memoir Style):
 SRC: \"She moved to Paris in 1923 and began studying art.\"
-RU: В 1923 году она переехала в Париж и начала изучать искусство.
+RU: В 1923 году она уехала в Париж учиться живописи.
 SRC: \"His letters reveal a complex relationship with his father.\"
-RU: Его письма показывают сложные отношения с отцом.";
+RU: По его письмам видно, как непросто складывались отношения с отцом.";
 
 pub const FEW_SHOT_NONFICTION_SCIENCE: &str = "\
 EXAMPLES (Science Style):
 SRC: \"The experiment demonstrated a statistically significant effect.\"
-RU: Эксперимент продемонстрировал статистически значимый эффект.
+RU: Опыт дал статистически значимый результат.
 SRC: \"The dataset was normalized before model training.\"
-RU: Набор данных был нормализован перед обучением модели.";
+RU: Перед обучением модели данные нормализовали.";
 
 pub const FEW_SHOT_NONFICTION_HEALTH: &str = "\
 EXAMPLES (Health / Medicine Style):
 SRC: \"Chronic inflammation increases the risk of cardiovascular diseases.\"
-RU: Хроническое воспаление повышает риск сердечно-сосудистых заболеваний.
+RU: Хроническое воспаление повышает риск болезней сердца и сосудов.
 SRC: \"Patients reported improved sleep quality after the intervention.\"
-RU: Пациенты отмечали улучшение качества сна после вмешательства.";
+RU: После курса терапии пациенты стали спать лучше.";
 
 pub const FEW_SHOT_NONFICTION_PSYCHOLOGY: &str = "\
 EXAMPLES (Psychology Style):
 SRC: \"Cognitive distortions affect how we interpret everyday situations.\"
-RU: Когнитивные искажения влияют на то, как мы воспринимаем повседневные ситуации.
+RU: Когнитивные искажения меняют то, как мы толкуем обыденные ситуации.
 SRC: \"Early attachment patterns can shape adult relationships.\"
-RU: Ранние модели привязанности способны формировать характер взрослых отношений.";
+RU: Ранние модели привязанности во многом задают тон отношениям во взрослом возрасте.";
 
 pub const FEW_SHOT_NONFICTION_FINANCE: &str = "\
 EXAMPLES (Finance / Markets Style):
 SRC: \"The fund outperformed the benchmark index for the third consecutive year.\"
-RU: Фонд третий год подряд обгоняет базовый индекс по доходности.
+RU: Фонд третий год подряд обходил бенчмарк.
 SRC: \"Liquidity risk increases during periods of market stress.\"
-RU: В периоды рыночного стресса возрастает риск потери ликвидности.";
+RU: Когда рынок лихорадит, риск нехватки ликвидности растёт.";
 
 pub const FEW_SHOT_NONFICTION_JOURNALISM: &str = "\
 EXAMPLES (Journalism / Reporting Style):
 SRC: \"According to officials, the investigation is still ongoing.\"
-RU: По словам чиновников, расследование всё ещё продолжается.
+RU: Как сообщили в ведомстве, расследование продолжается.
 SRC: \"Witnesses described the scene as chaotic but largely peaceful.\"
-RU: Очевидцы описывали происходящее как хаотичное, но в целом мирное.";
+RU: По словам очевидцев, обстановка была хаотичной, но обошлось без насилия.";
 
 pub const FEW_SHOT_NONFICTION_GENERAL: &str = "\
 EXAMPLES (General Non-Fiction):
 SRC: \"The key to success is consistency.\"
-RU: Ключ к успеху — последовательность.";
+RU: Ключ к успеху — последовательность.
+SRC: \"The report, which had been prepared by the committee after months of hearings, was released on Tuesday.\"
+RU: Комитет готовил доклад несколько месяцев и провёл слушания. Во вторник документ наконец опубликовали.
+SRC: \"An increase in the number of participants led to a reduction in the time required.\"
+RU: Участников стало больше, и времени на всё уходило меньше.";
 
+pub const FEW_SHOT_FICTION_LITERARY: &str = "\
+EXAMPLES (Literary Fiction):
+SRC: \"Don't,\" he whispered, and the door clicked shut behind him.\"
+RU: — Не надо, — прошептал он. Дверь тихо щёлкнула у него за спиной.
+SRC: \"The house stood at the end of the road, patient and dark.\"
+RU: В конце дороги стоял дом — тёмный и терпеливый.";
+
+pub const FEW_SHOT_FICTION_SCIFI_ACTION: &str = "\
+EXAMPLES (Sci-Fi / Action):
+SRC: \"At 5:39 P.M. the reactor alarm tore through the deck, and Kessler, who had been staring at the telemetry for hours, finally understood that the hum had stopped.\"
+RU: В 17:39 по палубе ударила тревога реактора. Кесслер часами смотрел на телеметрию и наконец понял: гул стих.
+SRC: \"It's 5:39,\" she said. \"Where's the coolant?\"
+RU: — Уже пять тридцать девять, — сказала она. — Где хладагент?";
+
+pub const FEW_SHOT_FICTION_IRONY_YA: &str = "\
+EXAMPLES (Irony / YA):
+SRC: \"Oh, brilliant,\" Maya said. \"You've really outdone yourself this time.\"
+RU: — Ну блестяще, — протянула Майя. — Ты сегодня превзошёл себя.
+SRC: \"Get out of my room, you idiot.\"
+RU: — Вон из моей комнаты, придурок.";
+
+pub const FEW_SHOT_DRAMA_DIALOGUE: &str = "\
+EXAMPLES (Drama / Dialogue):
+SRC: \"I waited,\" she said. \"I know.\" \"Four hours.\" \"I know.\"
+RU: — Я ждала, — сказала она.
+— Знаю.
+— Четыре часа.
+— Знаю.";
+
+/// Exact subgenre selector: only canonical labels and explicit aliases match.
+/// No substring matching (`mainstream` never hits `ai`, `antibiotics` never
+/// hits `bio`).
 pub fn few_shot_for_subgenre(subgenre: &str) -> &'static str {
-    let s = subgenre.to_ascii_lowercase();
-    if s.contains("bio") || s.contains("memoir") || s.contains("history") {
-        FEW_SHOT_NONFICTION_BIO
-    } else if s.contains("business") || s.contains("tech") || s.contains("ai") {
-        FEW_SHOT_NONFICTION_BUSINESS
-    } else if s.contains("science") {
-        FEW_SHOT_NONFICTION_SCIENCE
-    } else if s.contains("health") || s.contains("med") {
-        FEW_SHOT_NONFICTION_HEALTH
-    } else if s.contains("psych") {
-        FEW_SHOT_NONFICTION_PSYCHOLOGY
-    } else if s.contains("finan") || s.contains("market") || s.contains("econ") {
-        FEW_SHOT_NONFICTION_FINANCE
-    } else if s.contains("journ") || s.contains("report") || s.contains("news") {
-        FEW_SHOT_NONFICTION_JOURNALISM
-    } else {
-        FEW_SHOT_NONFICTION_GENERAL
+    let s = subgenre
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_");
+    match s.as_str() {
+        "bio" | "biography" | "memoir" | "bio_memoir" | "autobiography" => FEW_SHOT_NONFICTION_BIO,
+        "business" | "tech" | "technology" => FEW_SHOT_NONFICTION_BUSINESS,
+        "science" | "popular_science" => FEW_SHOT_NONFICTION_SCIENCE,
+        "health" | "medicine" | "medical" => FEW_SHOT_NONFICTION_HEALTH,
+        "psych" | "psychology" => FEW_SHOT_NONFICTION_PSYCHOLOGY,
+        "finance" | "finances" | "market" | "markets" | "economics" | "econ" => {
+            FEW_SHOT_NONFICTION_FINANCE
+        }
+        "journalism" | "reporting" | "news" => FEW_SHOT_NONFICTION_JOURNALISM,
+        "general" | "nonfiction" | "non_fiction" => FEW_SHOT_NONFICTION_GENERAL,
+        "fiction" | "fiction_literary" | "literary" | "novel" => FEW_SHOT_FICTION_LITERARY,
+        "scifi" | "sci_fi" | "science_fiction" | "fiction_scifi" | "fiction_scifi_action" => {
+            FEW_SHOT_FICTION_SCIFI_ACTION
+        }
+        "ya" | "young_adult" | "fiction_irony_ya" => FEW_SHOT_FICTION_IRONY_YA,
+        "drama" | "drama_dialogue" => FEW_SHOT_DRAMA_DIALOGUE,
+        _ => FEW_SHOT_NONFICTION_GENERAL,
     }
 }
 
-/// Normalize character gender into canonical `he | she | it | they` and format
-/// with an explicit Russian past-tense verb example (`Вашти — она (сказала)`),
-/// which LLMs copy far more reliably than an abstract `female` label.
+/// Map the explicit Book Bible / `--genre` enum to its few-shot example.
+pub fn few_shot_for_genre(genre: BookGenre) -> &'static str {
+    match genre {
+        BookGenre::Fiction => FEW_SHOT_FICTION_LITERARY,
+        BookGenre::SciFi => FEW_SHOT_FICTION_SCIFI_ACTION,
+        BookGenre::Drama => FEW_SHOT_DRAMA_DIALOGUE,
+        BookGenre::Ya => FEW_SHOT_FICTION_IRONY_YA,
+        BookGenre::BioMemoir => FEW_SHOT_NONFICTION_BIO,
+        BookGenre::Nonfiction => FEW_SHOT_NONFICTION_GENERAL,
+        BookGenre::Tech => FEW_SHOT_NONFICTION_BUSINESS,
+        BookGenre::Science => FEW_SHOT_NONFICTION_SCIENCE,
+        BookGenre::History => FEW_SHOT_NONFICTION_BIO,
+        BookGenre::Health => FEW_SHOT_NONFICTION_HEALTH,
+        BookGenre::Psych => FEW_SHOT_NONFICTION_PSYCHOLOGY,
+        BookGenre::Business => FEW_SHOT_NONFICTION_BUSINESS,
+        BookGenre::Finance => FEW_SHOT_NONFICTION_FINANCE,
+        BookGenre::Journalism => FEW_SHOT_NONFICTION_JOURNALISM,
+    }
+}
+
+/// Normalize character gender into canonical `he | she | it | they` via the
+/// single shared parser in `bookforge_core`.
 pub fn normalize_gender(raw: &str) -> Option<&'static str> {
-    let g = raw.trim().to_lowercase();
-    match g.as_str() {
-        "he" | "он" | "м" | "муж" | "мужской" | "m" | "male" | "masc" | "masculine" => {
-            Some("he")
-        }
-        "she" | "она" | "ж" | "жен" | "женский" | "f" | "female" | "fem" | "feminine" => {
-            Some("she")
-        }
-        "it" | "оно" | "ср" | "n" | "neuter" => Some("it"),
-        "they" | "они" | "pl" | "plural" | "nonbinary" | "небинарный" => Some("they"),
-        _ => None,
+    use bookforge_core::entity::EntityGender;
+    match bookforge_core::entity::normalize_gender(raw)? {
+        EntityGender::Masculine => Some("he"),
+        EntityGender::Feminine => Some("she"),
+        EntityGender::Neuter => Some("it"),
+        EntityGender::PluralNonBinary => Some("they"),
     }
 }
 
@@ -205,5 +269,137 @@ pub fn format_characters_block_ru<'a>(
         String::new()
     } else {
         format!("<characters>\n{}\n</characters>", lines.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positive_contract_is_russian_and_allows_rhetorical_and() {
+        assert!(NEGATIVE_RULES_BLOCK.starts_with("ЖИВОЙ РУССКИЙ ЯЗЫК"));
+        assert!(NEGATIVE_RULES_BLOCK.contains("Начало фразы с «И», «Но», «А» допустимо"));
+        assert!(NEGATIVE_RULES_BLOCK.contains("Не смягчай грубую речь"));
+    }
+
+    #[test]
+    fn science_few_shot_has_no_passive_calque() {
+        assert!(!FEW_SHOT_NONFICTION_SCIENCE.contains("был нормализован"));
+        assert!(FEW_SHOT_NONFICTION_SCIENCE.contains("данные нормализовали"));
+    }
+
+    #[test]
+    fn rewritten_nonfiction_few_shots_avoid_known_calques() {
+        assert!(!FEW_SHOT_NONFICTION_BUSINESS.contains("год к году"));
+        assert!(!FEW_SHOT_NONFICTION_PSYCHOLOGY.contains("способны формировать"));
+        assert!(!FEW_SHOT_NONFICTION_FINANCE.contains("обгоняет"));
+        assert!(FEW_SHOT_NONFICTION_FINANCE.contains("обходил"));
+        assert!(
+            FEW_SHOT_NONFICTION_GENERAL
+                .lines()
+                .filter(|l| l.starts_with("SRC:"))
+                .count()
+                == 3
+        );
+    }
+
+    #[test]
+    fn four_fiction_few_shots_exist_and_are_selected() {
+        assert!(FEW_SHOT_FICTION_LITERARY.contains("—"));
+        assert!(FEW_SHOT_FICTION_SCIFI_ACTION.contains("17:39"));
+        assert!(FEW_SHOT_FICTION_IRONY_YA.contains("придурок"));
+        assert!(FEW_SHOT_DRAMA_DIALOGUE.contains("— Я ждала"));
+        assert_eq!(
+            few_shot_for_subgenre("fiction_literary"),
+            FEW_SHOT_FICTION_LITERARY
+        );
+        assert_eq!(
+            few_shot_for_subgenre("sci-fi"),
+            FEW_SHOT_FICTION_SCIFI_ACTION
+        );
+        assert_eq!(few_shot_for_subgenre("ya"), FEW_SHOT_FICTION_IRONY_YA);
+        assert_eq!(few_shot_for_subgenre("drama"), FEW_SHOT_DRAMA_DIALOGUE);
+    }
+
+    #[test]
+    fn subgenre_selector_is_exact_not_substring() {
+        assert_eq!(
+            few_shot_for_subgenre("mainstream"),
+            FEW_SHOT_NONFICTION_GENERAL
+        );
+        assert_eq!(
+            few_shot_for_subgenre("antibiotics"),
+            FEW_SHOT_NONFICTION_GENERAL
+        );
+        assert_eq!(few_shot_for_subgenre("biography"), FEW_SHOT_NONFICTION_BIO);
+        assert_eq!(
+            few_shot_for_subgenre("technical"),
+            FEW_SHOT_NONFICTION_GENERAL
+        );
+        for (label, expected) in [
+            ("business", FEW_SHOT_NONFICTION_BUSINESS),
+            ("bio", FEW_SHOT_NONFICTION_BIO),
+            ("science", FEW_SHOT_NONFICTION_SCIENCE),
+            ("health", FEW_SHOT_NONFICTION_HEALTH),
+            ("psychology", FEW_SHOT_NONFICTION_PSYCHOLOGY),
+            ("finance", FEW_SHOT_NONFICTION_FINANCE),
+            ("journalism", FEW_SHOT_NONFICTION_JOURNALISM),
+            ("general", FEW_SHOT_NONFICTION_GENERAL),
+        ] {
+            assert_eq!(few_shot_for_subgenre(label), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn proofreader_does_not_ask_to_fix_calques_or_syntax() {
+        assert!(!PROOFREADER_PROMPT_TEMPLATE.contains("awkward calques"));
+        assert!(!PROOFREADER_PROMPT_TEMPLATE.contains("Fix spelling, punctuation, grammar, agreement (gender/number/case), typography («», —, …), and"));
+        assert!(PROOFREADER_PROMPT_TEMPLATE.contains("Do NOT change syntax"));
+        assert!(PROOFREADER_PROMPT_TEMPLATE.contains("do NOT \"fix calques\""));
+    }
+
+    #[test]
+    fn fiction_instruction_has_dialogue_paragraph_and_idiolet_rules() {
+        assert!(INSTRUCT_FICTION_FULL.contains("one replica = one paragraph"));
+        assert!(INSTRUCT_FICTION_FULL.contains("— Привет, — сказал он"));
+        assert!(INSTRUCT_FICTION_FULL.contains("idiolect"));
+        assert!(INSTRUCT_FICTION_FULL.contains("crude language"));
+        assert!(INSTRUCT_FICTION_FULL.contains("compensate idioms"));
+    }
+
+    #[test]
+    fn gender_normalization_parity_aliases() {
+        for (raw, expected) in [
+            ("he", Some("he")),
+            ("она", Some("she")),
+            ("female", Some("she")),
+            ("they", Some("they")),
+            ("nonbinary", Some("they")),
+            ("они", Some("they")),
+            ("оно", Some("it")),
+            ("n", Some("it")),
+            ("м", Some("he")),
+            ("ж", Some("she")),
+        ] {
+            assert_eq!(normalize_gender(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn few_shot_for_genre_covers_all_four_fiction_genres() {
+        assert_eq!(
+            few_shot_for_genre(BookGenre::Fiction),
+            FEW_SHOT_FICTION_LITERARY
+        );
+        assert_eq!(
+            few_shot_for_genre(BookGenre::SciFi),
+            FEW_SHOT_FICTION_SCIFI_ACTION
+        );
+        assert_eq!(
+            few_shot_for_genre(BookGenre::Drama),
+            FEW_SHOT_DRAMA_DIALOGUE
+        );
+        assert_eq!(few_shot_for_genre(BookGenre::Ya), FEW_SHOT_FICTION_IRONY_YA);
     }
 }

@@ -361,7 +361,7 @@ impl JobStore {
               source_name TEXT NOT NULL,
               target_name TEXT NOT NULL,
               gender_target TEXT
-                CHECK(gender_target IS NULL OR gender_target IN ('m', 'f', 'n')),
+                CHECK(gender_target IS NULL OR gender_target IN ('m', 'f', 'n', 'they')),
               role TEXT,
               notes TEXT,
               source_language TEXT NOT NULL,
@@ -553,6 +553,14 @@ impl JobStore {
         // manual edits and applied redlines can be undone or reverted cleanly.
         if !migration_applied(&conn, 16)? {
             record_migration(&conn, 16, "v3_0_translation_revisions")?;
+        }
+
+        // Version 17 (RU Book Bible) allows plural non-binary (`they`) entity
+        // gender, requiring a one-time table rebuild on stores created with
+        // the older three-value CHECK constraint.
+        if !migration_applied(&conn, 17)? {
+            rebuild_entities_for_plural_gender(&mut conn)?;
+            record_migration(&conn, 17, "v3_0_entity_plural_non_binary_gender")?;
         }
 
         Ok(())
@@ -1032,6 +1040,50 @@ fn harden_status_tables_inner(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn rebuild_entities_for_plural_gender(conn: &mut Connection) -> rusqlite::Result<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if sql.as_deref().is_some_and(|sql| sql.contains("'they'")) {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE entities_new (
+          id INTEGER PRIMARY KEY,
+          scope_kind TEXT NOT NULL CHECK(scope_kind IN ('global', 'series', 'book')),
+          scope_id TEXT,
+          source_name TEXT NOT NULL,
+          target_name TEXT NOT NULL,
+          gender_target TEXT
+            CHECK(gender_target IS NULL OR gender_target IN ('m', 'f', 'n', 'they')),
+          role TEXT,
+          notes TEXT,
+          source_language TEXT NOT NULL,
+          target_language TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(scope_kind, scope_id, source_name, source_language, target_language)
+        );
+        INSERT INTO entities_new SELECT
+          id, scope_kind, scope_id, source_name, target_name, gender_target,
+          role, notes, source_language, target_language, created_at, updated_at
+        FROM entities;
+        DROP TABLE entities;
+        ALTER TABLE entities_new RENAME TO entities;
+        CREATE INDEX IF NOT EXISTS idx_entity_lookup
+          ON entities(source_language, target_language, scope_kind, scope_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_entities_global_identity
+          ON entities(source_name, source_language, target_language)
+          WHERE scope_kind = 'global';",
+    )?;
+    tx.commit()
 }
 
 fn first_foreign_key_violation(conn: &Connection) -> rusqlite::Result<Option<String>> {

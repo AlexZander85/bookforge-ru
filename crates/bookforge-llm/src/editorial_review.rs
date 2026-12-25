@@ -62,7 +62,7 @@ impl Default for EditorialReviewConfig {
             max_output_tokens: None,
             consistency_budget_tokens: DEFAULT_CONSISTENCY_BUDGET_TOKENS,
             book_title: None,
-            review_language: "English".to_string(),
+            review_language: "default".to_string(),
         }
     }
 }
@@ -310,10 +310,20 @@ where
                 .raw("entities_block", &entities_block)
                 .raw("book_digest", &digest);
 
-            let rendered = library
+            let mut rendered = library
                 .editorial_consistency
                 .render(&vars)
                 .map_err(|err| LlmError::InvalidResponse(err.to_string()))?;
+            crate::ru_prompts::inject_ru_system_addendum_for_genre(
+                &mut rendered.system,
+                &config.target_language,
+                config
+                    .style
+                    .as_ref()
+                    .map(|s| s.rendered_block.as_str())
+                    .unwrap_or(""),
+                config.style.as_ref().and_then(|s| s.genre),
+            );
             let prompt_tokens =
                 estimate_tokens(&rendered.system).saturating_add(estimate_tokens(&rendered.user));
             let max_output_tokens =
@@ -515,7 +525,11 @@ struct AuditPromptContext<'a> {
 fn resolve_review_language(raw: &str, target_language: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-        return "English".to_string();
+        return if crate::ru_prompts::is_russian_target(target_language) {
+            "Russian".to_string()
+        } else {
+            "English".to_string()
+        };
     }
     if trimmed.eq_ignore_ascii_case("target") {
         let target = target_language.trim();
@@ -612,10 +626,20 @@ async fn run_audit_chunk_once<P: LlmProvider>(
     .raw("consistency_block", ctx.consistency_block)
     .json_compact("items_json", &prompt_items);
 
-    let rendered = library
+    let mut rendered = library
         .editorial_audit
         .render(&vars)
         .map_err(|err| LlmError::InvalidResponse(err.to_string()))?;
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
+        &mut rendered.system,
+        &config.target_language,
+        config
+            .style
+            .as_ref()
+            .map(|s| s.rendered_block.as_str())
+            .unwrap_or(""),
+        config.style.as_ref().and_then(|s| s.genre),
+    );
     let prompt_tokens =
         estimate_tokens(&rendered.system).saturating_add(estimate_tokens(&rendered.user));
     let max_output_tokens = clamped_output_cap(
@@ -1734,7 +1758,126 @@ mod tests {
     fn resolve_review_language_defaults_and_resolves_target() {
         assert_eq!(resolve_review_language("", "Italian"), "English");
         assert_eq!(resolve_review_language("default", "Italian"), "English");
+        assert_eq!(resolve_review_language("", "Russian"), "Russian");
+        assert_eq!(resolve_review_language("default", "ru"), "Russian");
         assert_eq!(resolve_review_language("target", "Italian"), "Italian");
         assert_eq!(resolve_review_language("French", "Italian"), "French");
+    }
+
+    #[tokio::test]
+    async fn ru_editorial_review_prompts_carry_contract_and_russian_commentary() {
+        struct CapturingProvider {
+            captured: Arc<Mutex<Vec<(String, String, String)>>>,
+        }
+        impl LlmProvider for CapturingProvider {
+            async fn complete(
+                &self,
+                request: CompletionRequest,
+            ) -> Result<CompletionResponse, LlmError> {
+                let template = request.metadata.prompt_template.clone().unwrap_or_default();
+                self.captured.lock().unwrap().push((
+                    template.clone(),
+                    request.system.clone(),
+                    request.user.clone(),
+                ));
+                let content = if template == "editorial_consistency" {
+                    serde_json::json!({
+                        "summary": "ok",
+                        "consistency_rules": [],
+                        "inconsistencies": []
+                    })
+                } else {
+                    serde_json::json!({ "items": [] })
+                };
+                Ok(CompletionResponse {
+                    content: content.to_string(),
+                    input_tokens: Some(1),
+                    input_cached_tokens: Some(0),
+                    output_tokens: Some(1),
+                    finish_reason: FinishReason::Stop,
+                    provider_latency_ms: 0,
+                    raw: serde_json::json!({}),
+                })
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    supports_json_response_format: true,
+                    supports_usage_tokens: true,
+                }
+            }
+        }
+
+        let segs = vec![sample_segment(
+            "seg_0",
+            0,
+            "Глава I",
+            "b_1",
+            "She stepped out in New Haven.",
+            &[],
+        )];
+        let trans = vec![sample_translation(
+            "seg_0",
+            0,
+            "b_1",
+            "Она вышла в Нью-Хейвене.",
+        )];
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            captured: captured.clone(),
+        };
+        let mut config = TranslationRunConfig {
+            source_language: Some("English".to_string()),
+            target_language: "Russian".to_string(),
+            provider: "test".to_string(),
+            model: "test".to_string(),
+            prompt_version: "v3".to_string(),
+            temperature: 0.0,
+            scheduler: SchedulerConfig {
+                concurrency: 1,
+                max_attempts: 1,
+            },
+            profile: TranslationProfile::Balanced,
+            model_context_tokens: Some(200_000),
+            max_output_tokens: None,
+            batch_max_output_tokens: None,
+            compact_prompts: false,
+            glossary: GlossaryRunConfig::default(),
+            context: ContextRunConfig::default(),
+            context_registry: None,
+            style: Some(crate::StyleRunConfig {
+                rendered_block: "=== Active style guide ===\nGenre: fiction.".to_string(),
+                fingerprint: "ru".to_string(),
+                genre: Some(crate::ru_prompts::BookGenre::Fiction),
+            }),
+            entities: None,
+            pause_signal: None,
+            runtime_settings: None,
+        };
+        let review_config = EditorialReviewConfig::default();
+        run_editorial_review(provider, &segs, &trans, &config, &review_config, None)
+            .await
+            .expect("ru editorial review succeeds");
+        let captured = captured.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|(template, _, _)| template == "editorial_consistency")
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|(template, _, _)| template == "editorial_audit")
+        );
+        for (template, system, user) in captured.iter() {
+            assert!(
+                system.contains("[RU LITERARY & EDITORIAL CONTRACT]"),
+                "{template}"
+            );
+            assert!(
+                user.contains(r#"Editorial commentary language: "Russian""#),
+                "{template}"
+            );
+        }
+        let _ = &mut config;
     }
 }

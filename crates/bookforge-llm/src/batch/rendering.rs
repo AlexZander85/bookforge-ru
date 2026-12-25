@@ -1338,10 +1338,11 @@ pub(crate) fn render_batch_prompt(
         .as_ref()
         .map(|s| s.rendered_block.as_str())
         .unwrap_or("");
-    crate::ru_prompts::inject_ru_system_addendum(
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
         &mut rendered.system,
         &config.target_language,
         style_hint,
+        config.style.as_ref().and_then(|s| s.genre),
     );
     if compact_retry_attempt > 0 {
         rendered.user.push_str(&format!(

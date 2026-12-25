@@ -2340,18 +2340,10 @@ async fn promote_editorial_rules(
                 .map(str::to_string);
             if target_type.eq_ignore_ascii_case("entity") {
                 if seen_entities.insert(source.to_lowercase()) {
-                    let gender_target = item.gender_target.as_deref().and_then(|g| {
-                        match g.trim().to_ascii_lowercase().as_str() {
-                            "m" | "masculine" => {
-                                Some(bookforge_core::entity::EntityGender::Masculine)
-                            }
-                            "f" | "feminine" => {
-                                Some(bookforge_core::entity::EntityGender::Feminine)
-                            }
-                            "n" | "neuter" => Some(bookforge_core::entity::EntityGender::Neuter),
-                            _ => None,
-                        }
-                    });
+                    let gender_target = item
+                        .gender_target
+                        .as_deref()
+                        .and_then(bookforge_core::entity::normalize_gender);
                     let role = item
                         .role
                         .as_deref()

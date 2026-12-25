@@ -16,6 +16,150 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::glossary::GlossaryScopeKind;
+use crate::language::is_russian_language;
+
+/// Explicit book genre used to pick the RU instruction block, few-shot and
+/// default sampling temperature instead of substring-matching free style text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookGenre {
+    Fiction,
+    #[serde(alias = "sci-fi", alias = "scifi", alias = "science_fiction")]
+    SciFi,
+    Drama,
+    Ya,
+    BioMemoir,
+    Nonfiction,
+    Tech,
+    Science,
+    History,
+    Health,
+    Psych,
+    Business,
+    Finance,
+    Journalism,
+}
+
+impl BookGenre {
+    /// Exact parse of a canonical genre label or its common aliases.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let g = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        let genre = match g.as_str() {
+            "fiction" | "novel" | "thriller" | "corporate_thriller" => Self::Fiction,
+            "scifi" | "sci_fi" | "science_fiction" | "hard_scifi" | "hard_sci_fi" => Self::SciFi,
+            "drama" | "drama_dialogue" => Self::Drama,
+            "ya" | "young_adult" | "fiction_irony_ya" => Self::Ya,
+            "bio_memoir" | "biography" | "memoir" | "bio" | "autobiography" => Self::BioMemoir,
+            "nonfiction" | "non_fiction" | "general_nonfiction" => Self::Nonfiction,
+            "tech" | "technology" => Self::Tech,
+            "science" | "popular_science" => Self::Science,
+            "history" | "historical" => Self::History,
+            "health" | "medicine" | "medical" => Self::Health,
+            "psych" | "psychology" => Self::Psych,
+            "business" => Self::Business,
+            "finance" | "economics" | "econ" | "markets" => Self::Finance,
+            "journalism" | "reporting" | "news" => Self::Journalism,
+            _ => return None,
+        };
+        Some(genre)
+    }
+
+    /// Best-effort classification of a legacy free-form style hint. Fiction
+    /// markers win over domain words, so "hard science fiction" never falls
+    /// into nonfiction just because it contains "science".
+    pub fn from_hint(hint: &str) -> Option<Self> {
+        let low = hint.to_ascii_lowercase();
+        let tokens: Vec<&str> = low
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let has = |needle: &str| tokens.contains(&needle);
+        let phrase = |needle: &str| low.contains(needle);
+        if phrase("science fiction") || has("scifi") || phrase("sci-fi") {
+            return Some(Self::SciFi);
+        }
+        if has("fiction") || has("novel") || has("thriller") || has("fantasy") || has("romance") {
+            return Some(Self::Fiction);
+        }
+        if has("drama") {
+            return Some(Self::Drama);
+        }
+        if has("ya") || phrase("young adult") {
+            return Some(Self::Ya);
+        }
+        if has("biography") || has("memoir") || has("bio") || has("autobiography") {
+            return Some(Self::BioMemoir);
+        }
+        if has("journalism") || has("reporting") || has("news") {
+            return Some(Self::Journalism);
+        }
+        if has("finance") || has("economics") || has("econ") || has("markets") {
+            return Some(Self::Finance);
+        }
+        if has("business") {
+            return Some(Self::Business);
+        }
+        if has("psychology") || has("psych") {
+            return Some(Self::Psych);
+        }
+        if has("health") || has("medicine") || has("medical") {
+            return Some(Self::Health);
+        }
+        if has("history") || has("historical") {
+            return Some(Self::History);
+        }
+        if has("science") {
+            return Some(Self::Science);
+        }
+        if has("tech") || has("technology") {
+            return Some(Self::Tech);
+        }
+        if has("nonfiction") || phrase("non-fiction") {
+            return Some(Self::Nonfiction);
+        }
+        None
+    }
+
+    pub fn is_nonfiction(self) -> bool {
+        !matches!(self, Self::Fiction | Self::SciFi | Self::Drama | Self::Ya)
+    }
+
+    /// Default draft-sampling temperature for Russian target profiles.
+    pub fn ru_temperature(self) -> f32 {
+        match self {
+            Self::Fiction | Self::SciFi | Self::Drama | Self::Ya => 0.50,
+            Self::BioMemoir => 0.40,
+            Self::Nonfiction
+            | Self::Tech
+            | Self::Science
+            | Self::History
+            | Self::Health
+            | Self::Psych
+            | Self::Business
+            | Self::Finance
+            | Self::Journalism => 0.30,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fiction => "fiction",
+            Self::SciFi => "sci_fi",
+            Self::Drama => "drama",
+            Self::Ya => "ya",
+            Self::BioMemoir => "bio_memoir",
+            Self::Nonfiction => "nonfiction",
+            Self::Tech => "tech",
+            Self::Science => "science",
+            Self::History => "history",
+            Self::Health => "health",
+            Self::Psych => "psych",
+            Self::Business => "business",
+            Self::Finance => "finance",
+            Self::Journalism => "journalism",
+        }
+    }
+}
 
 /// Narrative register: maps to source-language → target-language voice
 /// conventions. Values are strings so the user can pick conventions
@@ -67,6 +211,24 @@ pub struct StyleSheet {
     pub free_text_instructions: Option<String>,
     #[serde(default)]
     pub do_not: DoNotFields,
+    /// Explicit Russian address matrix, e.g. `"Мария ↔ читатель: вы"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tu_vy_pairs: Vec<String>,
+    /// Calques banned for this book.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banned_calques: Vec<String>,
+    /// Short recap of the previous chapter for scene continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_recap: Option<String>,
+    /// Explicit genre selected from the Book Bible or `--genre`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<BookGenre>,
+    /// Russian `ё` policy: `keep`, `force`, or `strip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yo_policy: Option<String>,
+    /// Narrator grammatical gender for first-person past tense checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrator_gender: Option<String>,
 }
 
 /// Runtime sizing hints that accompany a built-in target-language style.
@@ -106,6 +268,59 @@ pub fn built_in_sizing_policy_for_target(target_language: &str) -> Option<Transl
 /// global and lowest-priority: stored and per-run style sheets are merged
 /// after them and can refine every scalar field.
 pub fn built_in_style_for_target(target_language: &str) -> Option<StyleSheet> {
+    built_in_style_for_target_with_genre(target_language, None)
+}
+
+/// Built-in target profile with an optional explicit genre (from the Book
+/// Bible or `--genre`). Genre is stored on the sheet, never inferred from
+/// arbitrary style text by the prompt layer.
+pub fn built_in_style_for_target_with_genre(
+    target_language: &str,
+    genre: Option<BookGenre>,
+) -> Option<StyleSheet> {
+    if is_russian_language(target_language) {
+        let genre = genre.unwrap_or(BookGenre::Fiction);
+        return Some(StyleSheet {
+            scope_kind: GlossaryScopeKind::Global,
+            scope_id: None,
+            target_language: "Russian".to_string(),
+            register: RegisterFields {
+                narration: Some(
+                    "живой литературный русский: ломай английский порядок слов, ставь рему в конец фразы, дроби громоздкие периоды на два предложения, сохраняя все факты и смыслы"
+                        .to_string(),
+                ),
+                narration_tense: None,
+                dialogue_default: Some(
+                    "русская прямая речь: «— » в начале реплики, одна реплика — один абзац, пунктуация после слов автора — по правилам русского языка"
+                        .to_string(),
+                ),
+                loanword_policy: Some(
+                    "имена, топонимы и названия периодики — практическая транскрипция и склонение по Д. И. Ермоловичу; список do_not_translate из Book Bible соблюдай буквально"
+                        .to_string(),
+                ),
+            },
+            voice: VoiceFields {
+                narrator_register: Some(
+                    "сохраняй голос автора, иронию, грубость и ритм; не смягчай и не канцеляризируй"
+                        .to_string(),
+                ),
+                preserve_anglicisms: Some(false),
+                target_audience: None,
+                gender_of_unspecified_narrator: None,
+            },
+            free_text_instructions: Some(
+                "Думай по-русски и пиши так, как сказал бы русский писатель. Глагол вместо отглагольного существительного и пассива. Начало фразы с «И», «Но», «А» допустимо ради ритма. Атрибуции диалога — естественные («сказал», «спросила»), без штампов. Не подавляй авторский повтор и анафору."
+                    .to_string(),
+            ),
+            do_not: DoNotFields::default(),
+            tu_vy_pairs: Vec::new(),
+            banned_calques: Vec::new(),
+            chapter_recap: None,
+            genre: Some(genre),
+            yo_policy: None,
+            narrator_gender: None,
+        });
+    }
     if !target_language.trim().eq_ignore_ascii_case("Toki Pona") {
         return None;
     }
@@ -157,6 +372,12 @@ pub fn built_in_style_for_target(target_language: &str) -> Option<StyleSheet> {
                 .to_string(),
         ),
         do_not: DoNotFields::default(),
+        tu_vy_pairs: Vec::new(),
+        banned_calques: Vec::new(),
+        chapter_recap: None,
+        genre: None,
+        yo_policy: None,
+        narrator_gender: None,
     })
 }
 
@@ -184,8 +405,16 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
         voice: VoiceFields::default(),
         free_text_instructions: None,
         do_not: DoNotFields::default(),
+        tu_vy_pairs: Vec::new(),
+        banned_calques: Vec::new(),
+        chapter_recap: None,
+        genre: None,
+        yo_policy: None,
+        narrator_gender: None,
     };
     let mut instructions: Vec<String> = Vec::new();
+    let mut tu_vy_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut banned_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut translate_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut punct_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
@@ -231,6 +460,28 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
                 merged.do_not.preserve_punctuation.push(token.clone());
             }
         }
+        if let Some(value) = sheet.chapter_recap.as_ref() {
+            merged.chapter_recap = Some(value.clone());
+        }
+        if let Some(value) = sheet.genre {
+            merged.genre = Some(value);
+        }
+        if let Some(value) = sheet.yo_policy.as_ref() {
+            merged.yo_policy = Some(value.clone());
+        }
+        if let Some(value) = sheet.narrator_gender.as_ref() {
+            merged.narrator_gender = Some(value.clone());
+        }
+        for pair in &sheet.tu_vy_pairs {
+            if tu_vy_seen.insert(pair.clone()) {
+                merged.tu_vy_pairs.push(pair.clone());
+            }
+        }
+        for calque in &sheet.banned_calques {
+            if banned_seen.insert(calque.clone()) {
+                merged.banned_calques.push(calque.clone());
+            }
+        }
     }
     if !instructions.is_empty() {
         merged.free_text_instructions = Some(instructions.join("\n\n"));
@@ -266,6 +517,12 @@ fn has_content(s: &StyleSheet) -> bool {
         || s.free_text_instructions.is_some()
         || !s.do_not.translate_terms.is_empty()
         || !s.do_not.preserve_punctuation.is_empty()
+        || !s.tu_vy_pairs.is_empty()
+        || !s.banned_calques.is_empty()
+        || s.chapter_recap.is_some()
+        || s.genre.is_some()
+        || s.yo_policy.is_some()
+        || s.narrator_gender.is_some()
 }
 
 /// Render the merged style sheet as a prompt block. Empty input returns
@@ -276,6 +533,9 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
         return String::new();
     };
     let mut out = String::from("=== Active style guide ===\n");
+    if let Some(genre) = sheet.genre {
+        out.push_str(&format!("Genre: {}.\n", genre.as_str()));
+    }
     if let Some(narration) = &sheet.register.narration {
         let mut line = format!("Register: {narration}");
         if let Some(tense) = &sheet.register.narration_tense {
@@ -303,6 +563,27 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
     }
     if let Some(preserve) = sheet.voice.preserve_anglicisms {
         out.push_str(&format!("Preserve anglicisms: {preserve}.\n"));
+    }
+    if !sheet.tu_vy_pairs.is_empty() {
+        out.push_str(&format!(
+            "Address pairs (ты/вы): {}.\n",
+            sheet.tu_vy_pairs.join("; ")
+        ));
+    }
+    if !sheet.banned_calques.is_empty() {
+        out.push_str(&format!(
+            "Banned calques: {}.\n",
+            sheet.banned_calques.join("; ")
+        ));
+    }
+    if let Some(recap) = &sheet.chapter_recap {
+        out.push_str(&format!("Chapter recap: {recap}.\n"));
+    }
+    if let Some(policy) = &sheet.yo_policy {
+        out.push_str(&format!("Ё policy: {policy}.\n"));
+    }
+    if let Some(gender) = &sheet.narrator_gender {
+        out.push_str(&format!("Narrator gender: {gender}.\n"));
     }
     if !sheet.do_not.preserve_punctuation.is_empty() {
         out.push_str(&format!(
@@ -361,6 +642,12 @@ mod tests {
             voice: VoiceFields::default(),
             free_text_instructions: None,
             do_not: DoNotFields::default(),
+            tu_vy_pairs: Vec::new(),
+            banned_calques: Vec::new(),
+            chapter_recap: None,
+            genre: None,
+            yo_policy: None,
+            narrator_gender: None,
         }
     }
 
@@ -490,5 +777,100 @@ mod tests {
         let f2 = style_fingerprint(None);
         assert_eq!(f1, f2);
         assert_ne!(f1, "");
+    }
+
+    #[test]
+    fn legacy_style_sheet_json_deserializes_with_defaults_for_new_fields() {
+        let legacy = serde_json::json!({
+            "scope_kind": "book",
+            "scope_id": "book_a",
+            "target_language": "Russian",
+            "register": {"dialogue_default": "вы"},
+            "voice": {},
+            "do_not": {}
+        });
+        let sheet: StyleSheet = serde_json::from_value(legacy).expect("legacy sheet parses");
+        assert!(sheet.tu_vy_pairs.is_empty());
+        assert!(sheet.banned_calques.is_empty());
+        assert!(sheet.chapter_recap.is_none());
+        assert!(sheet.genre.is_none());
+        assert!(sheet.yo_policy.is_none());
+        assert!(sheet.narrator_gender.is_none());
+    }
+
+    #[test]
+    fn russian_style_sheet_round_trips_new_fields() {
+        let mut sheet = sheet(GlossaryScopeKind::Book, "Russian");
+        sheet.tu_vy_pairs = vec!["Мария ↔ читатель: вы".to_string()];
+        sheet.banned_calques = vec!["делать разницу".to_string()];
+        sheet.chapter_recap = Some("Героиня уехала в Париж".to_string());
+        sheet.genre = Some(BookGenre::BioMemoir);
+        sheet.yo_policy = Some("keep".to_string());
+        sheet.narrator_gender = Some("f".to_string());
+        let json = serde_json::to_string(&sheet).unwrap();
+        let restored: StyleSheet = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, sheet);
+        let rendered = render_style_block(Some(&restored));
+        assert!(rendered.contains("Address pairs (ты/вы): Мария ↔ читатель: вы."));
+        assert!(rendered.contains("Banned calques: делать разницу."));
+        assert!(rendered.contains("Chapter recap: Героиня уехала в Париж."));
+        assert!(rendered.contains("Genre: bio_memoir."));
+        assert!(rendered.contains("Ё policy: keep."));
+        assert!(rendered.contains("Narrator gender: f."));
+    }
+
+    #[test]
+    fn russian_built_in_profile_selects_explicit_genre() {
+        let fiction = built_in_style_for_target_with_genre("ru", Some(BookGenre::Nonfiction))
+            .expect("ru built-in");
+        assert_eq!(fiction.genre, Some(BookGenre::Nonfiction));
+        assert_eq!(fiction.target_language, "Russian");
+        assert!(built_in_style_for_target("Russian").is_some());
+        assert!(built_in_style_for_target("Italian").is_none());
+    }
+
+    #[test]
+    fn genre_parse_table_classifies_fiction_vs_nonfiction() {
+        assert_eq!(BookGenre::parse("hard sci-fi"), Some(BookGenre::SciFi));
+        assert_eq!(
+            BookGenre::parse("corporate thriller"),
+            Some(BookGenre::Fiction)
+        );
+        assert!(!BookGenre::parse("hard sci-fi").unwrap().is_nonfiction());
+        assert!(
+            !BookGenre::parse("corporate thriller")
+                .unwrap()
+                .is_nonfiction()
+        );
+        for (label, expected) in [
+            ("history", BookGenre::History),
+            ("health", BookGenre::Health),
+            ("psych", BookGenre::Psych),
+            ("econ", BookGenre::Finance),
+        ] {
+            let parsed = BookGenre::parse(label).expect(label);
+            assert_eq!(parsed, expected, "{label}");
+            assert!(parsed.is_nonfiction(), "{label}");
+        }
+    }
+
+    #[test]
+    fn legacy_hint_classifier_does_not_turn_science_fiction_into_nonfiction() {
+        assert!(
+            !BookGenre::from_hint("hard science fiction")
+                .unwrap()
+                .is_nonfiction()
+        );
+        assert!(
+            !BookGenre::from_hint("corporate thriller")
+                .unwrap()
+                .is_nonfiction()
+        );
+        assert!(BookGenre::from_hint("history").unwrap().is_nonfiction());
+        assert!(
+            BookGenre::from_hint("health psychology")
+                .unwrap()
+                .is_nonfiction()
+        );
     }
 }

@@ -36,7 +36,7 @@ Active style guide (apply consistently to every item):
 {{style_guide_block}}
 ```
 
-Entity grammatical agreement (use for adjective/article concord across all items):
+Entity grammatical agreement (use for gender, number, and case agreement across all items):
 
 ```txt
 {{entity_agreement_block}}

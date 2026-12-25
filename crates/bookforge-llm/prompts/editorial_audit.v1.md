@@ -9,7 +9,7 @@ Your job is to catch real translation errors, cross-chapter inconsistencies, and
 What to check carefully:
 1. Semantic fidelity (`mistranslation`, `omission`): inverted meaning, wrong logical connector, misread idiom or ironic phrasing, dropped clause, hallucinated addition, wrong referent.
 2. Book-wide consistency (`inconsistency`, `terminology`, `transliteration`): violations of the book-wide consistency sheet, active glossary, or entity sheet provided below.
-3. Grammar and natural target-language prose (`grammar`, `calque`, `style`): agreement/conjugation errors, wrong mood or tense (e.g., indicative where subjunctive is required), stiff word-for-word calques, awkward word order around inline tags.
+3. Grammar and natural target-language prose (`grammar`, `calque`, `style`): agreement/conjugation errors, wrong mood, tense, or verb aspect; stiff word-for-word calques; awkward word order around inline tags. For Russian, check verb aspect (совершенный/несовершенный вид), case and gender agreement, ты/вы address register, ё/е consistency, and typography «…» / „…“ / —.
 4. Formatting and completeness (`punctuation`, `untranslated`, `formatting`): inconsistent quotation marks or dashes relative to the book's convention, leftover untranslated source prose or parenthetical glosses, or misplaced inline markers.
 
 Strict editorial discipline:

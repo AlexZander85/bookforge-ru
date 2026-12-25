@@ -8,21 +8,21 @@ Your goal is to establish authoritative, publication-grade decisions BEFORE Segm
 
 Deliver three tightly curated sections:
 1. `entities`: Recurring people, characters, historical figures, places, organizations, periodicals, and named items whose spelling, transliteration, or grammatical gender in {{target_language}} must stay uniform across the entire book.
-   - Include `gender_target` (`"m"`, `"f"`, `"n"`, or `null`) whenever grammatical agreement in {{target_language}} depends on it.
+   - Include `gender_target` (`"m"`, `"f"`, `"n"`, `"they"`, or `null`) whenever grammatical agreement in {{target_language}} depends on it.
    - Include a concise `role` (e.g., `"author"`, `"Marxist theorist"`, `"newspaper"`, `"city"`) and optional `notes` (e.g., transliteration rule, title/honorific handling).
 2. `glossary_terms`: High-value conceptual, technical, political, philosophical, or narrative terms whose rendering should remain canonical across chapters, plus key titles or expressions.
    - Do NOT pad the list with ordinary everyday vocabulary or stop words. Focus on recurring domain concepts, recurring ironic/key phrases, and tricky polysemous terms.
    - Choose `category` from `"person"`, `"place"`, `"object"`, `"invented"`, `"style"`, `"phrase"`, or `"other"`.
 3. `style`: Concrete, actionable translation style and typography guidance for {{target_language}}:
    - `narration`: overall prose style and cadence.
-   - `narration_tense`: target narrative tense convention (e.g., `passato prossimo` / `passato remoto` / `presente storico` for Italian, etc.).
+   - `narration_tense`: target narrative tense convention (for example past simple or present historic in English, passé simple in French, or past tense in Russian).
    - `dialogue_default`: dialogue and quotation register and formatting.
    - `loanword_policy`: when to translate vs preserve foreign words, periodical names, or loanwords.
    - `narrator_register`: voice formality/tone (e.g., `"formal academic"`, `"incisive polemical"`, `"warm literary"`).
    - `preserve_anglicisms`: boolean (`true` or `false`).
    - `target_audience`: intended target readership.
    - `do_not_translate`: array of terms, journal titles, Latin/foreign phrases, or proper names to keep verbatim in the source form.
-   - `preserve_punctuation`: array of target-language punctuation conventions to enforce uniformly (e.g., `["« »", "’"]` for Italian guillemets and curly apostrophes, or `["—"]`).
+   - `preserve_punctuation`: array of target-language punctuation conventions to enforce uniformly (for example `["« »", "„…“", "—", "…"]`).
    - `free_text_instructions`: 2-5 concise bullet-style or sentence rules covering the single most important pitfalls for this specific book (punctuation quotes, apostrophes, footnotes, ironic quotation marks, cited titles, register).
 
 Discipline:
@@ -47,7 +47,7 @@ Return ONLY a JSON object with this exact shape:
     {
       "source_name": "Original name in source text",
       "target_name": "Canonical spelling or transliteration in target language",
-      "gender_target": "m|f|n|null",
+      "gender_target": "m|f|n|they|null",
       "role": "concise role or null",
       "notes": "optional short note or null"
     }
@@ -71,7 +71,7 @@ Return ONLY a JSON object with this exact shape:
     "target_audience": "intended audience or null",
     "gender_of_unspecified_narrator": null,
     "do_not_translate": ["term kept verbatim"],
-    "preserve_punctuation": ["« »", "’"],
+    "preserve_punctuation": ["« »", "„…“", "—", "…"],
     "free_text_instructions": "2-4 concise book-specific editorial rules for consistent translation."
   }
 }

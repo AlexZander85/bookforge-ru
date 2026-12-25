@@ -69,6 +69,13 @@ const ISO_639_1_NAMES: &[(&str, &str)] = &[
     ("zh", "Chinese"),
 ];
 
+/// True when the target language denotes Russian (`ru`, `ru-RU`, `Russian`, «русский»).
+pub fn is_russian_language(language: &str) -> bool {
+    let low = language.trim().to_ascii_lowercase();
+    let primary = low.split(['-', '_']).next().unwrap_or("");
+    matches!(primary, "ru" | "rus" | "russian") || low.contains("русск")
+}
+
 /// The language as a prompt should name it: `Italian (it)` for a known
 /// ISO 639-1 code, also with a region or script subtag (`pt-BR` becomes
 /// `Portuguese (pt-BR)`); any other value trimmed but otherwise unchanged.

@@ -91,9 +91,9 @@ pub struct EditorialReviewArgs {
     pub no_consistency_pass: bool,
 
     /// Language used for all editorial commentary (`summary`, `guidance`, and
-    /// finding messages). Defaults to `English`; pass `target` to match the
-    /// book's target language.
-    #[arg(long, default_value = "English")]
+    /// finding messages). Defaults to `Russian` for Russian targets, `English`
+    /// otherwise; pass `target` to match the book's target language.
+    #[arg(long, default_value = "")]
     pub review_language: String,
 
     /// Maximum concurrent Pass 2 audit requests.
@@ -360,6 +360,9 @@ pub(crate) async fn execute_editorial_review(
         (!snapshot.style_rendered_block.trim().is_empty()).then(|| StyleRunConfig {
             rendered_block: snapshot.style_rendered_block.clone(),
             fingerprint: snapshot.style_fingerprint.clone(),
+            genre: bookforge_llm::ru_prompts::genre_from_style_block(
+                &snapshot.style_rendered_block,
+            ),
         });
     let entities_run_config =
         (!snapshot.entities_rendered_block.trim().is_empty()).then(|| EntityRunConfig {

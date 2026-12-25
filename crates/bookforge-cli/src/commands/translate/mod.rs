@@ -134,6 +134,10 @@ pub(crate) struct PreparedStyle {
     pub run_config: Option<StyleRunConfig>,
     pub fingerprint: String,
     pub rendered_block: String,
+    pub genre: Option<bookforge_core::style::BookGenre>,
+    /// RU books with explicit ты/вы address pairs or a first-person narrator
+    /// need strict prior-context delivery at scene boundaries.
+    pub needs_scene_strict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -191,7 +195,8 @@ pub(crate) fn prepare_entities_run_config(
         })
         .collect();
     let merged = bookforge_core::entity::merge_scope_entities(&active);
-    let rendered_block = bookforge_core::entity::render_entity_agreement_block(&merged);
+    let rendered_block =
+        bookforge_core::entity::render_entity_agreement_block_for_target(&merged, target_language);
     let fingerprint = bookforge_core::entity::entities_fingerprint(&merged);
     let run_config = if rendered_block.is_empty() {
         None
@@ -217,7 +222,20 @@ pub(crate) fn prepare_style_run_config(
     target_language: &str,
     book_id: Option<&str>,
     series_id: Option<&str>,
+    genre: Option<&str>,
 ) -> Result<PreparedStyle> {
+    let explicit_genre = genre
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            bookforge_core::style::BookGenre::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown --genre '{raw}'; expected fiction|sci_fi|drama|ya|bio_memoir|\
+                     nonfiction|tech|science|history|health|psych|business|finance|journalism"
+                )
+            })
+        })
+        .transpose()?;
     for path in style_files {
         let sheet = crate::commands::style::read_style_file(path)?;
         let content_toml = std::fs::read_to_string(path)?;
@@ -237,9 +255,12 @@ pub(crate) fn prepare_style_run_config(
     // contract. User sheets are appended afterwards, so equal-scope scalar
     // values from an explicit sheet win during the stable merge.
     let mut parsed: Vec<bookforge_core::style::StyleSheet> =
-        bookforge_core::style::built_in_style_for_target(target_language)
-            .into_iter()
-            .collect();
+        bookforge_core::style::built_in_style_for_target_with_genre(
+            target_language,
+            explicit_genre,
+        )
+        .into_iter()
+        .collect();
     for record in &stored {
         match crate::commands::style::parse_style_toml(&record.content_toml) {
             Ok(sheet) => parsed.push(sheet),
@@ -249,21 +270,51 @@ pub(crate) fn prepare_style_run_config(
             ),
         }
     }
-    let merged = bookforge_core::style::merge_style_sheets(&parsed);
+    let mut merged = bookforge_core::style::merge_style_sheets(&parsed);
+    if let Some(explicit) = explicit_genre {
+        if let Some(sheet) = merged.as_mut() {
+            sheet.genre = Some(explicit);
+        } else {
+            merged = Some(bookforge_core::style::StyleSheet {
+                scope_kind: bookforge_core::GlossaryScopeKind::Book,
+                scope_id: book_id.map(str::to_string),
+                target_language: target_language.to_string(),
+                register: bookforge_core::style::RegisterFields::default(),
+                voice: bookforge_core::style::VoiceFields::default(),
+                free_text_instructions: None,
+                do_not: bookforge_core::style::DoNotFields::default(),
+                tu_vy_pairs: Vec::new(),
+                banned_calques: Vec::new(),
+                chapter_recap: None,
+                genre: Some(explicit),
+                yo_policy: None,
+                narrator_gender: None,
+            });
+        }
+    }
     let rendered_block = bookforge_core::style::render_style_block(merged.as_ref());
     let fingerprint = bookforge_core::style::style_fingerprint(merged.as_ref());
+    let genre = merged.as_ref().and_then(|sheet| sheet.genre);
+    let needs_scene_strict = merged.as_ref().is_some_and(|sheet| {
+        !sheet.tu_vy_pairs.is_empty()
+            || sheet.narrator_gender.is_some()
+            || sheet.voice.gender_of_unspecified_narrator.is_some()
+    });
     let run_config = if rendered_block.is_empty() {
         None
     } else {
         Some(StyleRunConfig {
             rendered_block: rendered_block.clone(),
             fingerprint: fingerprint.clone(),
+            genre,
         })
     };
     Ok(PreparedStyle {
         run_config,
         fingerprint,
         rendered_block,
+        genre,
+        needs_scene_strict,
     })
 }
 

@@ -716,7 +716,7 @@ fn toki_pona_translation_automatically_activates_built_in_style() {
     let db_path = temp_path("toki_pona_style.sqlite");
     let store = JobStore::open(&db_path).expect("store should open");
 
-    let prepared = prepare_style_run_config(&store, &[], "Toki Pona", None, None)
+    let prepared = prepare_style_run_config(&store, &[], "Toki Pona", None, None, None)
         .expect("Toki Pona style should prepare");
 
     let run_config = prepared
@@ -730,6 +730,75 @@ fn toki_pona_translation_automatically_activates_built_in_style() {
     );
     assert_eq!(run_config.fingerprint, prepared.fingerprint);
 
+    let _ = fs::remove_file(db_path);
+}
+
+#[test]
+fn ru_genre_nonfiction_selects_nonfiction_builtin_without_style() {
+    let db_path = temp_path("ru_genre_style.sqlite");
+    let store = JobStore::open(&db_path).expect("store should open");
+    let prepared = prepare_style_run_config(&store, &[], "Russian", None, None, Some("nonfiction"))
+        .expect("ru built-in style should prepare");
+    assert_eq!(
+        prepared.genre,
+        Some(bookforge_core::style::BookGenre::Nonfiction)
+    );
+    let addendum =
+        bookforge_llm::russian_system_addendum_for_genre(&prepared.rendered_block, prepared.genre);
+    assert!(addendum.contains("GENRE: NONFICTION"));
+    assert!(!addendum.contains("GENRE: FICTION"));
+    assert!(prepared.rendered_block.contains("Genre: nonfiction."));
+    let _ = fs::remove_file(db_path);
+}
+
+#[test]
+fn ru_live_entities_render_with_russian_past_tense_examples() {
+    let db_path = temp_path("ru_entities.sqlite");
+    let store = JobStore::open(&db_path).expect("store should open");
+    store
+        .upsert_entities(&[
+            bookforge_store::NewEntity {
+                scope_kind: bookforge_core::GlossaryScopeKind::Book,
+                scope_id: Some("book1"),
+                source_name: "Ann",
+                target_name: "Анна",
+                gender_target: Some(bookforge_core::EntityGender::Feminine),
+                role: None,
+                notes: None,
+                source_language: "English",
+                target_language: "Russian",
+            },
+            bookforge_store::NewEntity {
+                scope_kind: bookforge_core::GlossaryScopeKind::Book,
+                scope_id: Some("book1"),
+                source_name: "Bob",
+                target_name: "Боб",
+                gender_target: Some(bookforge_core::EntityGender::Masculine),
+                role: None,
+                notes: None,
+                source_language: "English",
+                target_language: "Russian",
+            },
+            bookforge_store::NewEntity {
+                scope_kind: bookforge_core::GlossaryScopeKind::Book,
+                scope_id: Some("book1"),
+                source_name: "Sam",
+                target_name: "Сэм",
+                gender_target: Some(bookforge_core::EntityGender::PluralNonBinary),
+                role: None,
+                notes: None,
+                source_language: "English",
+                target_language: "Russian",
+            },
+        ])
+        .expect("entities insert");
+    let prepared =
+        prepare_entities_run_config(&store, &[], Some("English"), "Russian", Some("book1"), None)
+            .expect("entities prepare");
+    assert!(prepared.rendered_block.contains("- Анна — она (сказала)"));
+    assert!(prepared.rendered_block.contains("- Боб — он (сказал)"));
+    assert!(prepared.rendered_block.contains("- Сэм — они (сказали)"));
+    assert!(!prepared.rendered_block.contains(": feminine"));
     let _ = fs::remove_file(db_path);
 }
 
@@ -1298,6 +1367,7 @@ fn translate_args_with_preset(
         strict_epubcheck: false,
         book_id: None,
         auto_bible: false,
+        genre: None,
         series_id: None,
         glossary: Vec::new(),
         glossary_budget_tokens: 800,

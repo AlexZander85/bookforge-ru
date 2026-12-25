@@ -13,7 +13,7 @@ Rules:
 - Translate every passage once under its own item ID. Preserve deliberate source repetition; do not add repetitions or copy neighboring items. Do not add or omit meaning.
 - Write natural {{target_language}} prose with strict grammatical concord and mood; avoid literal word-for-word calques of {{source_language}} syntax, idioms, or discourse transitions.
 - Preserve tone, register, paragraph flow, and authorial style.
-- Keep one consistent transliteration convention for personal names, places, and periodical titles throughout the book (default to source spelling unless the style guide, glossary, or prior translated segments specify another form).
+- Keep one consistent form for personal names, places, and periodical titles throughout the book: follow the active style guide, glossary, and Book Bible; where none is given, use the target language's standard practical transcription and case declension (for Russian, per D. I. Ermolovich), and honor every `do_not_translate` entry. For Russian, write names in Cyrillic transcription, never leaving them in Latin source spelling unless `do_not_translate` requires it.
 - Preserve numbers, URLs, emails, filenames, code-like spans, and protected spans exactly unless translation is clearly required.
 - Keep bibliographic identifiers and cited work titles as written unless explicit glossary/title guidance supplies a translation. Translate ordinary quoted prose and surrounding commentary.
 - Use natural {{target_language}} typographic quotation marks consistently; escape any straight double quote inside a JSON string as \".
@@ -36,7 +36,7 @@ Active style guide (apply consistently to every item):
 {{style_guide_block}}
 ```
 
-Entity grammatical agreement (use for adjective/article concord across all items):
+Entity grammatical agreement (use for gender, number, and case agreement across all items):
 
 ```txt
 {{entity_agreement_block}}

@@ -31,7 +31,9 @@ pub use control::{
     read_control_file, run_dir_for_job, write_control_file,
 };
 pub use entity::{
-    Entity, EntityGender, entities_fingerprint, merge_scope_entities, render_entity_agreement_block,
+    Entity, EntityGender, entities_fingerprint, merge_scope_entities, normalize_gender,
+    render_entity_agreement_block, render_entity_agreement_block_for_target,
+    render_entity_agreement_block_ru,
 };
 pub use error::{BookforgeError, Result};
 pub use glossary::{
@@ -50,6 +52,7 @@ pub use run_snapshot::{
 pub use scheduler::SchedulerConfig;
 pub use script::{ScriptClass, is_space_delimited, script_class, script_counts};
 pub use style::{
-    DoNotFields, RegisterFields, StyleSheet, VoiceFields, merge_style_sheets, render_style_block,
+    BookGenre, DoNotFields, RegisterFields, StyleSheet, VoiceFields, built_in_style_for_target,
+    built_in_style_for_target_with_genre, merge_style_sheets, render_style_block,
     style_fingerprint,
 };

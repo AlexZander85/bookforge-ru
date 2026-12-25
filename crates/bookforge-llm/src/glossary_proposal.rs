@@ -248,12 +248,18 @@ where
         bookforge_core::language::prompt_language_name(target_language),
     )
     .json_compact("items_json", &items);
-    let rendered = template
+    let mut rendered = template
         .render(&vars)
         .map_err(|error| ProposalBatchRequestError {
             error: LlmError::Provider(error.to_string()),
             usage: ProposalUsage::for_request(0),
         })?;
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
+        &mut rendered.system,
+        target_language,
+        "",
+        None,
+    );
     let estimated_input_tokens =
         estimate_tokens(&rendered.system).saturating_add(estimate_tokens(&rendered.user));
     let request_usage = ProposalUsage::for_request(estimated_input_tokens);
@@ -792,5 +798,67 @@ mod tests {
         assert_eq!(run.failures[0].candidate_ids, vec![2]);
         assert!(run.failures[0].error.contains("unknown ID 1"), "{run:?}");
         assert_eq!(run.request_count, 3);
+    }
+
+    #[tokio::test]
+    async fn ru_glossary_proposal_prompt_carries_russian_contract() {
+        struct CapturingProvider {
+            requests: std::sync::Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
+        }
+        impl LlmProvider for CapturingProvider {
+            async fn complete(
+                &self,
+                request: CompletionRequest,
+            ) -> Result<CompletionResponse, LlmError> {
+                self.requests.lock().unwrap().push(request);
+                Ok(CompletionResponse {
+                    content: serde_json::json!({
+                        "proposals": [{
+                            "id": 7,
+                            "target_text": "фантазматрон",
+                            "policy": "recreate",
+                            "reason": "Сохраняет механический суффикс."
+                        }]
+                    })
+                    .to_string(),
+                    input_tokens: Some(10),
+                    input_cached_tokens: Some(0),
+                    output_tokens: Some(5),
+                    finish_reason: FinishReason::Stop,
+                    provider_latency_ms: 1,
+                    raw: serde_json::Value::Null,
+                })
+            }
+
+            fn capabilities(&self) -> crate::ProviderCapabilities {
+                crate::ProviderCapabilities {
+                    supports_json_response_format: true,
+                    supports_usage_tokens: true,
+                }
+            }
+        }
+
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            requests: requests.clone(),
+        };
+        propose_glossary_renderings(
+            &provider,
+            "English",
+            "Russian",
+            &[input(7, "phantasmatron")],
+            "test",
+            "test",
+            1_024,
+        )
+        .await
+        .expect("proposal succeeds");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured[0]
+                .system
+                .contains("[RU LITERARY & EDITORIAL CONTRACT]")
+        );
     }
 }

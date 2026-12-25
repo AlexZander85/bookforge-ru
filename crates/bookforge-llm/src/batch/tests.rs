@@ -1940,6 +1940,7 @@ async fn rendered_prompt_context_budget_never_calls_translation_or_repair_provid
     config.style = Some(crate::StyleRunConfig {
         rendered_block: "Use brief sentences. ".repeat(400),
         fingerprint: "oversized-style".into(),
+        genre: None,
     });
     let translated = translate_batches_with_callback(
         provider,
@@ -5352,5 +5353,267 @@ fn repacking_preserves_limits_estimates_and_item_order() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn ru_batch_prompt_injects_contract_and_explicit_genre() {
+    let batch = make_two_item_batch();
+    let mut config = test_run_config();
+    config.target_language = "Russian".to_string();
+    config.style = Some(crate::StyleRunConfig {
+        rendered_block: "=== Active style guide ===\nGenre: sci_fi.".to_string(),
+        fingerprint: "ru-style".to_string(),
+        genre: Some(crate::ru_prompts::BookGenre::SciFi),
+    });
+    for compact in [false, true] {
+        config.compact_prompts = compact;
+        let rendered = render_batch_prompt(&batch, &config, &PromptLibrary::embedded(), "", 0)
+            .expect("ru batch prompt renders");
+        assert!(
+            rendered
+                .system
+                .contains("[RU LITERARY & EDITORIAL CONTRACT]")
+        );
+        assert!(rendered.system.contains("GENRE: FICTION"));
+        assert!(rendered.system.contains("17:39"));
+        assert!(rendered.system.contains("Ермоловичу"));
+        assert!(!rendered.system.contains("default to source spelling"));
+    }
+}
+
+#[tokio::test]
+async fn ru_batch_repair_prompt_carries_contract() {
+    struct RepairCaptureProvider {
+        calls: Mutex<usize>,
+        item_id: String,
+        captured: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl LlmProviderTrait for RepairCaptureProvider {
+        async fn complete(&self, request: CompletionRequest) -> ProviderResult<CompletionResponse> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let call = *calls;
+            drop(calls);
+            self.captured.lock().unwrap().push((
+                request.metadata.prompt_template.clone().unwrap_or_default(),
+                request.system.clone(),
+            ));
+            let translation = if call == 1 { "" } else { "Привет" };
+            let content = serde_json::json!({
+                "items": [{"id": self.item_id, "translation": translation}]
+            })
+            .to_string();
+            Ok(CompletionResponse {
+                content,
+                input_tokens: Some(1),
+                input_cached_tokens: Some(0),
+                output_tokens: Some(1),
+                finish_reason: FinishReason::Stop,
+                provider_latency_ms: 0,
+                raw: serde_json::json!({}),
+            })
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                supports_json_response_format: true,
+                supports_usage_tokens: true,
+            }
+        }
+    }
+
+    let segment = make_segment("seg1", vec![plain_block("Hello")], vec![]);
+    let segments = vec![segment];
+    let batch_cfg = BatchConfig {
+        enabled: true,
+        target_tokens: 1000,
+        max_items: 64,
+        adaptive_sizing: false,
+        split_on_json_failure: true,
+        repair_invalid_items: true,
+    };
+    let batches = build_translation_batches(&segments, &batch_cfg, TranslationProfile::Balanced);
+    let item_id = batches[0].items[0].item_id.clone();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let provider = RepairCaptureProvider {
+        calls: Mutex::new(0),
+        item_id,
+        captured: captured.clone(),
+    };
+    let mut config = test_run_config();
+    config.target_language = "Russian".to_string();
+    config.style = Some(crate::StyleRunConfig {
+        rendered_block: "=== Active style guide ===\nGenre: fiction.".to_string(),
+        fingerprint: "ru".to_string(),
+        genre: Some(crate::ru_prompts::BookGenre::Fiction),
+    });
+    translate_batches_with_callback(
+        provider,
+        batches,
+        &segments,
+        &config,
+        Arc::new(TelemetryLog::new()),
+        None,
+        None,
+        Arc::new(bookforge_core::NullProgressSink),
+        None,
+        |_| Ok(()),
+    )
+    .await
+    .expect("repair batch should succeed");
+    let captured = captured.lock().unwrap();
+    assert!(
+        captured
+            .iter()
+            .any(|(template, _)| template == "translate_batch_repair")
+    );
+    for (template, system) in captured.iter() {
+        assert!(
+            system.contains("[RU LITERARY & EDITORIAL CONTRACT]"),
+            "{template}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch_http_attempt_zero_uses_genre_profile_temperature() {
+    use crate::ru_prompts::BookGenre;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn capture_for(genre: BookGenre) -> Option<f64> {
+        let segment = make_segment("seg1", vec![plain_block("Hello")], vec![]);
+        let segments = vec![segment];
+        let batch_cfg = BatchConfig {
+            enabled: true,
+            target_tokens: 1000,
+            max_items: 64,
+            adaptive_sizing: false,
+            split_on_json_failure: true,
+            repair_invalid_items: true,
+        };
+        let mut batches =
+            build_translation_batches(&segments, &batch_cfg, TranslationProfile::Balanced);
+        assert_eq!(batches.len(), 1);
+        let item_id = batches.pop().unwrap().items[0].item_id.clone();
+        let batches =
+            build_translation_batches(&segments, &batch_cfg, TranslationProfile::Balanced);
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(err) => panic!("listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let server_captured = captured.clone();
+        let handle = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut scratch = [0_u8; 4096];
+            let mut body_len = 0usize;
+            let mut header_end = None;
+            while header_end.is_none() {
+                let n = stream.read(&mut scratch).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&scratch[..n]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..pos]).to_ascii_lowercase();
+                    body_len = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    header_end = Some(pos + 4);
+                }
+            }
+            let header_end = header_end.unwrap();
+            while request.len() < header_end + body_len {
+                let n = stream.read(&mut scratch).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&scratch[..n]);
+            }
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&request[header_end..])
+                && let Some(temp) = json.get("temperature").and_then(|v| v.as_f64())
+            {
+                server_captured.lock().unwrap().push(temp);
+            }
+            let items = serde_json::json!({
+                "items": [{"id": item_id, "translation": "Привет"}]
+            })
+            .to_string();
+            let body = serde_json::json!({
+                "choices": [{"message": {"content": items}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+            })
+            .to_string();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while matches!(stream.read(&mut scratch).await, Ok(read) if read > 0) {}
+            })
+            .await;
+        });
+
+        let provider = crate::OpenAiCompatibleProvider::new(crate::OpenAiCompatibleConfig {
+            base_url: format!("http://{addr}"),
+            api_key_env: "OLLAMA_API_KEY".to_string(),
+            model: "test-model".to_string(),
+            timeout_seconds: 10,
+            provider_max_attempts: 1,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
+            retry_after_policy: bookforge_core::RetryAfterPolicy::RespectHeader,
+            max_backoff_seconds: 1,
+            max_idle_per_host: 4,
+            json_mode: bookforge_core::JsonMode::PromptOnly,
+        })
+        .unwrap();
+        let mut config = test_run_config();
+        config.target_language = "Russian".to_string();
+        config.provider = "test".to_string();
+        config.temperature =
+            crate::default_temperature_for_target("Russian", Some(genre)).expect("ru profile");
+
+        let translations = translate_batches_with_callback(
+            provider,
+            batches,
+            &segments,
+            &config,
+            Arc::new(TelemetryLog::new()),
+            None,
+            None,
+            Arc::new(bookforge_core::NullProgressSink),
+            None,
+            |_| Ok(()),
+        )
+        .await
+        .expect("mock HTTP batch should succeed");
+        let _ = handle.await;
+        assert_eq!(translations.len(), 1);
+        let temps = captured.lock().unwrap().clone();
+        temps.first().copied()
+    }
+
+    for (genre, expected) in [
+        (BookGenre::Fiction, 0.50),
+        (BookGenre::Nonfiction, 0.30),
+        (BookGenre::BioMemoir, 0.40),
+    ] {
+        let actual = capture_for(genre).await.expect("mock HTTP temperature");
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "{genre:?}: expected {expected}, got {actual}"
+        );
     }
 }

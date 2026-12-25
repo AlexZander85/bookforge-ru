@@ -2209,7 +2209,18 @@ where
                         .map_err(|error| {
                             LlmError::Provider(format!("failed to render repair prompt: {error}"))
                         })
-                        .and_then(|rendered| {
+                        .and_then(|mut rendered| {
+                            let style_hint = config
+                                .style
+                                .as_ref()
+                                .map(|style| style.rendered_block.as_str())
+                                .unwrap_or("");
+                            crate::ru_prompts::inject_ru_system_addendum_for_genre(
+                                &mut rendered.system,
+                                &config.target_language,
+                                style_hint,
+                                config.style.as_ref().and_then(|style| style.genre),
+                            );
                             max_output_tokens = cap_rendered_batch_output_tokens(
                                 max_output_tokens,
                                 &rendered,
@@ -2782,7 +2793,7 @@ async fn translate_one_batch_with_evidence(
             user: rendered.user,
             response_format: ResponseFormat::Json,
             temperature: match compact_retry_attempt {
-                0 => 0.2,
+                0 => config.temperature,
                 1 => 0.0,
                 2 => 0.4,
                 _ => 0.7,

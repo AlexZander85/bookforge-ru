@@ -560,19 +560,23 @@ where
         cli_args.glossary_budget_tokens,
     )
     .rules_by_segment;
-    let context_run_config = context_run_config_from_args(cli_args);
-    let context_registry: Option<Arc<ContextRegistry>> = if context_run_config.enabled() {
-        Some(Arc::new(ContextRegistry::new(&segments)))
-    } else {
-        None
-    };
+    let mut context_run_config = context_run_config_from_args(cli_args);
     let style = prepare_style_run_config(
         &store,
         &cli_args.style,
         &config.target_language,
         effective_book_id.as_deref(),
         cli_args.series_id.as_deref(),
+        cli_args.genre.as_deref(),
     )?;
+    if bookforge_llm::is_russian_target(&config.target_language) && style.needs_scene_strict {
+        context_run_config.strict = true;
+    }
+    let context_registry: Option<Arc<ContextRegistry>> = if context_run_config.enabled() {
+        Some(Arc::new(ContextRegistry::new(&segments)))
+    } else {
+        None
+    };
     let entities = prepare_entities_run_config(
         &store,
         &cli_args.entities,
@@ -683,7 +687,11 @@ where
         provider: config.provider.clone(),
         model: provider_run.model.clone(),
         prompt_version: provider_run.prompt_version.to_string(),
-        temperature: 0.2,
+        temperature: bookforge_llm::default_temperature_for_target(
+            &config.target_language,
+            style.genre,
+        )
+        .unwrap_or(0.2),
         scheduler: settings.scheduler.clone(),
         profile: settings.profile,
         model_context_tokens: provider_run.model_context_tokens,

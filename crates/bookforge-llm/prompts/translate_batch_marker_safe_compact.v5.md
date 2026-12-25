@@ -8,7 +8,7 @@ Markers: Preserve every XML marker tag (<m1>, </m1>, <r1/>, etc.) with its exact
 
 Rules:
 - Return JSON only, one item per input item, in input order, with exact IDs; never leave one out.
-- Preserve protected spans, tone, register, style, and consistent name/title transliteration across the book (keep source spelling unless style/glossary/prior context sets another form).
+- Preserve protected spans, tone, register, and style. Keep one consistent target-language form for names/titles (style/glossary/Book Bible first; otherwise practical transcription and declension, for Russian per D. I. Ermolovich; honor do_not_translate); for Russian write names in Cyrillic transcription, never in Latin source spelling unless do_not_translate requires it.
 - Prefer natural {{target_language}} typographic quotes; escape any straight double quote inside JSON strings as \".
 - Keep bibliographic identifiers and cited work titles as written unless explicit glossary/title guidance supplies a translation. Translate ordinary quoted prose and surrounding commentary.
 - Translate all prose inside and around markers once, preserving deliberate source repetition. Do not copy neighboring items or prior context into the output.
