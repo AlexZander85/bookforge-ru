@@ -3,6 +3,7 @@
 
 pub mod acceptance;
 pub mod bible_import;
+pub mod bible_index;
 pub mod gender;
 pub mod glossary_master;
 pub mod morph_qa;
@@ -17,7 +18,10 @@ use std::collections::HashSet;
 
 pub use acceptance::{AcceptancePassport, CriterionStatus, build_passport, sha256_file};
 pub use bible_import::{LegacyBible, LegacyCharacter};
+pub use bible_index::{GenderVerification, GlossaryCandidateItem, index_en_candidates, verify_bible_genders_en};
 pub use gender::{GenderIssue, check_adjacent_gender_slips, honorific_gender, slavic_form_gender};
+#[cfg(feature = "syntax")]
+pub use ensyntax;
 #[cfg(feature = "syntax")]
 pub use gender::RuSyntaxChecker;
 pub use glossary_master::{MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, select_best_term};

@@ -117,6 +117,10 @@ impl MasterGlossary {
             Some(selected)
         }
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = &MasterGlossaryEntry> {
+        self.entries.values()
+    }
 }
 
 /// Port of `GlossaryManager._select_best_term` (`glossary_manager.py`).

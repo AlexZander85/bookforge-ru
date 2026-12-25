@@ -13,6 +13,7 @@ pub mod provider;
 pub mod provider_dialects;
 pub mod qa_batch;
 pub mod rate_controller;
+pub mod ru_prompts;
 pub mod scheduler;
 pub mod semantic_judge;
 pub mod telemetry;
@@ -56,6 +57,7 @@ pub use patch_judge::{
     parse_judge_verdict, parse_patches,
 };
 pub use prompt::{PromptLibrary, PromptTemplate, Rendered, Substitutions};
+pub use ru_prompts::{inject_ru_system_addendum, is_russian_target, russian_system_addendum};
 pub use semantic_judge::{
     SEMANTIC_JUDGE_SYSTEM, SemanticVerdict, build_semantic_judge_user, judge_pair_semantic,
     parse_semantic_verdict,

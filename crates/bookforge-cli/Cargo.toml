@@ -22,7 +22,7 @@ bookforge-core = { version = "3.0.0", path = "../bookforge-core", features = ["c
 bookforge-epub = { version = "3.0.0", path = "../bookforge-epub" }
 bookforge-llm = { version = "3.0.0", path = "../bookforge-llm" }
 bookforge-pdf = { version = "3.0.0", path = "../bookforge-pdf" }
-bookforge-ru-qa = { version = "0.1.0", path = "../bookforge-ru-qa" }
+bookforge-ru-qa = { version = "0.1.0", path = "../bookforge-ru-qa", features = ["syntax"] }
 bookforge-store = { version = "3.0.0", path = "../bookforge-store" }
 clap.workspace = true
 console.workspace = true

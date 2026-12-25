@@ -1415,9 +1415,20 @@ pub(crate) fn render_prompt(
         }
     }
 
-    template
+    let mut rendered = template
         .render(&vars)
-        .map_err(|err| LlmError::Provider(format!("prompt render failed: {err}")))
+        .map_err(|err| LlmError::Provider(format!("prompt render failed: {err}")))?;
+    let style_hint = config
+        .style
+        .as_ref()
+        .map(|s| s.rendered_block.as_str())
+        .unwrap_or("");
+    crate::ru_prompts::inject_ru_system_addendum(
+        &mut rendered.system,
+        &config.target_language,
+        style_hint,
+    );
+    Ok(rendered)
 }
 
 pub(crate) fn prompt_extra_for_segment(config: &TranslationRunConfig, segment_id: &str) -> String {

@@ -1333,6 +1333,16 @@ pub(crate) fn render_batch_prompt(
     .raw("items_json", items_json);
 
     let mut rendered = template.render(&vars)?;
+    let style_hint = config
+        .style
+        .as_ref()
+        .map(|s| s.rendered_block.as_str())
+        .unwrap_or("");
+    crate::ru_prompts::inject_ru_system_addendum(
+        &mut rendered.system,
+        &config.target_language,
+        style_hint,
+    );
     if compact_retry_attempt > 0 {
         rendered.user.push_str(&format!(
             "\n\nRECOVERY MODE {compact_retry_attempt}: Return one compact JSON object only. Translate every item exactly once. Do not repeat any word, sentence, item, or explanation. End immediately after the closing brace."
