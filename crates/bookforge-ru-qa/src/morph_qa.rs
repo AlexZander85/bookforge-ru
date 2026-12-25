@@ -265,6 +265,50 @@ impl MorphEngine {
             .collect()
     }
 
+    /// EN token lemmas from bundled `enmorph` (top analysis per token).
+    pub fn en_lemmas(&self, text: &str) -> Vec<String> {
+        WORD_TOKEN_RE
+            .find_iter(text)
+            .map(|m| {
+                let w = m.as_str().to_lowercase();
+                self.en_dict
+                    .analyze(&w)
+                    .into_iter()
+                    .next()
+                    .map(|p| p.lemma.to_lowercase())
+                    .unwrap_or(w)
+            })
+            .collect()
+    }
+
+    /// Lemma-aware EN glossary-term presence: `alien ships` matches `alien
+    /// ship`, while `land` never matches inside `island`.
+    pub fn en_term_present(&self, text: &str, term: &str) -> bool {
+        let lemmas = self.en_lemmas(text);
+        self.en_term_present_in_lemmas(&lemmas, term)
+    }
+
+    pub fn en_term_present_in_lemmas(&self, text_lemmas: &[String], term: &str) -> bool {
+        let term_tokens: Vec<String> = WORD_TOKEN_RE
+            .find_iter(term)
+            .map(|m| {
+                let w = m.as_str().to_lowercase();
+                self.en_dict
+                    .analyze(&w)
+                    .into_iter()
+                    .next()
+                    .map(|p| p.lemma.to_lowercase())
+                    .unwrap_or(w)
+            })
+            .collect();
+        if term_tokens.is_empty() || term_tokens.len() > text_lemmas.len() {
+            return false;
+        }
+        text_lemmas
+            .windows(term_tokens.len())
+            .any(|window| window == term_tokens.as_slice())
+    }
+
     /// Validates whether a candidate Russian phrase from `ULTIMATE_GLOSSARY.csv`
     /// actually agrees in gender/number/case/animacy:
     /// - adjective + noun (`новый актера`, `второй сутки`)
@@ -568,6 +612,19 @@ impl MorphEngine {
             }
             let idx = m.pattern().as_usize();
             expected_pairs.insert(idx, (&entries[idx].0, &entries[idx].1));
+        }
+        // N8-06: inflected EN variants (`alien ships` → term `alien ship`)
+        // match by enmorph lemmas, with strict token boundaries (`land` never
+        // matches `island`).
+        if expected_pairs.len() < entries.len() {
+            let src_lemmas = self.en_lemmas(src);
+            for (idx, (en, _)) in entries.iter().enumerate() {
+                if !expected_pairs.contains_key(&idx)
+                    && self.en_term_present_in_lemmas(&src_lemmas, en)
+                {
+                    expected_pairs.insert(idx, (en, &entries[idx].1));
+                }
+            }
         }
 
         if expected_pairs.is_empty() {

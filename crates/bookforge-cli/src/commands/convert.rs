@@ -172,9 +172,67 @@ impl From<LowConfidenceArg> for LowConfidenceMode {
     }
 }
 
+fn default_book_epub_path(input: &std::path::Path) -> std::path::PathBuf {
+    let name = input
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("book");
+    let lower = name.to_ascii_lowercase();
+    let stem = if lower.ends_with(".fb2.zip") {
+        &name[..name.len() - ".fb2.zip".len()]
+    } else {
+        input
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("book")
+    };
+    input.with_file_name(format!("{stem}.epub"))
+}
+
 pub async fn run(args: ConvertArgs) -> Result<()> {
     if !args.input.exists() {
         bail!("input PDF does not exist: {}", args.input.display());
+    }
+    if let Some(format) = bookforge_epub::ebook_format_for_path(&args.input)
+        && !matches!(format, bookforge_epub::EbookFormat::Epub)
+        && matches!(
+            format,
+            bookforge_epub::EbookFormat::Fb2
+                | bookforge_epub::EbookFormat::Fb2Zip
+                | bookforge_epub::EbookFormat::Txt
+                | bookforge_epub::EbookFormat::Markdown
+                | bookforge_epub::EbookFormat::Docx
+        )
+    {
+        let output = args
+            .out
+            .clone()
+            .unwrap_or_else(|| default_book_epub_path(&args.input));
+        output::ensure_distinct_paths("conversion input/output", &args.input, &output)?;
+        if let Some(parent) = output.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let input = args.input.clone();
+        let out_path = output.clone();
+        println!("Converting {} → {} ...", input.display(), output.display());
+        let (blocks, sections) = tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
+            let book = bookforge_epub::read_book(&input)?;
+            let blocks = book.blocks.len();
+            let sections = book.sections.len();
+            bookforge_epub::convert_book_to_epub(&book, &out_path)?;
+            Ok((blocks, sections))
+        })
+        .await
+        .context("ebook conversion worker failed")??;
+        println!("Input: {}", args.input.display());
+        println!("Output: {}", output.display());
+        println!("Sections: {sections}, blocks: {blocks}");
+        println!();
+        println!("Check coverage before translating:");
+        println!("  bookforge inspect \"{}\"", output.display());
+        return Ok(());
     }
     let output = args
         .out

@@ -23,7 +23,7 @@ use bookforge_core::{
         compute_cache_namespace, compute_cache_namespace_v1,
     },
 };
-use bookforge_epub::{RebuildOptions, rebuild_epub_with_report, validate_translated_epub};
+use bookforge_epub::{RebuildOptions, validate_translated_epub};
 use bookforge_llm::{QaSegmentReview, SegmentTranslation};
 use bookforge_store::{
     JobRecord, JobStatus, JobStore, JobSummary, PendingPublicationRecord, SaveManualCorrection,
@@ -639,7 +639,7 @@ pub(crate) fn publish_job(request: PublishRequest<'_>) -> Result<PublishOutcome>
 
     let mark_failed_on_error = !matches!(mode, PublicationMode::ManualCorrection { .. });
     let publication = Publication::new(output_path)?;
-    let rebuild_coverage = match rebuild_epub_with_report(
+    let rebuild_coverage = match bookforge_epub::write_book_translations(
         book,
         block_translations,
         &publication.staged,
@@ -650,7 +650,7 @@ pub(crate) fn publish_job(request: PublishRequest<'_>) -> Result<PublishOutcome>
             if mark_failed_on_error {
                 store.mark_job_failed(&job.id).with_context(|| {
                     format!(
-                        "EPUB rebuild failed ({error}); could not persist the failed job status"
+                        "output rebuild failed ({error}); could not persist the failed job status"
                     )
                 })?;
             }
@@ -659,6 +659,11 @@ pub(crate) fn publish_job(request: PublishRequest<'_>) -> Result<PublishOutcome>
     };
 
     let mut validation_failure: Option<PathBuf> = None;
+    let validation = if bookforge_epub::is_epub_output_path(output_path) {
+        validation
+    } else {
+        PublicationValidation::None
+    };
     match validation {
         PublicationValidation::None => {}
         PublicationValidation::OutputValidator {

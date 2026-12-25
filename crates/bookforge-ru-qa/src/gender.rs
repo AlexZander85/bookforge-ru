@@ -299,6 +299,10 @@ impl RuSyntaxChecker {
         Ok(Self { parser })
     }
 
+    pub fn parser(&self) -> &rusyntax::Parser {
+        &self.parser
+    }
+
     pub fn check_text(
         &self,
         text: &str,

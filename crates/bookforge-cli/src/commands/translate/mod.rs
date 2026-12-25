@@ -12,7 +12,7 @@ use bookforge_core::{
     segment::{Segment, SegmentStatus, build_segments, compute_cache_namespace},
     select_glossary_for_segments,
 };
-use bookforge_epub::read_epub;
+use bookforge_epub::read_book;
 #[cfg(test)]
 use bookforge_llm::translate_segments;
 use bookforge_llm::{

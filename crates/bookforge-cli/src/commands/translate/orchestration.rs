@@ -149,7 +149,7 @@ pub(super) fn resolve_settings_and_plan(
         return Ok((settings, None));
     }
 
-    let book = read_epub(&args.input)?;
+    let book = read_book(&args.input)?;
     let plan = crate::commands::plan::plan_book(
         &book,
         &args.input,
@@ -481,7 +481,7 @@ where
     });
     let (book, applied_plan) = match plan_application {
         Some(application) => (application.book, Some(application.applied_plan)),
-        None => (read_epub(input)?, None),
+        None => (read_book(input)?, None),
     };
     progress.emit(bookforge_core::ProgressEvent::StageFinished {
         stage: "read_epub".to_string(),

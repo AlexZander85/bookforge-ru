@@ -9,8 +9,11 @@ pub mod glossary_master;
 pub mod morph_qa;
 pub mod numbers;
 pub mod prompts_ru;
+pub mod ru_features_qa;
 pub mod script_guard;
 pub mod style_drift;
+#[cfg(feature = "syntax")]
+pub mod syntax_parity;
 pub mod typography;
 
 use serde::{Deserialize, Serialize};
@@ -49,12 +52,21 @@ pub use prompts_ru::{
     few_shot_for_genre, few_shot_for_subgenre, format_character_gender_ru,
     format_characters_block_ru, normalize_gender,
 };
+pub use ru_features_qa::{
+    RuFeatureOptions, check_animacy, check_aspect_hint, check_prep_case, check_ru_features,
+    check_tense_drift, check_tu_vy_drift, strip_direct_speech,
+};
 pub use script_guard::{
     find_chat_artifacts, find_mixed_words, find_prompt_leaks, find_unexpected_latin_words,
     find_unpaired_markers,
 };
 pub use style_drift::{
     DriftIssue, StyleFinding, check_semantic_drift, check_style, check_style_with_morph,
+};
+#[cfg(feature = "syntax")]
+pub use syntax_parity::{
+    SyntaxParityStats, analyze_syntax_parity, check_clause_parity, check_ru_syntax_quality,
+    check_syntax_parity_checks,
 };
 pub use typography::{
     TypographyIssue, YoPolicy, check_typography, postprocess_russian_text,
@@ -121,6 +133,26 @@ pub fn audit_pair(
     glossary: &[(String, String)],
     protected_latin: &HashSet<String>,
     morph: &MorphEngine,
+) -> RuQaReport {
+    audit_pair_with_options(
+        src,
+        tgt,
+        glossary,
+        protected_latin,
+        morph,
+        &RuFeatureOptions::default(),
+    )
+}
+
+/// Same audit with explicit N8-01..N8-03 feature context (style-sheet
+/// `tu_vy_pairs` and `do_not_translate` proper names).
+pub fn audit_pair_with_options(
+    src: &str,
+    tgt: &str,
+    glossary: &[(String, String)],
+    protected_latin: &HashSet<String>,
+    morph: &MorphEngine,
+    feature_options: &RuFeatureOptions<'_>,
 ) -> RuQaReport {
     let mut findings = Vec::new();
     let en_sentences = morph.count_sentences_en(src);
@@ -254,7 +286,7 @@ pub fn audit_pair(
         });
     }
 
-    // 8. Glossary compliance (Aho-Corasick + rumorph lemma rescue)
+    // 8. Glossary compliance (Aho-Corasick + rumorph/enmorph lemma rescue)
     let gl = morph.check_glossary_compliance(src, tgt, glossary);
     for m in gl.missing {
         findings.push(RuQaFinding {
@@ -266,6 +298,9 @@ pub fn audit_pair(
         });
     }
 
+    // 9. N8-01..N8-03 embedded morphology (tu/vy, tense/aspect, animacy/prep case)
+    findings.extend(check_ru_features(src, tgt, morph, feature_options));
+
     RuQaReport {
         en_sentences,
         ru_sentences,
@@ -275,6 +310,34 @@ pub fn audit_pair(
         unknown_words,
         findings,
     }
+}
+
+/// Full audit including N8-04/N8-05 embedded syntax checks. Missing parsers
+/// (`None`) silently skip the syntax findings.
+#[cfg(feature = "syntax")]
+#[allow(clippy::too_many_arguments)]
+pub fn audit_pair_with_syntax(
+    src: &str,
+    tgt: &str,
+    glossary: &[(String, String)],
+    protected_latin: &HashSet<String>,
+    morph: &MorphEngine,
+    feature_options: &RuFeatureOptions<'_>,
+    ru_syntax: Option<&RuSyntaxChecker>,
+    en_syntax: Option<&ensyntax::Parser>,
+) -> RuQaReport {
+    let mut report =
+        audit_pair_with_options(src, tgt, glossary, protected_latin, morph, feature_options);
+    report
+        .findings
+        .extend(syntax_parity::check_syntax_parity_checks(
+            src,
+            tgt,
+            ru_syntax.map(RuSyntaxChecker::parser),
+            en_syntax,
+            morph,
+        ));
+    report
 }
 
 #[cfg(test)]

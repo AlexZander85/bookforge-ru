@@ -4,6 +4,7 @@ use bookforge_core::config::{JsonMode, RetryAfterPolicy};
 use bookforge_core::glossary::{GlossaryCategory, GlossaryScopeKind, GlossaryStatus, GlossaryTerm};
 use bookforge_core::ir::Block;
 use bookforge_core::providers::provider_defaults;
+#[cfg(test)]
 use bookforge_epub::read_epub;
 use bookforge_llm::{
     CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyManagerV106, LlmProvider,
@@ -13,10 +14,10 @@ use bookforge_llm::{
     is_russian_target, judge_pair_semantic, resolve_gemini_proxy,
 };
 use bookforge_ru_qa::{
-    LegacyBible, MasterGlossary, MorphEngine, PassportEvidence, RuSyntaxChecker, Severity,
-    audit_pair, build_passport_with_evidence, check_adjacent_gender_slips_with_morph,
-    check_first_person_gender_slips_with_morph, index_en_candidates, select_best_term_strict,
-    verify_bible_genders_en,
+    LegacyBible, MasterGlossary, MorphEngine, PassportEvidence, RuFeatureOptions, RuSyntaxChecker,
+    Severity, audit_pair, audit_pair_with_syntax, build_passport_with_evidence,
+    check_adjacent_gender_slips_with_morph, check_first_person_gender_slips_with_morph,
+    index_en_candidates, select_best_term_strict, verify_bible_genders_en,
 };
 use bookforge_store::{EditorialQaFindingInput, JobStore};
 use clap::{Args, Subcommand};
@@ -434,7 +435,8 @@ fn run_index_bible(
     json_out: Option<&Path>,
 ) -> Result<()> {
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
-    let book = read_epub(source).with_context(|| format!("reading {}", source.display()))?;
+    let book = bookforge_epub::read_book(source)
+        .with_context(|| format!("reading {}", source.display()))?;
     let full_text = book
         .blocks
         .iter()
@@ -541,8 +543,8 @@ fn run_import_master_glossary(
     limit: usize,
     strict_domain: bool,
 ) -> Result<()> {
+    let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
     let mg = if let Some(csv_path) = csv {
-        let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
         MasterGlossary::load_csv(csv_path, min_score, tag, Some(&morph))
             .with_context(|| format!("loading glossary CSV {}", csv_path.display()))?
     } else if let Some(gz_path) = resolve_model_path(None, "master_glossary.tsv.gz") {
@@ -565,7 +567,8 @@ fn run_import_master_glossary(
     };
 
     let book_text_lower = if let Some(src) = source_epub {
-        let book = read_epub(src).with_context(|| format!("reading {}", src.display()))?;
+        let book =
+            bookforge_epub::read_book(src).with_context(|| format!("reading {}", src.display()))?;
         Some(
             book.blocks
                 .iter()
@@ -577,10 +580,20 @@ fn run_import_master_glossary(
         None
     };
 
-    // F65: one Aho-Corasick pass with word boundaries (`plan` != `planet`).
-    let matched_terms: Option<HashSet<String>> = book_text_lower
-        .as_deref()
-        .map(|text| mg.matched_terms_in_text(text));
+    // N8-06: F65 Aho-Corasick word-boundary pass plus `enmorph` lemma matching
+    // so `alien ships` finds the master term `alien ship`, while `land` never
+    // matches inside `island`.
+    let matched_terms: Option<HashSet<String>> = book_text_lower.as_deref().map(|text| {
+        let mut matched = mg.matched_terms_in_text(text);
+        let lemmas = morph.en_lemmas(text);
+        for entry in mg.iter() {
+            let key = entry.en_term.to_lowercase();
+            if !matched.contains(&key) && morph.en_term_present_in_lemmas(&lemmas, &entry.en_term) {
+                matched.insert(key);
+            }
+        }
+        matched
+    });
 
     let mut ranked: Vec<_> = mg
         .iter()
@@ -765,6 +778,8 @@ struct BibleContext {
     raw_rules: Vec<String>,
     style_sheet_block: String,
     entity_notes: Vec<String>,
+    tu_vy_pairs: Vec<String>,
+    do_not_translate: Vec<String>,
 }
 
 pub(crate) fn build_protected_latin(glossary: &[(String, String)]) -> HashSet<String> {
@@ -960,6 +975,8 @@ fn load_bible_context(
         {
             ctx.narrator_gender = Some(gender.to_string());
         }
+        ctx.tu_vy_pairs = merged.tu_vy_pairs.clone();
+        ctx.do_not_translate = merged.do_not.translate_terms.clone();
         ctx.style_sheet_block = bookforge_core::style::render_style_block(Some(&merged));
     }
     Ok(ctx)
@@ -1055,6 +1072,19 @@ struct PatchJudgeWork {
     block_index: usize,
     block_id: String,
     patch: bookforge_llm::EditorialPatch,
+}
+
+fn flagged_block_priority(flagged: &FlaggedBlock) -> u8 {
+    const HIGH_PRIORITY: &[&str] = &["SYN-CLAUSE-GAP", "SYN-HEAVY-TREE", "RU-TUVY-DRIFT"];
+    if flagged
+        .issues_summary
+        .iter()
+        .any(|issue| HIGH_PRIORITY.iter().any(|code| issue.contains(code)))
+    {
+        2
+    } else {
+        0
+    }
 }
 
 fn pack_indices_by_tokens(
@@ -1178,8 +1208,11 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     })
     .await?;
     let ru_syntax_path = options.ru_syntax_model.map(Path::to_path_buf);
-    let ru_syntax = run_blocking_review_io("ru-syntax load", move || {
-        Ok(load_ru_syntax(ru_syntax_path.as_deref()))
+    let (ru_syntax, en_syntax) = run_blocking_review_io("syntax load", move || {
+        Ok((
+            load_ru_syntax(ru_syntax_path.as_deref()),
+            load_en_syntax(None),
+        ))
     })
     .await?;
     let bible_path = options.bible_path.map(Path::to_path_buf);
@@ -1194,8 +1227,8 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     let glossary_block = render_glossary_block(&bible.glossary);
 
     let input_path = job.input_path.clone();
-    let src_book = run_blocking_review_io("EPUB read", move || {
-        read_epub(&input_path)
+    let src_book = run_blocking_review_io("book input read", move || {
+        bookforge_epub::read_book(&input_path)
             .with_context(|| format!("reading job input {}", input_path.display()))
     })
     .await?;
@@ -1269,16 +1302,23 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     let mut findings: Vec<ReviewFinding> = Vec::new();
     let mut applied_patches: Vec<AppliedBlockPatch> = Vec::new();
     let mut flagged: Vec<FlaggedBlock> = Vec::new();
+    let feature_options = RuFeatureOptions {
+        tu_vy_pairs: &bible.tu_vy_pairs,
+        do_not_translate: &bible.do_not_translate,
+    };
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let mut issues_summary = Vec::new();
 
-        let rep = audit_pair(
+        let rep = audit_pair_with_syntax(
             &block.source,
             &block.target,
             &bible.glossary,
             &protected_latin,
             &morph,
+            &feature_options,
+            ru_syntax.as_ref(),
+            en_syntax.as_ref(),
         );
         for f in rep.findings {
             if f.severity == Severity::Hint {
@@ -1447,6 +1487,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     }
 
     if options.do_patch && !flagged.is_empty() {
+        // N8-06: complex syntax/register findings (`SYN-CLAUSE-GAP`,
+        // `SYN-HEAVY-TREE`, `RU-TUVY-DRIFT`) lead the batched Helium queue.
+        flagged.sort_by_key(|block| std::cmp::Reverse(flagged_block_priority(block)));
         let target_tokens = options
             .patch_batch_token_target
             .filter(|value| *value > 0)
@@ -1973,8 +2016,11 @@ fn run_epub_audit(
 ) -> Result<()> {
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
     let ru_syntax = load_ru_syntax(ru_syntax_model);
-    let src_book = read_epub(source).with_context(|| format!("reading {}", source.display()))?;
-    let tgt_book = read_epub(target).with_context(|| format!("reading {}", target.display()))?;
+    let en_syntax = load_en_syntax(None);
+    let src_book = bookforge_epub::read_book(source)
+        .with_context(|| format!("reading {}", source.display()))?;
+    let tgt_book = bookforge_epub::read_book(target)
+        .with_context(|| format!("reading {}", target.display()))?;
 
     let (glossary, characters, narrator_gender) = if let Some(bp) = bible_path {
         let b = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
@@ -2012,7 +2058,16 @@ fn run_epub_audit(
             continue;
         }
         let gl_slice: &[(String, String)] = if aligned { &glossary } else { &[] };
-        let rep = audit_pair(&src, &tgt, gl_slice, &protected_latin, &morph);
+        let rep = audit_pair_with_syntax(
+            &src,
+            &tgt,
+            gl_slice,
+            &protected_latin,
+            &morph,
+            &RuFeatureOptions::default(),
+            ru_syntax.as_ref(),
+            en_syntax.as_ref(),
+        );
         glossary_expected += rep.glossary_expected;
         glossary_matched += rep.glossary_matched;
         for f in rep.findings {
@@ -2148,9 +2203,10 @@ pub(crate) fn write_epub_passport(
     out_path: &Path,
 ) -> Result<bookforge_ru_qa::AcceptancePassport> {
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
-    let src_book = read_epub(source).with_context(|| format!("reading {}", source.display()))?;
-    let tgt_book =
-        read_epub(artifact).with_context(|| format!("reading {}", artifact.display()))?;
+    let src_book = bookforge_epub::read_book(source)
+        .with_context(|| format!("reading {}", source.display()))?;
+    let tgt_book = bookforge_epub::read_book(artifact)
+        .with_context(|| format!("reading {}", artifact.display()))?;
     let aligned = src_book.blocks.len() == tgt_book.blocks.len();
     let protected = HashSet::new();
     let mut errors = 0usize;
@@ -3479,5 +3535,57 @@ mod review_job_tests {
         } else {
             assert!(line.contains("rusyntax=OFF"), "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn n8_06_clause_gap_block_leads_batched_helium_requests() {
+        if load_ru_syntax(None).is_none() || load_en_syntax(None).is_none() {
+            return;
+        }
+        let paragraphs = [
+            "Vashti met the alien.",
+            "The man who came here told us that the ship had arrived, and then he left.",
+        ];
+        let translations = ["Вашти встретила его.", "Мужчина сказал о корабле."];
+        let (fixture, store) = setup_job("Russian", Some("book-n8-06"), &paragraphs, &translations);
+        add_book_glossary(&store, "book-n8-06", "alien", "чужой");
+        let provider = BatchedPatchProvider::new(fixture.block_ids.clone());
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        opts.patch_batch_token_target = Some(1);
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "helium/test", opts)
+            .await
+            .expect("review stage succeeds");
+
+        let requests = provider.requests.lock().expect("requests mutex").clone();
+        let propose: Vec<_> = requests
+            .iter()
+            .filter(|request| request.system.contains("Return strict JSON patches only"))
+            .collect();
+        assert!(propose.len() >= 2, "tiny batch budget must split blocks");
+        let first_prompt = &propose[0].user;
+        let preview: String = first_prompt.chars().take(300).collect();
+        assert!(
+            first_prompt.contains("Мужчина сказал о корабле."),
+            "SYN-CLAUSE-GAP block must lead the Helium batch queue: {preview}"
+        );
+        assert!(
+            first_prompt.contains("SYN-CLAUSE-GAP"),
+            "complex flag missing from Helium feedback: {preview}"
+        );
+
+        let complex = FlaggedBlock {
+            block_index: 0,
+            issues_summary: vec!["[SYN-CLAUSE-GAP] EN 3 clauses, RU 0".to_string()],
+            style_card: String::new(),
+        };
+        let plain = FlaggedBlock {
+            block_index: 1,
+            issues_summary: vec!["[GLOSSARY-MISSING] alien → чужой".to_string()],
+            style_card: String::new(),
+        };
+        assert!(flagged_block_priority(&complex) > flagged_block_priority(&plain));
     }
 }

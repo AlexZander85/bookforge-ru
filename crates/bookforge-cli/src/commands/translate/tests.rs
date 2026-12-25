@@ -2233,3 +2233,120 @@ async fn h7_01_ru_full_routes_draft_bible_and_patch_judge_to_distinct_models() {
         "patch_judge verdict missing: {review_requests:?}"
     );
 }
+
+fn build_minimal_docx_bytes() -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("[Content_Types].xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        zip.start_file("word/document.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello DOCX.</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+fn build_minimal_fb2_text() -> &'static str {
+    r##"<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+<description><title-info><author><first-name>Ivan</first-name></author><book-title>Format Book</book-title><lang>en</lang></title-info></description>
+<body><section id="ch1"><title><p>Chapter One</p></title><p>Hello <emphasis>world</emphasis>.</p></section></body>
+</FictionBook>"##
+}
+
+#[tokio::test]
+async fn n8_07_08_translate_supports_fb2_txt_md_docx_inputs_and_outputs() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let dir = temp.path();
+    let fb2_input = dir.join("book.fb2");
+    fs::write(&fb2_input, build_minimal_fb2_text()).unwrap();
+
+    let run_case = |label: &'static str, input: std::path::PathBuf, output: std::path::PathBuf| {
+        let store_path = dir.join(format!("jobs-{label}.sqlite"));
+        async move {
+            let mut args = translate_args_with_preset(None);
+            args.input = input.clone();
+            args.out = Some(output.clone());
+            args.language.source = Some("English".to_string());
+            args.language.target = "Russian".to_string();
+            args.provider.provider = "mock".to_string();
+            args.provider.model = Some("mock-identity".to_string());
+            let effective_provider = apply_provider_preset(&args.provider, args.provider_preset);
+            let settings = resolve_settings(&args);
+            let config = TranslationConfig {
+                source_language: Some("English".to_string()),
+                target_language: "Russian".to_string(),
+                provider: "mock".to_string(),
+                model: Some("mock-identity".to_string()),
+                concurrency: settings.scheduler.concurrency,
+                max_attempts: settings.scheduler.max_attempts,
+                output: output.clone(),
+            };
+            let progress = Arc::new(RecordingProgressSink::default());
+            orchestration::run_mock_translation_with_store(
+                &input,
+                &config,
+                &effective_provider,
+                &args,
+                &settings,
+                None,
+                &tokio_util::sync::CancellationToken::new(),
+                progress,
+                Some(JobStore::open(&store_path).unwrap()),
+            )
+            .await
+            .expect("mock translation should finish");
+            output
+        }
+    };
+
+    let fb2_out = run_case("fb2-fb2", fb2_input.clone(), dir.join("out.fb2")).await;
+    let translated_fb2 = bookforge_epub::read_fb2(&fb2_out).expect("translated .fb2 readable");
+    assert!(translated_fb2.metadata.title.as_deref() == Some("Format Book"));
+    assert!(!translated_fb2.blocks.is_empty());
+    let fb2_raw = fs::read_to_string(&fb2_out).unwrap();
+    assert!(fb2_raw.contains("<emphasis>"), "{fb2_raw}");
+
+    let epub_out = run_case("fb2-epub", fb2_input.clone(), dir.join("out.epub")).await;
+    assert!(bookforge_epub::read_epub(&epub_out).is_ok());
+
+    let txt_input = dir.join("book.txt");
+    fs::write(
+        &txt_input,
+        "Chapter 1\nFirst paragraph.\n\n* * *\nSecond part paragraph.\n",
+    )
+    .unwrap();
+    let txt_out = run_case("txt", txt_input, dir.join("out.txt")).await;
+    let translated_txt = bookforge_epub::read_txt(&txt_out).expect("translated .txt readable");
+    assert!(!translated_txt.blocks.is_empty());
+
+    let md_input = dir.join("book.md");
+    fs::write(
+        &md_input,
+        "# Heading\n\nParagraph text.\n\n```\ncode();\n```\n",
+    )
+    .unwrap();
+    let md_out = run_case("md", md_input, dir.join("out.md")).await;
+    let translated_md = bookforge_epub::read_markdown(&md_out).expect("translated .md readable");
+    assert!(
+        translated_md
+            .blocks
+            .iter()
+            .any(|b| matches!(b.kind, bookforge_core::ir::BlockKind::Code))
+    );
+
+    let docx_input = dir.join("book.docx");
+    fs::write(&docx_input, build_minimal_docx_bytes()).unwrap();
+    let docx_out = run_case("docx", docx_input, dir.join("out.docx")).await;
+    let translated_docx = bookforge_epub::read_docx(&docx_out).expect("translated .docx readable");
+    assert!(!translated_docx.blocks.is_empty());
+}

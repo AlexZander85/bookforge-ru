@@ -26,6 +26,10 @@ pub struct Book {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BookFormat {
     Epub,
+    Fb2,
+    Txt,
+    Markdown,
+    Docx,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -33,6 +37,8 @@ pub struct Metadata {
     pub title: Option<String>,
     pub creators: Vec<String>,
     pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

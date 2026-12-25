@@ -291,7 +291,9 @@ pub(crate) fn normalize_translation_entities(text: &str) -> String {
 /// decoded value and byte length including the terminating semicolon.
 fn resolved_entity_prefix(entity: &str) -> Option<(String, usize)> {
     let mut chars = entity.char_indices();
-    debug_assert_eq!(chars.next().map(|(_, ch)| ch), Some('&'));
+    if !matches!(chars.next(), Some((_, '&'))) {
+        return None;
+    }
     if let Some((hash_index, '#')) = chars.next() {
         let (radix, digits_start) = if entity[hash_index + 1..].starts_with(['x', 'X']) {
             (16, hash_index + 2)

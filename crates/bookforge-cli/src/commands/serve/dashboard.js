@@ -862,7 +862,7 @@ function renderWizBody() {
       ${w.file
         ? `<div class="fname">${esc(w.fileName)}</div><div class="fmeta">${esc(fmtBytes(w.fileSize) || (isPdf ? "PDF selected" : "EPUB ready"))}${isPdf ? " · PDF auto-convert" : ""} · Click or drop another file to replace</div>`
         : `<div>Drop an <b>EPUB</b> or <b>PDF</b> file here, or click to browse.</div><div class="fmeta">PDFs are automatically converted and reflowed into clean EPUBs. Your book stays on this machine except for text sent to your chosen provider.</div>`}
-    </button><input type="file" id="fileinput" accept=".epub,.pdf" hidden onchange="bfPickFile(this)">${buildWizardPdfStatusHtml(w)}`;
+    </button><input type="file" id="fileinput" accept=".epub,.pdf,.fb2,.fb2.zip,.txt,.md,.docx" hidden onchange="bfPickFile(this)">${buildWizardPdfStatusHtml(w)}`;
   } else if (w.step === 1) {
     const chips = ["Russian","English","Spanish","French","German","Italian","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">

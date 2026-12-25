@@ -14,7 +14,6 @@ use bookforge_core::{
         DoNotFields, RegisterFields, StyleSheet, VoiceFields, merge_style_sheets, style_fingerprint,
     },
 };
-use bookforge_epub::read_epub;
 use bookforge_llm::{
     BookBibleConfig, BookBibleProposal, MockProvider, OpenAiCompatibleProvider, generate_book_bible,
 };
@@ -513,7 +512,7 @@ pub(crate) async fn execute_book_bible(
     let input_path = request.input_path.clone();
     let explicit_book_id = request.book_id.clone();
     let (book, book_id) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let book = read_epub(&input_path)?;
+        let book = bookforge_epub::read_book(&input_path)?;
         let book_id = match explicit_book_id
             .as_deref()
             .map(str::trim)

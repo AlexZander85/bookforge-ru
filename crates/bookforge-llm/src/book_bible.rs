@@ -794,6 +794,7 @@ mod tests {
                 title: Some("What Is To Be Done?".to_string()),
                 creators: vec!["V. I. Lenin".to_string()],
                 language: Some("en".to_string()),
+                ..Metadata::default()
             },
             manifest: Vec::new(),
             spine: Vec::new(),

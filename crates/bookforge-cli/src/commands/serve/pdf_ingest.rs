@@ -79,18 +79,40 @@ pub(super) fn prepare_uploaded_epub(
     source_lang: Option<&str>,
     out_epub_path: &Path,
 ) -> Result<Option<PdfConversionSummary>> {
-    if !is_pdf_upload(file_name, bytes) {
-        write_private_file(out_epub_path, bytes)?;
-        return Ok(None);
+    if is_pdf_upload(file_name, bytes) {
+        let summary = convert_or_load_cached_pdf(
+            upload_dir,
+            bytes,
+            file_name,
+            source_lang,
+            Some(out_epub_path),
+        )?;
+        return Ok(Some(summary));
     }
-    let summary = convert_or_load_cached_pdf(
-        upload_dir,
-        bytes,
-        file_name,
-        source_lang,
-        Some(out_epub_path),
-    )?;
-    Ok(Some(summary))
+    // N8-07/N8-08: FB2 / FB2.ZIP / TXT / MD / DOCX uploads are normalized to
+    // EPUB once here so every downstream endpoint and the translate child keep
+    // their existing EPUB-only contract.
+    match bookforge_epub::ebook_format_for_path(Path::new(file_name)) {
+        Some(
+            bookforge_epub::EbookFormat::Fb2
+            | bookforge_epub::EbookFormat::Fb2Zip
+            | bookforge_epub::EbookFormat::Txt
+            | bookforge_epub::EbookFormat::Markdown
+            | bookforge_epub::EbookFormat::Docx,
+        ) => {
+            bookforge_epub::convert_bytes_to_epub(
+                file_name,
+                bytes,
+                out_epub_path,
+                &bookforge_epub::RebuildOptions::default(),
+            )?;
+            Ok(None)
+        }
+        _ => {
+            write_private_file(out_epub_path, bytes)?;
+            Ok(None)
+        }
+    }
 }
 
 /// Convert a PDF upload into a cleaned, reflowed EPUB (or serve it from the
@@ -389,6 +411,49 @@ mod tests {
         assert_eq!(hit.reflow_merges, 18);
         assert_eq!(hit.epub_filename, "My-Story.epub");
         assert_eq!(std::fs::read(&out_from_pdf).unwrap(), b"PK\x03\x04reflowed");
+    }
+
+    #[test]
+    fn n8_07_08_prepare_upload_converts_and_strips_new_book_suffixes() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let upload_dir = dir.path();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "book.fb2",
+                r##"<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>FB2 Up</book-title><lang>en</lang></title-info></description><body><section><title><p>Chapter</p></title><p>Hello FB2.</p></section></body></FictionBook>"##
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            ("book.txt", b"Chapter 1\nHello TXT.\n".to_vec()),
+            ("book.md", b"# Title\n\nHello MD.\n\n```\ncode();\n```\n".to_vec()),
+            (
+                "book.docx",
+                {
+                    let mut cursor = std::io::Cursor::new(Vec::new());
+                    {
+                        let mut zip = zip::ZipWriter::new(&mut cursor);
+                        let opts = zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated);
+                        zip.start_file("word/document.xml", opts).unwrap();
+                        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello DOCX.</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
+                        zip.finish().unwrap();
+                    }
+                    cursor.into_inner()
+                },
+            ),
+        ];
+        for (index, (name, bytes)) in cases.iter().enumerate() {
+            let out = upload_dir.join(format!("converted-{index}.epub"));
+            let summary = prepare_uploaded_epub(upload_dir, bytes, name, None, &out)
+                .unwrap_or_else(|err| panic!("{name} failed: {err}"));
+            assert!(summary.is_none());
+            let book = bookforge_epub::read_epub(&out)
+                .unwrap_or_else(|err| panic!("{name} produced unreadable EPUB: {err}"));
+            assert!(!book.blocks.is_empty());
+            assert_eq!(strip_book_suffix(name), "book");
+        }
     }
 
     #[cfg(feature = "ocr-rten")]

@@ -1255,6 +1255,7 @@ mod tests {
                 title: Some("Test Book".to_string()),
                 creators: Vec::new(),
                 language: Some("it".to_string()),
+                ..Metadata::default()
             },
             manifest: Vec::new(),
             spine: Vec::new(),

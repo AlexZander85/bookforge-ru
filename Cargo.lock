@@ -342,9 +342,12 @@ name = "bookforge-epub"
 version = "3.0.0"
 dependencies = [
  "bookforge-core",
+ "encoding_rs",
  "quick-xml",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "zip",
 ]

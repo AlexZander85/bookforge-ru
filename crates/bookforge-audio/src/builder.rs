@@ -1244,6 +1244,7 @@ mod tests {
                 title: Some("Test Book".to_string()),
                 creators: vec![],
                 language: Some("en".to_string()),
+                ..Metadata::default()
             },
             manifest: vec![],
             spine: vec![],

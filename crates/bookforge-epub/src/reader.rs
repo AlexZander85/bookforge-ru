@@ -1296,7 +1296,7 @@ fn has_epub_type(element: &BytesStart<'_>, expected: &[u8]) -> Result<bool> {
     Ok(false)
 }
 
-fn build_block(
+pub(crate) fn build_block(
     section_id: &SectionId,
     ordinal: usize,
     kind: BlockKind,

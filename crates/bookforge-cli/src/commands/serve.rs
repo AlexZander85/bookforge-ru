@@ -841,9 +841,19 @@ fn field_value(fields: &HashMap<String, String>, key: &str) -> Option<String> {
 
 fn strip_book_suffix(name: &str) -> &str {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    for suffix in [".epub", ".EPUB", ".pdf", ".PDF"] {
-        if let Some(stripped) = base.strip_suffix(suffix) {
-            return stripped;
+    let lower = base.to_ascii_lowercase();
+    for suffix in [
+        ".fb2.zip",
+        ".epub",
+        ".fb2",
+        ".docx",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".pdf",
+    ] {
+        if lower.ends_with(suffix) {
+            return &base[..base.len() - suffix.len()];
         }
     }
     base
