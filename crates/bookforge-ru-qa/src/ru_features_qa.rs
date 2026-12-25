@@ -485,9 +485,20 @@ pub fn check_animacy(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> {
             {
                 continue;
             }
-            let Some(noun_lemma) = noun.top_lemma() else {
+            let Some(top_noun) = noun.top() else {
                 continue;
             };
+            // Skip prepositions/particles (`по`, `ли`) that carry rare homonymous
+            // animate noun readings in `rumorph`.
+            if !matches!(top_noun.pos.as_str(), "NOUN" | "PROPN")
+                || matches!(
+                    noun.raw.to_lowercase().as_str(),
+                    "по" | "ли" | "же" | "бы" | "то" | "не" | "ни" | "уж" | "да" | "ну"
+                )
+            {
+                continue;
+            }
+            let noun_lemma = top_noun.lemma.as_str();
             let noun_tags: Vec<&RuTag> = noun
                 .tags
                 .iter()
@@ -790,6 +801,8 @@ mod tests {
             "Эти два древа жизни обычно не обращали внимания — разве что соперничали за солнечный свет.",
             "Она напоминала ту, какой Джессин хотела бы быть.",
             "Эти два древа жизни, покрывающие весь мир, не обращали внимания.",
+            "Он шёл сам по себе.",
+            "Все ли вернулись?",
         ] {
             let found = check_animacy(clean, &m);
             assert!(found.is_empty(), "false RU-ANIMACY on {clean:?}: {found:?}");

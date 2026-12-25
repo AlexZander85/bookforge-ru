@@ -1550,9 +1550,12 @@ fn reasoning_control_for_config(config: &OpenAiCompatibleConfig) -> ReasoningCon
         }
         Some("api.openai.com") => ReasoningControl::OpenAi,
         Some("api.deepseek.com") => ReasoningControl::DeepSeek,
+        Some(host) if host == "tokenharbor.ai" || host.ends_with(".tokenharbor.ai") => {
+            ReasoningControl::DeepSeek
+        }
         _ => match config.api_key_env.as_str() {
             "OPENROUTER_API_KEY" => ReasoningControl::OpenRouter,
-            "DEEPSEEK_API_KEY" => ReasoningControl::DeepSeek,
+            "DEEPSEEK_API_KEY" | "TOKENHARBOR_API_KEY" => ReasoningControl::DeepSeek,
             _ => ReasoningControl::Unsupported,
         },
     }
@@ -2862,6 +2865,20 @@ mod tests {
             assert!(body.get("reasoning_effort").is_none());
             assert!(body.get("thinking").is_none());
         }
+
+        // Token Harbor (`deepseek-v4.1-flash-1214`) silently emits thousands of
+        // hidden reasoning tokens on JSON batches unless `thinking.type = "disabled"`
+        // is sent explicitly (verified live on Shroud).
+        let th_off = offline_provider_with_reasoning(
+            "https://tokenharbor.ai/v1",
+            "TOKENHARBOR_API_KEY",
+            "deepseek-v4.1-flash-1214",
+            ReasoningMode::Off,
+        );
+        let th_body = th_off.request_body(&offline_request());
+        assert_eq!(th_body["thinking"], json!({"type": "disabled"}));
+        assert!(th_body.get("reasoning_effort").is_none());
+        assert!(th_body.get("reasoning").is_none());
 
         // DeepSeek maps all explicit-on modes to `thinking.type = "enabled"`.
         for mode in [

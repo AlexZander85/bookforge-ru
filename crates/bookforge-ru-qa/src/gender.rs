@@ -191,7 +191,7 @@ pub fn check_first_person_gender_slips_with_morph(
             }
             for verb in tokens.iter().skip(i + 1).take(4) {
                 let v_low = verb.to_lowercase();
-                if !is_ru_verb_or_adj(&v_low, morph) {
+                if !is_ru_past_verb_or_short_adj(&v_low, morph) {
                     continue;
                 }
                 let Some(found) = slavic_form_gender(&v_low) else {
@@ -224,6 +224,27 @@ fn is_ru_verb_or_adj(word: &str, morph: &crate::morph_qa::MorphEngine) -> bool {
             .ru_dict()
             .ud_tag(p.ud)
             .is_some_and(|tag| matches!(tag.pos(), "VERB" | "AUX" | "ADJ"))
+    })
+}
+
+/// First-person gender check (`я ждал` vs `я ждала`) must inspect only
+/// singular past-tense verbs or short adjectives — never present/future plurals
+/// (`дадут`, `нравятся`) or full adjectives (`ближайший`).
+fn is_ru_past_verb_or_short_adj(word: &str, morph: &crate::morph_qa::MorphEngine) -> bool {
+    morph.ru_dict().analyze(word).iter().any(|p| {
+        let Some(tag) = morph.ru_dict().ud_tag(p.ud) else {
+            return false;
+        };
+        if tag.feat("Number") == Some("Plur") {
+            return false;
+        }
+        match tag.pos() {
+            "VERB" | "AUX" => {
+                tag.feat("Tense") == Some("Past") && tag.feat("VerbForm") == Some("Fin")
+            }
+            "ADJ" => tag.feat("Variant") == Some("Short"),
+            _ => false,
+        }
     })
 }
 
@@ -531,5 +552,19 @@ mod gender_tests {
         let chars = vec![("Мария Иванова".to_string(), "she".to_string())];
         let by_first = check_adjacent_gender_slips("Мария сказал тихо.", &chars);
         assert_eq!(by_first.len(), 1);
+
+        // Shroud regression: non-past / full adjectives must not trigger,
+        // while genuine masculine past tense for female narrator MUST trigger.
+        assert!(
+            check_first_person_gender_slips("Они поймут, чего я хочу, и дадут мне шанс.", "f")
+                .is_empty()
+        );
+        assert!(check_first_person_gender_slips("Я нравятся им.", "f").is_empty());
+        assert!(check_first_person_gender_slips("Я ближайший помощник.", "f").is_empty());
+        assert_eq!(check_first_person_gender_slips("Я ждал.", "f").len(), 1);
+        assert_eq!(
+            check_first_person_gender_slips("Я вглядывался в темноту.", "f").len(),
+            1
+        );
     }
 }

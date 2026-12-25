@@ -176,6 +176,73 @@ fn normalize_quotes(text: &str) -> String {
 /// Safe, non-destructive Russian typography & artifact cleanup.
 /// Preserves contrastive possessives (`свою работу, а не мою`), dialogue
 /// replies (`— Да.`), intentional refrains, and negative numbers (`-5`).
+/// Deterministically repair 1-2 stray Latin homoglyphs embedded inside a
+/// Cyrillic word (`Тиморaй` → `Тиморай`). Leaves real mixed words with
+/// non-homoglyph Latin letters (`dошёл`) and pure Latin tokens (`NASA`) intact.
+fn fix_cyrillic_homoglyphs(text: &str) -> String {
+    fn to_cyr(c: char) -> Option<char> {
+        match c {
+            'a' => Some('а'),
+            'c' => Some('с'),
+            'e' => Some('е'),
+            'o' => Some('о'),
+            'p' => Some('р'),
+            'x' => Some('х'),
+            'y' => Some('у'),
+            'A' => Some('А'),
+            'B' => Some('В'),
+            'C' => Some('С'),
+            'E' => Some('Е'),
+            'H' => Some('Н'),
+            'K' => Some('К'),
+            'M' => Some('М'),
+            'O' => Some('О'),
+            'P' => Some('Р'),
+            'T' => Some('Т'),
+            'X' => Some('Х'),
+            _ => None,
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |w: &mut String, out: &mut String| {
+        if w.is_empty() {
+            return;
+        }
+        let mut cyr = 0usize;
+        let mut lat = 0usize;
+        let mut all_homoglyphs = true;
+        for ch in w.chars() {
+            if ('\u{0400}'..='\u{04FF}').contains(&ch) {
+                cyr += 1;
+            } else if ch.is_ascii_alphabetic() {
+                lat += 1;
+                if to_cyr(ch).is_none() {
+                    all_homoglyphs = false;
+                }
+            }
+        }
+        if cyr >= 2 && (1..=2).contains(&lat) && all_homoglyphs {
+            for ch in w.chars() {
+                out.push(to_cyr(ch).unwrap_or(ch));
+            }
+        } else {
+            out.push_str(w);
+        }
+        w.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            word.push(ch);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 pub fn postprocess_russian_text(text: &str) -> String {
     postprocess_russian_text_with_yo(text, YoPolicy::Keep)
 }
@@ -192,6 +259,7 @@ pub fn postprocess_russian_text_with_yo(text: &str, yo_policy: YoPolicy) -> Stri
     let mut out = kept_lines.join("\n");
 
     out = INVISIBLE_UNICODE.replace_all(&out, "").into_owned();
+    out = fix_cyrillic_homoglyphs(&out);
     out = DIALOGUE_HYPHEN.replace_all(&out, "$1— $2").into_owned();
     out = CALQUE_MAN_WHO
         .replace_all(&out, "был тем, кто")
@@ -324,6 +392,12 @@ mod tests {
         assert_eq!(
             postprocess_russian_text("Он ненавидел свою работу, а не мою."),
             "Он ненавидел свою работу, а не мою."
+        );
+        // Shroud regression: repair stray Latin homoglyphs inside Cyrillic
+        // words (`Тиморaй` with Latin `a`), leaving `NASA` and `dошёл` intact.
+        assert_eq!(
+            postprocess_russian_text("Я видела Тиморaй и NASA, а он dошёл."),
+            "Я видела Тиморай и NASA, а он dошёл."
         );
     }
 

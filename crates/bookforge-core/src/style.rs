@@ -583,7 +583,24 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
         out.push_str(&format!("Ё policy: {policy}.\n"));
     }
     if let Some(gender) = &sheet.narrator_gender {
-        out.push_str(&format!("Narrator gender: {gender}.\n"));
+        let is_ru = sheet.target_language.eq_ignore_ascii_case("ru")
+            || sheet.target_language.eq_ignore_ascii_case("russian");
+        if is_ru {
+            match gender.trim().to_ascii_lowercase().as_str() {
+                "f" | "she" | "fem" | "female" | "ж" | "женский" => out.push_str(
+                    "Narrator gender: f (рассказчик — ЖЕНЩИНА: строго пиши «я видела / я ждала / я сказала / я пошла / я поняла», НЕ «я видел / я ждал»!).\n",
+                ),
+                "m" | "he" | "masc" | "male" | "м" | "мужской" => out.push_str(
+                    "Narrator gender: m (рассказчик — МУЖЧИНА: строго пиши «я видел / я ждал / я сказал / я пошёл / я понял», НЕ «я видела / я ждала»!).\n",
+                ),
+                "they" | "plural" | "nb" | "nonbinary" => out.push_str(
+                    "Narrator gender: they (рассказчик — множественное число / небинарно: избегай ед. ч. рода в прошедшем времени!).\n",
+                ),
+                _ => out.push_str(&format!("Narrator gender: {gender}.\n")),
+            }
+        } else {
+            out.push_str(&format!("Narrator gender: {gender}.\n"));
+        }
     }
     if !sheet.do_not.preserve_punctuation.is_empty() {
         out.push_str(&format!(
@@ -816,7 +833,8 @@ mod tests {
         assert!(rendered.contains("Chapter recap: Героиня уехала в Париж."));
         assert!(rendered.contains("Genre: bio_memoir."));
         assert!(rendered.contains("Ё policy: keep."));
-        assert!(rendered.contains("Narrator gender: f."));
+        assert!(rendered.contains("Narrator gender: f (рассказчик — ЖЕНЩИНА:"));
+        assert!(rendered.contains("я ждала"));
     }
 
     #[test]

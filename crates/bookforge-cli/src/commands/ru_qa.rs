@@ -1302,10 +1302,6 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     let mut findings: Vec<ReviewFinding> = Vec::new();
     let mut applied_patches: Vec<AppliedBlockPatch> = Vec::new();
     let mut flagged: Vec<FlaggedBlock> = Vec::new();
-    let feature_options = RuFeatureOptions {
-        tu_vy_pairs: &bible.tu_vy_pairs,
-        do_not_translate: &bible.do_not_translate,
-    };
     let bible_char_tokens: HashSet<String> = bible
         .characters
         .iter()
@@ -1313,6 +1309,12 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         .map(|tok| tok.to_lowercase())
         .filter(|tok| !tok.is_empty())
         .collect();
+    let mut prep_dnt: Vec<String> = bible.do_not_translate.clone();
+    prep_dnt.extend(bible.characters.iter().map(|(name, _)| name.clone()));
+    let feature_options = RuFeatureOptions {
+        tu_vy_pairs: &bible.tu_vy_pairs,
+        do_not_translate: &prep_dnt,
+    };
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let mut issues_summary = Vec::new();

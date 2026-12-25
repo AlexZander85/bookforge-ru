@@ -322,24 +322,54 @@ impl MorphEngine {
     }
 
     pub fn en_term_present_in_lemmas(&self, text_lemmas: &[String], term: &str) -> bool {
-        let term_tokens: Vec<String> = WORD_TOKEN_RE
+        self.en_term_present_in_tokens_and_lemmas(&[], text_lemmas, term)
+    }
+
+    /// Lemma-aware EN glossary matching that prevents participial terms such as
+    /// `Shrouded` (`саванцы`) from falsely matching the base noun `Shroud`
+    /// (`Саван`) when `enmorph` reduces both to `shroud`.
+    pub fn en_term_present_in_tokens_and_lemmas(
+        &self,
+        text_tokens: &[String],
+        text_lemmas: &[String],
+        term: &str,
+    ) -> bool {
+        let term_raw: Vec<String> = WORD_TOKEN_RE
             .find_iter(term)
-            .map(|m| {
-                let w = m.as_str().to_lowercase();
+            .map(|m| m.as_str().to_lowercase())
+            .collect();
+        let term_tokens: Vec<String> = term_raw
+            .iter()
+            .map(|w| {
                 self.en_dict
-                    .analyze(&w)
+                    .analyze(w)
                     .into_iter()
                     .next()
                     .map(|p| p.lemma.to_lowercase())
-                    .unwrap_or(w)
+                    .unwrap_or_else(|| w.clone())
             })
             .collect();
         if term_tokens.is_empty() || term_tokens.len() > text_lemmas.len() {
             return false;
         }
+        let check_surface = text_tokens.len() == text_lemmas.len();
         text_lemmas
             .windows(term_tokens.len())
-            .any(|window| window == term_tokens.as_slice())
+            .enumerate()
+            .any(|(start, window)| {
+                if window != term_tokens.as_slice() {
+                    return false;
+                }
+                if !check_surface {
+                    return true;
+                }
+                term_raw.iter().enumerate().all(|(offset, t_raw)| {
+                    let s_raw = &text_tokens[start + offset];
+                    let t_part = t_raw.len() >= 5 && (t_raw.ends_with("ed") || t_raw.ends_with("ing"));
+                    let s_part = s_raw.len() >= 5 && (s_raw.ends_with("ed") || s_raw.ends_with("ing"));
+                    t_part == s_part
+                })
+            })
     }
 
     /// Validates whether a candidate Russian phrase from `ULTIMATE_GLOSSARY.csv`
@@ -650,10 +680,14 @@ impl MorphEngine {
         // match by enmorph lemmas, with strict token boundaries (`land` never
         // matches `island`).
         if expected_pairs.len() < entries.len() {
+            let src_tokens: Vec<String> = WORD_TOKEN_RE
+                .find_iter(src)
+                .map(|m| m.as_str().to_lowercase())
+                .collect();
             let src_lemmas = self.en_lemmas(src);
             for (idx, (en, _)) in entries.iter().enumerate() {
                 if !expected_pairs.contains_key(&idx)
-                    && self.en_term_present_in_lemmas(&src_lemmas, en)
+                    && self.en_term_present_in_tokens_and_lemmas(&src_tokens, &src_lemmas, en)
                 {
                     expected_pairs.insert(idx, (en, &entries[idx].1));
                 }
@@ -938,5 +972,27 @@ mod tests {
             unknown.is_empty(),
             "медрея should match allowlisted медрей: {unknown:?}"
         );
+
+        // Shroud regression: participial `Shrouded` must NOT match base noun `Shroud`.
+        let shroud_gl = vec![
+            ("Shroud".to_string(), "Саван".to_string()),
+            ("Shrouded".to_string(), "саванцы".to_string()),
+        ];
+        let shroud_only = m.check_glossary_compliance(
+            "Shroud crushed the drone.",
+            "Саван раздавил дрон.",
+            &shroud_gl,
+        );
+        assert_eq!(shroud_only.expected, 1, "{shroud_only:?}");
+        assert_eq!(shroud_only.matched, 1, "{shroud_only:?}");
+        assert!(shroud_only.missing.is_empty(), "{shroud_only:?}");
+
+        let shrouded_real = m.check_glossary_compliance(
+            "The Shrouded watched us.",
+            "Саванцы наблюдали за нами.",
+            &shroud_gl,
+        );
+        assert_eq!(shrouded_real.expected, 1, "{shrouded_real:?}");
+        assert_eq!(shrouded_real.matched, 1, "{shrouded_real:?}");
     }
 }
