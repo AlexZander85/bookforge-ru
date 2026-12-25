@@ -158,12 +158,17 @@ pub fn audit_pair_with_options(
     let en_sentences = morph.count_sentences_en(src);
     let rhythm = morph.sentence_rhythm_ru(tgt);
     let ru_sentences = rhythm.sentence_count;
-    if rhythm.monotonous_run || rhythm.rhythm_score.is_some_and(|score| score < 0.5) {
+    // Calibrated on Shroud v2: triggering on `monotonous_run` alone flagged
+    // 150/222 paragraphs whose global CV diversity was >= 0.65 (125 >= 0.85)
+    // and 23 short 3-sentence passages. Require genuinely low CV score.
+    if rhythm.rhythm_score.is_some_and(|score| score < 0.45)
+        || (rhythm.monotonous_run && rhythm.rhythm_score.is_some_and(|score| score < 0.65))
+    {
         findings.push(RuQaFinding {
             code: "RHYTHM-MONOTONOUS".into(),
             dimension: MqmDimension::Style,
             severity: Severity::Warning,
-            message: "Monotonous sentence rhythm (3+ close lengths or low CV score)".into(),
+            message: "Monotonous sentence rhythm (low CV score or close-length run)".into(),
             snippet: format!(
                 "sentences={}, score={:?}",
                 rhythm.sentence_count, rhythm.rhythm_score
@@ -467,5 +472,43 @@ mod tests {
         assert_eq!(select_best_term(opts, "biz"), "облигация");
         assert_eq!(select_best_term(opts, "lit"), "узы");
         assert_eq!(select_best_term(opts, "sci"), "связь");
+    }
+
+    #[test]
+    fn rhythm_calibration_ignores_varied_paragraphs_and_3_sentence_runs() {
+        let morph = MorphEngine::bundled().expect("bundled rumorph/enmorph/anyseg");
+        let protected = HashSet::new();
+        // Long varied paragraph containing a 3-sentence run of close lengths (score ~1.0).
+        let varied = "Далеко внизу клубилась глухая, непроницаемая бездна, куда мы уже трижды спускали тяжёлые исследовательские зонды, не получив взамен ни единого осмысленного сигнала. Мы ждали. Она молчала. Старик кивнул. После этого вся команда ещё два часа перебирала журналы телеметрии, сверяя скачки давления с графиками магнитных бурь над южным полюсом, и никто не рискнул произнести ни слова, пока приборы не вышли на ровный режим.";
+        let rep = audit_pair(varied, varied, &[], &protected, &morph);
+        assert!(
+            !rep.findings.iter().any(|f| f.code == "RHYTHM-MONOTONOUS"),
+            "varied paragraph must not trigger RHYTHM-MONOTONOUS: {:?}",
+            rep.findings
+        );
+
+        // Short 3-sentence dialogue beat (score = None).
+        let short = "Мы ждали. Она молчала. Старик кивнул.";
+        let rep_short = audit_pair(short, short, &[], &protected, &morph);
+        assert!(
+            !rep_short
+                .findings
+                .iter()
+                .any(|f| f.code == "RHYTHM-MONOTONOUS"),
+            "3-sentence beat must not trigger RHYTHM-MONOTONOUS: {:?}",
+            rep_short.findings
+        );
+
+        // Genuinely uniform paragraph (4+ sentences of near-identical length).
+        let flat = "Дверь тихо открылась в темноту. Свет слабо упал на пол. Ветер лениво тронул старые шторы. Тень медленно двинулась вдоль стены. Кот молча прыгнул на стол.";
+        let rep_flat = audit_pair(flat, flat, &[], &protected, &morph);
+        assert!(
+            rep_flat
+                .findings
+                .iter()
+                .any(|f| f.code == "RHYTHM-MONOTONOUS"),
+            "genuinely flat paragraph must trigger RHYTHM-MONOTONOUS: {:?}",
+            rep_flat.findings
+        );
     }
 }

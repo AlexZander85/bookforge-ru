@@ -362,6 +362,9 @@ where
         key_manager: gemini_manager.cloned(),
         decision_endpoint_override: None,
         patch_batch_token_target: None,
+        decision_scope: crate::commands::ru_qa::DecisionScope::Targeted,
+        enable_spell_batch: true,
+        is_nonfiction: false,
     };
     let review_endpoint = ReviewEndpoint {
         provider: cli_args.double_check_provider.as_deref(),

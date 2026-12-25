@@ -26,6 +26,8 @@ type PosFeatTuple = (String, Option<String>, Option<String>, Option<String>);
 #[derive(Debug, Clone)]
 struct SyntaxToken {
     raw: String,
+    start: usize,
+    end: usize,
     lemma: String,
     upos: String,
     feats: String,
@@ -100,6 +102,8 @@ fn tokenize_sentence(morph: &MorphEngine, text: &str, english: bool) -> Vec<Synt
         }
         out.push(SyntaxToken {
             raw: raw.to_string(),
+            start: m.start(),
+            end: m.end(),
             lemma,
             upos,
             feats,
@@ -294,11 +298,17 @@ pub fn check_clause_parity(
 
 type FeatTriple = (Option<String>, Option<String>, Option<String>);
 
-fn feature_triples(token: &SyntaxToken, allowed_pos: &[&str]) -> Vec<FeatTriple> {
+fn feature_triples(
+    token: &SyntaxToken,
+    allowed_pos: &[&str],
+    allow_cased_verb: bool,
+) -> Vec<FeatTriple> {
     let filtered: Vec<FeatTriple> = token
         .all_feats
         .iter()
-        .filter(|(p, _, _, _)| allowed_pos.contains(&p.as_str()))
+        .filter(|(p, c, _, _)| {
+            allowed_pos.contains(&p.as_str()) || (allow_cased_verb && p == "VERB" && c.is_some())
+        })
         .map(|(_, c, n, g)| (c.clone(), n.clone(), g.clone()))
         .collect();
     if !filtered.is_empty() {
@@ -309,6 +319,98 @@ fn feature_triples(token: &SyntaxToken, allowed_pos: &[&str]) -> Vec<FeatTriple>
         token.number.clone(),
         token.gender.clone(),
     )]
+}
+
+fn has_clause_boundary_between(sentence: &str, a: &SyntaxToken, b: &SyntaxToken) -> bool {
+    let (lo, hi) = if a.end <= b.start {
+        (a.end, b.start)
+    } else if b.end <= a.start {
+        (b.end, a.start)
+    } else {
+        return false;
+    };
+    let Some(between) = sentence.get(lo..hi) else {
+        return false;
+    };
+    between
+        .chars()
+        .any(|c| matches!(c, ',' | ';' | ':' | '—' | '–' | '(' | ')'))
+}
+
+fn is_hyphenated_po_adverb(sentence: &str, tok: &SyntaxToken) -> bool {
+    let Some(prefix) = sentence.get(..tok.start) else {
+        return false;
+    };
+    let lower = prefix.to_lowercase();
+    lower.ends_with("по-")
+        && !lower
+            .strip_suffix("по-")
+            .and_then(|s| s.chars().next_back())
+            .is_some_and(char::is_alphabetic)
+}
+
+fn is_vsego_particle(tokens: &[SyntaxToken], dep_index: usize) -> bool {
+    tokens[dep_index].raw.to_lowercase() == "всего"
+        && tokens
+            .get(dep_index + 1)
+            .is_some_and(|next| matches!(next.raw.to_lowercase().as_str(), "лишь" | "только"))
+}
+
+fn is_hyphenated_apposition(sentence: &str, a: &SyntaxToken, b: &SyntaxToken) -> bool {
+    let (lo, hi) = if a.end <= b.start {
+        (a.end, b.start)
+    } else if b.end <= a.start {
+        (b.end, a.start)
+    } else {
+        return false;
+    };
+    let Some(between) = sentence.get(lo..hi) else {
+        return false;
+    };
+    matches!(between, "-" | "‐" | "‑")
+}
+
+fn is_paucal_numeral_word(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "два" | "две" | "три" | "четыре" | "полтора" | "полторы" | "оба" | "обе"
+    )
+}
+
+fn is_paucal_numeral_construction(
+    sentence: &str,
+    tokens: &[SyntaxToken],
+    dep_index: usize,
+    head_index: usize,
+) -> bool {
+    let dep = &tokens[dep_index];
+    let head = &tokens[head_index];
+    let has_prev_paucal_word =
+        (dep_index.saturating_sub(2)..dep_index).any(|i| is_paucal_numeral_word(&tokens[i].raw));
+    let has_prev_paucal_digit = sentence
+        .get(..dep.start)
+        .and_then(|prefix| {
+            let trimmed = prefix.trim_end();
+            let digits: String = trimmed
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let num: String = digits.chars().rev().collect();
+            num.parse::<u32>().ok()
+        })
+        .is_some_and(|n| matches!(n % 10, 2..=4) && !matches!(n % 100, 12..=14));
+    if !has_prev_paucal_word && !has_prev_paucal_digit {
+        return false;
+    }
+    let dep_ok = dep.all_feats.iter().any(|(_, c, n, _)| {
+        n.as_deref() == Some("Plur") && matches!(c.as_deref(), Some("Gen") | Some("Nom"))
+    });
+    let head_ok = head
+        .all_feats
+        .iter()
+        .any(|(_, c, n, _)| n.as_deref() == Some("Sing") && c.as_deref() == Some("Gen"));
+    dep_ok && head_ok
 }
 
 fn compatible_features(dep: &SyntaxToken, head: &SyntaxToken) -> bool {
@@ -324,7 +426,7 @@ fn compatible_features(dep: &SyntaxToken, head: &SyntaxToken) -> bool {
     {
         return true;
     }
-    let dep_triples = feature_triples(dep, &["ADJ", "DET", "PRON", "NUM"]);
+    let dep_triples = feature_triples(dep, &["ADJ", "DET", "PRON", "NUM"], true);
     let head_is_lower_noun =
         head.upos == "NOUN" && head.raw.chars().next().is_some_and(char::is_lowercase);
     let head_pos: &[&str] = if head_is_lower_noun {
@@ -332,7 +434,7 @@ fn compatible_features(dep: &SyntaxToken, head: &SyntaxToken) -> bool {
     } else {
         &["NOUN", "PROPN", "PRON", "NUM", "ADJ"]
     };
-    let head_triples = feature_triples(head, head_pos);
+    let head_triples = feature_triples(head, head_pos, false);
     for (dc, dn, dg) in &dep_triples {
         for (hc, hn, hg) in &head_triples {
             let case_ok = dc.is_none() || hc.is_none() || dc == hc;
@@ -433,6 +535,14 @@ fn sentence_checks(
                 head.upos.as_str(),
                 "NOUN" | "PROPN" | "PRON" | "NUM" | "ADJ"
             ) {
+                continue;
+            }
+            if is_hyphenated_po_adverb(sentence, dep)
+                || is_vsego_particle(tokens, index)
+                || is_hyphenated_apposition(sentence, dep, head)
+                || is_paucal_numeral_construction(sentence, tokens, index, head_index)
+                || has_clause_boundary_between(sentence, dep, head)
+            {
                 continue;
             }
             if !compatible_features(dep, head) {
@@ -650,11 +760,22 @@ mod tests {
             "false SYN-CASE-GOV on clean sentence: {clean:?}"
         );
 
-        // Live pilot regressions from The Mercy of Gods (Chapter 2).
+        // Live pilot regressions from The Mercy of Gods (Chapter 2) and Shroud v2.
         for sample in [
             "Но и науки умеют рассказывать историю, пусть даже несовершенная человеческая память размазала все подробности.",
             "А потом, три с половиной тысячи лет назад, люди появились в летописи окаменелостей и заняли большую часть суши.",
             "Вы желаете знать о первой нашей встрече с врагом, но мне куда вероятнее, что никакая одновременность невозможна.",
+            "В безсветной, сокрушающей, леденящей бездне, которая и была миром Пелены.",
+            "Потому что творилось что-то странное, а спектрографический анализ атмосферы луны сулил любопытное чтиво.",
+            "Глядишь, там найдётся что-нибудь по-настоящему полезное, что можно выгрести.",
+            "Глубинный дрон четырнадцатый — предыдущие тринадцать сгинули в непроглядной ночи внизу.",
+            "Все мы сидели в темноте — в буквальном смысле — и ждали, вырвется ли на сей раз хоть что-нибудь из вопящего забвения там, внизу.",
+            "В извлечённом ядре данных дрона хранилось четыре часа записей.",
+            "И те же самые книжки сводились к жестяному, чуть надтреснутому гимну предопределённой судьбе: мол, все эти страдания и отчаяние были, разумеется, к лучшему.",
+            "Я была всего лишь административным помощником директора Бартоха.",
+            "Модуль на судном-пиршеством, способным перестраиваться под что угодно.",
+            "В конце концов, однако, мы вытащили три пригодных блока данных, три комплекта проб атмосферы и один дрон.",
+            "Я всего лишь бедный инженер, а эти придурки всё время требуют от меня невозможного.",
         ] {
             let found = check_ru_syntax_quality(sample, &ru, &m);
             assert!(

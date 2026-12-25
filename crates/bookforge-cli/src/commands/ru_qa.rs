@@ -116,6 +116,15 @@ pub enum RuQaAction {
         provider: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Optional critic/style provider for high-severity Helium patches (e.g. `gemini`).
+        #[arg(long)]
+        critic_provider: Option<String>,
+        /// Optional critic/style model for high-severity Helium patches (e.g. `gemini-4-helium`).
+        #[arg(long)]
+        critic_model: Option<String>,
+        /// `targeted` (default, ~250-400 risky blocks) or `full` (every block).
+        #[arg(long, value_enum, default_value_t = DecisionScope::Targeted)]
+        decision_scope: DecisionScope,
         #[arg(long, default_value_t = false)]
         gemini_key_pool: bool,
         #[arg(long, default_value_t = 0.65, value_parser = parse_unit_interval, allow_hyphen_values = true)]
@@ -274,6 +283,9 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             gemini_proxy,
             provider,
             model,
+            critic_provider,
+            critic_model,
+            decision_scope,
             gemini_key_pool,
             min_confidence,
             min_risk,
@@ -290,6 +302,9 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
                 gemini_proxy.as_deref(),
                 provider.as_deref(),
                 model.as_deref(),
+                critic_provider.as_deref(),
+                critic_model.as_deref(),
+                decision_scope,
                 gemini_key_pool,
                 min_confidence,
                 min_risk,
@@ -695,6 +710,20 @@ pub(crate) struct ReviewJobOutcome {
     pub applied_patches: Vec<AppliedBlockPatch>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum DecisionScope {
+    #[default]
+    Targeted,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchRoute {
+    Ignore,
+    DeepSeek,
+    Helium,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ReviewJobOptions<'a> {
     pub bible_path: Option<&'a Path>,
@@ -714,9 +743,15 @@ pub(crate) struct ReviewJobOptions<'a> {
     pub key_manager: Option<KeyManagerV106>,
     /// Test seam for the `gemini-decision-2` endpoint.
     pub decision_endpoint_override: Option<&'a str>,
-    /// Optional override for the batched patch_judge token budget (~40-60K by
+    /// Optional override for the batched patch_judge token budget (~16K by
     /// default; test seam).
     pub patch_batch_token_target: Option<usize>,
+    /// `Targeted` audits flagged/risky blocks + 5% control sample; `Full` audits all blocks.
+    pub decision_scope: DecisionScope,
+    /// Run a single-request dictionary spellcheck on unique `SPELL-UNKNOWN` words via fast provider.
+    pub enable_spell_batch: bool,
+    /// Suppress literary `KANC`/`GOV`/`STAMP` escalations to Helium on nonfiction books.
+    pub is_nonfiction: bool,
 }
 
 struct ReviewBlock {
@@ -1058,8 +1093,271 @@ fn is_fatal_review_error(err: &bookforge_llm::LlmError) -> bool {
             .contains("interrupted by user")
 }
 
-/// H7-02: ~40-60K token batches of flagged blocks for the patch critic.
-const DEFAULT_PATCH_BATCH_TARGET_TOKENS: usize = 48_000;
+/// Keep patch batches compact (~16K tokens) so Helium doesn't hang on 150 KB
+/// payloads, and cap total batches per job so a 20 RPD free-tier quota is spent
+/// only on high-severity literary defects rather than hundreds of warnings.
+const DEFAULT_PATCH_BATCH_TARGET_TOKENS: usize = 16_000;
+const DEFAULT_MAX_PATCH_BATCHES: usize = 3;
+const MAX_PATCH_BATCHES_CAP: usize = 50;
+const DEFAULT_MAX_DECISION_BLOCKS: usize = 400;
+const MAX_DECISION_BLOCKS_CAP: usize = 20_000;
+const DEFAULT_MAX_DEEPSEEK_BATCHES: usize = 12;
+const MAX_SPELL_BATCH_WORDS: usize = 400;
+
+fn parse_decision_block_cap(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_DECISION_BLOCKS_CAP))
+        .unwrap_or(DEFAULT_MAX_DECISION_BLOCKS)
+}
+
+fn resolve_decision_block_cap() -> usize {
+    parse_decision_block_cap(
+        std::env::var("BOOKFORGE_MAX_DECISION_BLOCKS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn is_style_drift_code(code: &str) -> bool {
+    code == "GOV-01" || code.starts_with("KANC-") || code.starts_with("STAMP-")
+}
+
+fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> PatchRoute {
+    match code {
+        "RHYTHM-MONOTONOUS" | "SPELL-UNKNOWN" | "RU-ASPECT-HINT" => PatchRoute::Ignore,
+        "SYN-CLAUSE-GAP" | "SYN-HEAVY-TREE" => PatchRoute::Helium,
+        c if is_style_drift_code(c) => {
+            if !is_nonfiction && severity == Severity::Error {
+                PatchRoute::Helium
+            } else {
+                PatchRoute::Ignore
+            }
+        }
+        "PROMPT-LEAK" | "CHAT-ARTIFACT" | "SCRIPT-MIXED" | "SCRIPT-LATIN" | "NUMBER-MISSING"
+        | "GLOSSARY-MISSING" | "RU-PREP-CASE" | "SYN-CASE-GOV" | "RU-ANIMACY" | "gender_slip"
+        | "RU-TENSE-DRIFT" | "RU-TUVY-DRIFT" | "SYN-BROKEN-ROOT" | "DRIFT-NEG-DROP"
+        | "DRIFT-NEG-ADD" | "DRIFT-MODAL-OBLIG" | "DRIFT-MODAL-RECOM" | "semantic_mismatch" => {
+            PatchRoute::DeepSeek
+        }
+        _ if severity == Severity::Error => PatchRoute::DeepSeek,
+        _ => PatchRoute::Ignore,
+    }
+}
+
+fn is_risky_prose_for_decision(source: &str, target: &str) -> bool {
+    if target.chars().count() >= 450 || source.chars().count() >= 450 {
+        return true;
+    }
+    if target.contains('—') || target.contains('«') || target.contains('"') {
+        return true;
+    }
+    let low = target.to_lowercase();
+    low.contains(" я ") || low.starts_with("я ") || low.contains(" мне ") || low.contains(" меня ")
+}
+
+fn select_decision_indices(
+    blocks: &[ReviewBlock],
+    substantive_flagged: &[bool],
+    scope: DecisionScope,
+    cap: usize,
+) -> Vec<usize> {
+    let nonempty: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.source.trim().is_empty() && !b.target.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if scope == DecisionScope::Full {
+        return nonempty;
+    }
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    for &idx in &nonempty {
+        if substantive_flagged.get(idx).copied().unwrap_or(false)
+            && selected.len() < cap
+            && seen.insert(idx)
+        {
+            selected.push(idx);
+        }
+    }
+    for &idx in &nonempty {
+        if is_risky_prose_for_decision(&blocks[idx].source, &blocks[idx].target)
+            && selected.len() < cap
+            && seen.insert(idx)
+        {
+            selected.push(idx);
+        }
+    }
+    let mut clean_ord = 0usize;
+    for &idx in &nonempty {
+        if !seen.contains(&idx) {
+            if clean_ord.is_multiple_of(20) && selected.len() < cap && seen.insert(idx) {
+                selected.push(idx);
+            }
+            clean_ord += 1;
+        }
+    }
+    selected.sort_unstable();
+    selected
+}
+
+fn parse_rhythm_score_from_snippet(snippet: &str) -> Option<f64> {
+    let rest = snippet.split("score=Some(").nth(1)?;
+    rest.split(')').next()?.trim().parse::<f64>().ok()
+}
+
+fn parse_spell_batch_corrections(raw: &str, allowed: &HashSet<String>) -> Vec<(String, String)> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let start = trimmed.find('{').unwrap_or(0);
+    let end = trimmed.rfind('}').map(|i| i + 1).unwrap_or(trimmed.len());
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[start..end]) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("typos").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr {
+        let Some(bad) = item.get("bad").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Some(fixed) = item.get("fixed").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let bad_low = bad.to_lowercase();
+        let fix_low = fixed.to_lowercase();
+        if bad_low.is_empty()
+            || fix_low.is_empty()
+            || bad_low == fix_low
+            || !allowed.contains(&bad_low)
+            || !seen.insert(bad_low.clone())
+        {
+            continue;
+        }
+        if fixed.contains(char::is_whitespace)
+            || !fixed
+                .chars()
+                .all(|c| ('\u{0400}'..='\u{052F}').contains(&c) || matches!(c, '-' | '‐' | '‑'))
+        {
+            continue;
+        }
+        let len_diff = bad_low.chars().count().abs_diff(fix_low.chars().count());
+        if len_diff > 3 {
+            continue;
+        }
+        out.push((bad_low, fixed.to_string()));
+    }
+    out
+}
+
+fn replace_whole_word_case_preserving(
+    text: &str,
+    target_lower: &str,
+    replacement: &str,
+) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if ch.is_alphabetic() {
+            let start = i;
+            i += ch.len_utf8();
+            while i < text.len() {
+                let nc = text[i..].chars().next().unwrap();
+                if nc.is_alphabetic() {
+                    i += nc.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &text[start..i];
+            if word.to_lowercase() == target_lower {
+                hits += 1;
+                if word.chars().next().is_some_and(char::is_uppercase) {
+                    let mut chars = replacement.chars();
+                    if let Some(first) = chars.next() {
+                        out.extend(first.to_uppercase());
+                        out.push_str(chars.as_str());
+                    }
+                } else {
+                    out.push_str(&replacement.to_lowercase());
+                }
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    (out, hits)
+}
+
+fn parse_max_patch_batches(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_PATCH_BATCHES_CAP))
+        .unwrap_or(DEFAULT_MAX_PATCH_BATCHES)
+}
+
+fn resolve_max_patch_batches() -> usize {
+    parse_max_patch_batches(std::env::var("BOOKFORGE_MAX_PATCH_BATCHES").ok().as_deref())
+}
+
+async fn save_editorial_findings_snapshot(
+    store_path: &Path,
+    job_id: &str,
+    findings: &[ReviewFinding],
+) -> Result<usize> {
+    let owned_findings: Vec<OwnedEditorialFinding> = findings
+        .iter()
+        .map(|f| OwnedEditorialFinding {
+            segment_id: f.segment_id.clone(),
+            block_id: f.block_id.clone(),
+            kind: f.kind.clone(),
+            severity: f.severity.clone(),
+            message: f.message.clone(),
+            translation_excerpt: if f.snippet.is_empty() {
+                None
+            } else {
+                Some(f.snippet.clone())
+            },
+            suggested_translation: f.suggested_translation.clone(),
+            reviewer_model: f.reviewer_model.clone(),
+        })
+        .collect();
+    let save_store_path = store_path.to_path_buf();
+    let save_job_id = job_id.to_string();
+    run_blocking_review_io("findings save", move || -> Result<usize> {
+        let store = JobStore::open(&save_store_path)?;
+        let inputs: Vec<EditorialQaFindingInput<'_>> = owned_findings
+            .iter()
+            .map(|f| EditorialQaFindingInput {
+                segment_id: &f.segment_id,
+                block_id: Some(&f.block_id),
+                kind: &f.kind,
+                severity: &f.severity,
+                message: &f.message,
+                source_excerpt: None,
+                translation_excerpt: f.translation_excerpt.as_deref(),
+                suggested_translation: f.suggested_translation.as_deref(),
+                reviewer_model: Some(f.reviewer_model.as_str()),
+            })
+            .collect();
+        Ok(store.replace_editorial_findings_in_namespace(
+            &save_job_id,
+            "editorial_ruqa",
+            &inputs,
+        )?)
+    })
+    .await
+}
 
 const DEFAULT_DECISION_CONCURRENCY: usize = 4;
 const MAX_DECISION_CONCURRENCY: usize = 16;
@@ -1316,9 +1614,18 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         "disabled".to_string()
     };
 
+    // Pass 1: Pure-Rust offline QA first (~20s, 0 API) so targeted `decision-2`
+    // and the smart `PatchRoute` queues know every block's real signals upfront.
     let mut findings: Vec<ReviewFinding> = Vec::new();
     let mut applied_patches: Vec<AppliedBlockPatch> = Vec::new();
-    let mut flagged: Vec<FlaggedBlock> = Vec::new();
+    let mut deepseek_queue: Vec<FlaggedBlock> = Vec::new();
+    let mut helium_queue: Vec<FlaggedBlock> = Vec::new();
+    let mut block_style_cards: Vec<String> = Vec::with_capacity(blocks.len());
+    let mut block_issues: Vec<Vec<String>> = vec![Vec::new(); blocks.len()];
+    let mut block_ds_flag: Vec<bool> = vec![false; blocks.len()];
+    let mut block_he_flag: Vec<bool> = vec![false; blocks.len()];
+    let mut block_low_rhythm: Vec<bool> = vec![false; blocks.len()];
+    let mut substantive_flagged: Vec<bool> = vec![false; blocks.len()];
     let bible_char_tokens: HashSet<String> = bible
         .characters
         .iter()
@@ -1332,39 +1639,165 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         tu_vy_pairs: &bible.tu_vy_pairs,
         do_not_translate: &prep_dnt,
     };
-    // Run `gemini-decision-2` concurrently (default 4, overridable via
-    // `BOOKFORGE_DECISION_CONCURRENCY`, clamped 1..=16) over the shared
-    // KeyManagerV106 while keeping results indexed by `block_index` so
-    // `findings`/`flagged` ordering matches the sequential pass exactly.
+    let mut unknown_spell_words: Vec<String> = Vec::new();
+    let mut unknown_spell_seen: HashSet<String> = HashSet::new();
+
+    for (block_index, block) in blocks.iter().enumerate() {
+        check_review_cancel(&options)?;
+        let style_card = build_style_card(&bible, &block.source, &block.target);
+        block_style_cards.push(style_card);
+
+        let rep = audit_pair_with_syntax(
+            &block.source,
+            &block.target,
+            &bible.glossary,
+            &protected_latin,
+            &morph,
+            &feature_options,
+            ru_syntax.as_ref(),
+            en_syntax.as_ref(),
+        );
+        for f in rep.findings {
+            if f.severity == Severity::Hint {
+                continue;
+            }
+            if f.code == "SPELL-UNKNOWN" {
+                if morph.matches_allowed_ru_word(&f.snippet, &bible_char_tokens) {
+                    continue;
+                }
+                let word = f.snippet.trim().to_lowercase();
+                if unknown_spell_words.len() < MAX_SPELL_BATCH_WORDS
+                    && !word.is_empty()
+                    && unknown_spell_seen.insert(word.clone())
+                {
+                    unknown_spell_words.push(word);
+                }
+            }
+            if f.code == "RHYTHM-MONOTONOUS"
+                && parse_rhythm_score_from_snippet(&f.snippet).is_some_and(|s| s < 0.40)
+            {
+                block_low_rhythm[block_index] = true;
+            }
+            let sev = match f.severity {
+                Severity::Error => "high",
+                Severity::Warning => "medium",
+                Severity::Hint => "low",
+            };
+            match route_finding_code(&f.code, f.severity, options.is_nonfiction) {
+                PatchRoute::Helium => {
+                    block_he_flag[block_index] = true;
+                    substantive_flagged[block_index] = true;
+                }
+                PatchRoute::DeepSeek => {
+                    block_ds_flag[block_index] = true;
+                    substantive_flagged[block_index] = true;
+                }
+                PatchRoute::Ignore => {}
+            }
+            block_issues[block_index].push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
+            findings.push(ReviewFinding {
+                segment_id: block.segment_id.clone(),
+                block_id: block.block_id.clone(),
+                kind: f.code,
+                severity: sev.to_string(),
+                message: f.message,
+                snippet: f.snippet,
+                suggested_translation: None,
+                reviewer_model: "bookforge-ru-qa".to_string(),
+            });
+        }
+
+        if !bible.characters.is_empty() {
+            let slips = if let Some(checker) = ru_syntax.as_ref() {
+                checker.check_text(&block.target, &bible.characters, &morph)
+            } else {
+                check_adjacent_gender_slips_with_morph(&block.target, &bible.characters, &morph)
+            };
+            for s in slips {
+                let msg = format!(
+                    "Gender mismatch for {} (expected {}, verb '{}')",
+                    s.character_ru, s.expected_gender, s.verb
+                );
+                block_ds_flag[block_index] = true;
+                substantive_flagged[block_index] = true;
+                block_issues[block_index].push(msg.clone());
+                findings.push(ReviewFinding {
+                    segment_id: block.segment_id.clone(),
+                    block_id: block.block_id.clone(),
+                    kind: "gender_slip".to_string(),
+                    severity: "high".to_string(),
+                    message: msg,
+                    snippet: s.verb,
+                    suggested_translation: None,
+                    reviewer_model: if ru_syntax.is_some() {
+                        "bookforge-ru-qa/rusyntax".to_string()
+                    } else {
+                        "bookforge-ru-qa".to_string()
+                    },
+                });
+            }
+        }
+        if let Some(narrator_gender) = bible.narrator_gender.as_deref() {
+            for s in
+                check_first_person_gender_slips_with_morph(&block.target, narrator_gender, &morph)
+            {
+                let msg = format!(
+                    "First-person gender mismatch (expected {}, verb '{}')",
+                    s.expected_gender, s.verb
+                );
+                block_ds_flag[block_index] = true;
+                substantive_flagged[block_index] = true;
+                block_issues[block_index].push(msg.clone());
+                findings.push(ReviewFinding {
+                    segment_id: block.segment_id.clone(),
+                    block_id: block.block_id.clone(),
+                    kind: "gender_slip".to_string(),
+                    severity: "high".to_string(),
+                    message: msg,
+                    snippet: s.verb,
+                    suggested_translation: None,
+                    reviewer_model: "bookforge-ru-qa".to_string(),
+                });
+            }
+        }
+    }
+
+    // Pass 2: Targeted (default) or full `gemini-decision-2` prefetch.
     let decision_concurrency = resolve_decision_concurrency();
+    let decision_cap = resolve_decision_block_cap();
+    let decision_indices = select_decision_indices(
+        &blocks,
+        &substantive_flagged,
+        options.decision_scope,
+        decision_cap,
+    );
     let mut decision_results: Vec<
         Option<
             std::result::Result<bookforge_llm::TranslationDecisionReport, bookforge_llm::LlmError>,
         >,
     > = (0..blocks.len()).map(|_| None).collect();
     if let Some(dc) = decision_client.as_ref() {
-        let mut work: Vec<(usize, String)> = Vec::with_capacity(blocks.len());
-        for (block_index, block) in blocks.iter().enumerate() {
-            if !block.source.trim().is_empty() && !block.target.trim().is_empty() {
-                let style_card = build_style_card(&bible, &block.source, &block.target);
-                work.push((
-                    block_index,
-                    build_judge_context(&glossary_block, &style_card),
-                ));
-            }
-        }
-        let total = work.len();
+        let total = decision_indices.len();
+        let est_mins = (total as f64 / 83.0).ceil() as usize;
         if total > 0 {
+            let scope_label = match options.decision_scope {
+                DecisionScope::Targeted => "targeted",
+                DecisionScope::Full => "full",
+            };
             tracing::info!(
                 target: "bookforge::ru_qa",
                 job_id = %job_id,
                 total,
+                all_blocks = blocks.len(),
+                scope = scope_label,
                 concurrency = decision_concurrency,
-                "gemini-decision-2 started: {total} blocks (concurrency={decision_concurrency})"
+                "gemini-decision-2 plan: {total}/{} blocks (scope={scope_label}, concurrency={decision_concurrency}, ETA ~{est_mins}m)",
+                blocks.len()
             );
-            if options.human_stdout && total >= 250 {
+            if options.human_stdout {
                 eprintln!(
-                    "gemini-decision-2 started: {total} blocks (concurrency={decision_concurrency})"
+                    "gemini-decision-2 plan: {total}/{} blocks (scope={scope_label}, concurrency={decision_concurrency}, ETA ~{est_mins}m)",
+                    blocks.len()
                 );
             }
         }
@@ -1374,9 +1807,19 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         let mut aborted_by_contract = false;
         while next < total || !set.is_empty() {
             check_review_cancel(&options)?;
-            while !aborted_by_contract && next < total && set.len() < decision_concurrency {
-                let (block_index, judge_context) = work[next].clone();
+            // Probe with 1 request before fanning out so HTTP 404 or schema
+            // drift fails fast without wasting concurrent calls (and keeps F35
+            // deterministic).
+            let allowed_in_flight = if completed == 0 {
+                1
+            } else {
+                decision_concurrency
+            };
+            while !aborted_by_contract && next < total && set.len() < allowed_in_flight {
+                let block_index = decision_indices[next];
                 next += 1;
+                let judge_context =
+                    build_judge_context(&glossary_block, &block_style_cards[block_index]);
                 let dc_clone = std::sync::Arc::clone(dc);
                 let src = blocks[block_index].source.clone();
                 let tgt = blocks[block_index].target.clone();
@@ -1404,7 +1847,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             }
             decision_results[block_index] = Some(res);
             completed += 1;
-            if completed.is_multiple_of(250) || completed == total {
+            if completed.is_multiple_of(100) || completed == total {
                 tracing::info!(
                     target: "bookforge::ru_qa",
                     job_id = %job_id,
@@ -1412,7 +1855,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     total,
                     "gemini-decision-2 progress: {completed}/{total}"
                 );
-                if options.human_stdout && total >= 250 {
+                if options.human_stdout && total >= 50 {
                     eprintln!("gemini-decision-2 progress: {completed}/{total}");
                 }
             }
@@ -1421,100 +1864,11 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             }
         }
     }
+
+    // Pass 3: Merge `decision-2` / fallback `semantic_judge` and route into queues.
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
-        let mut issues_summary = Vec::new();
-
-        let rep = audit_pair_with_syntax(
-            &block.source,
-            &block.target,
-            &bible.glossary,
-            &protected_latin,
-            &morph,
-            &feature_options,
-            ru_syntax.as_ref(),
-            en_syntax.as_ref(),
-        );
-        for f in rep.findings {
-            if f.severity == Severity::Hint {
-                continue;
-            }
-            if f.code == "SPELL-UNKNOWN"
-                && morph.matches_allowed_ru_word(&f.snippet, &bible_char_tokens)
-            {
-                continue;
-            }
-            let sev = match f.severity {
-                Severity::Error => "high",
-                Severity::Warning => "medium",
-                Severity::Hint => "low",
-            };
-            issues_summary.push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
-            findings.push(ReviewFinding {
-                segment_id: block.segment_id.clone(),
-                block_id: block.block_id.clone(),
-                kind: f.code,
-                severity: sev.to_string(),
-                message: f.message,
-                snippet: f.snippet,
-                suggested_translation: None,
-                reviewer_model: "bookforge-ru-qa".to_string(),
-            });
-        }
-
-        if !bible.characters.is_empty() {
-            let slips = if let Some(checker) = ru_syntax.as_ref() {
-                checker.check_text(&block.target, &bible.characters, &morph)
-            } else {
-                check_adjacent_gender_slips_with_morph(&block.target, &bible.characters, &morph)
-            };
-            for s in slips {
-                let msg = format!(
-                    "Gender mismatch for {} (expected {}, verb '{}')",
-                    s.character_ru, s.expected_gender, s.verb
-                );
-                issues_summary.push(msg.clone());
-                findings.push(ReviewFinding {
-                    segment_id: block.segment_id.clone(),
-                    block_id: block.block_id.clone(),
-                    kind: "gender_slip".to_string(),
-                    severity: "high".to_string(),
-                    message: msg,
-                    snippet: s.verb,
-                    suggested_translation: None,
-                    reviewer_model: if ru_syntax.is_some() {
-                        "bookforge-ru-qa/rusyntax".to_string()
-                    } else {
-                        "bookforge-ru-qa".to_string()
-                    },
-                });
-            }
-        }
-        if let Some(narrator_gender) = bible.narrator_gender.as_deref() {
-            for s in
-                check_first_person_gender_slips_with_morph(&block.target, narrator_gender, &morph)
-            {
-                let msg = format!(
-                    "First-person gender mismatch (expected {}, verb '{}')",
-                    s.expected_gender, s.verb
-                );
-                issues_summary.push(msg.clone());
-                findings.push(ReviewFinding {
-                    segment_id: block.segment_id.clone(),
-                    block_id: block.block_id.clone(),
-                    kind: "gender_slip".to_string(),
-                    severity: "high".to_string(),
-                    message: msg,
-                    snippet: s.verb,
-                    suggested_translation: None,
-                    reviewer_model: "bookforge-ru-qa".to_string(),
-                });
-            }
-        }
-
-        let style_card = build_style_card(&bible, &block.source, &block.target);
         let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
-
         if let Some(res) = decision_results[block_index].take()
             && decision_fallback.is_none()
             && has_src_tgt
@@ -1522,11 +1876,20 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             match res {
                 Ok(drep) if drep.has_issue(options.min_risk, options.min_style) => {
                     let summary = drep.summary();
-                    issues_summary.push(format!("gemini-decision-2: {summary}"));
-                    let sev = if drep.style_score < 1.5
-                        || drep.has_omission >= 0.75
+                    block_issues[block_index].push(format!("gemini-decision-2: {summary}"));
+                    let style_collapse = drep.style_score < 1.5
+                        || drep.voice_score < 1.2
+                        || (block_low_rhythm[block_index] && drep.style_score < 1.8);
+                    let risk_high = drep.has_omission >= 0.75
+                        || drep.has_hallucination >= 0.75
                         || drep.gender_error >= 0.75
-                    {
+                        || drep.glossary_violation >= 0.75;
+                    let sev = if style_collapse || risk_high {
+                        if style_collapse {
+                            block_he_flag[block_index] = true;
+                        } else {
+                            block_ds_flag[block_index] = true;
+                        }
                         "high"
                     } else {
                         "medium"
@@ -1573,7 +1936,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             {
                 Ok(SemanticVerdict::No) => {
                     let message = "Count-guided semantic judge answered 'no'".to_string();
-                    issues_summary.push("semantic-judge: RU may omit or distort EN meaning".into());
+                    block_ds_flag[block_index] = true;
+                    block_issues[block_index]
+                        .push("semantic-judge: RU may omit or distort EN meaning".into());
                     findings.push(ReviewFinding {
                         segment_id: block.segment_id.clone(),
                         block_id: block.block_id.clone(),
@@ -1591,27 +1956,200 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             }
         }
 
-        if options.do_patch && !issues_summary.is_empty() && has_src_tgt {
-            flagged.push(FlaggedBlock {
-                block_index,
-                issues_summary,
-                style_card,
-            });
+        if options.do_patch && has_src_tgt {
+            if block_he_flag[block_index] {
+                helium_queue.push(FlaggedBlock {
+                    block_index,
+                    issues_summary: std::mem::take(&mut block_issues[block_index]),
+                    style_card: std::mem::take(&mut block_style_cards[block_index]),
+                });
+            } else if block_ds_flag[block_index] {
+                deepseek_queue.push(FlaggedBlock {
+                    block_index,
+                    issues_summary: std::mem::take(&mut block_issues[block_index]),
+                    style_card: std::mem::take(&mut block_style_cards[block_index]),
+                });
+            }
         }
     }
 
-    if options.do_patch && !flagged.is_empty() {
-        // N8-06: complex syntax/register findings (`SYN-CLAUSE-GAP`,
-        // `SYN-HEAVY-TREE`, `RU-TUVY-DRIFT`) lead the batched Helium queue.
+    // Checkpoint audit + decision-2 findings into SQLite BEFORE any LLM patching.
+    let mut saved = save_editorial_findings_snapshot(&store_path, &job_id_owned, &findings).await?;
+
+    let target_tokens = options
+        .patch_batch_token_target
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_PATCH_BATCH_TARGET_TOKENS);
+    let max_helium_batches = resolve_max_patch_batches();
+
+    if options.do_patch {
+        let spell_count = if options.enable_spell_batch {
+            unknown_spell_words.len()
+        } else {
+            0
+        };
+        tracing::info!(
+            target: "bookforge::ru_qa",
+            job_id = %job_id,
+            spell_words = spell_count,
+            deepseek_blocks = deepseek_queue.len(),
+            helium_blocks = helium_queue.len(),
+            helium_cap_batches = max_helium_batches,
+            "patch router plan: spell_words={spell_count} | deepseek={} | helium={} (cap={max_helium_batches} batches)",
+            deepseek_queue.len(),
+            helium_queue.len()
+        );
+        if options.human_stdout {
+            eprintln!(
+                "patch router plan: spell_words={spell_count} | deepseek={} | helium={} (cap={max_helium_batches} batches)",
+                deepseek_queue.len(),
+                helium_queue.len()
+            );
+        }
+    }
+
+    // Pass 4A: 1-request dictionary spellcheck on unique `SPELL-UNKNOWN` words (fast provider).
+    if options.do_patch && options.enable_spell_batch && !unknown_spell_words.is_empty() {
+        let word_list = unknown_spell_words.join(", ");
+        let req = CompletionRequest {
+            system: "Return strict JSON typo corrections only.".to_string(),
+            user: format!(
+                "Below are unique lowercase Russian words absent from OpenCorpora. \
+                 Return ONLY genuine Russian spelling typos (like безсветной -> бессветной). \
+                 Do NOT alter sci-fi neologisms, compound terms, slang, or proper names. \
+                 Format: {{\"typos\":[{{\"bad\":\"...\",\"fixed\":\"...\"}}]}}. If none, return {{\"typos\":[]}}.\n\nWords: {word_list}"
+            ),
+            response_format: ResponseFormat::Json,
+            temperature: 0.0,
+            max_output_tokens: Some(2048),
+            metadata: RequestMetadata {
+                prompt_template: Some("spell_batch".to_string()),
+                phase: Some(bookforge_llm::AttemptPhase::Qa),
+                ..RequestMetadata::default()
+            },
+        };
+        match semantic_provider.complete(req).await {
+            Ok(resp) => {
+                let fixes = parse_spell_batch_corrections(&resp.content, &unknown_spell_seen);
+                if !fixes.is_empty() {
+                    let mut fixed_blocks = 0usize;
+                    for block in &mut blocks {
+                        let mut updated = block.target.clone();
+                        let mut changed_notes = Vec::new();
+                        for (bad, good) in &fixes {
+                            let (next, hits) =
+                                replace_whole_word_case_preserving(&updated, bad, good);
+                            if hits > 0 {
+                                updated = next;
+                                changed_notes.push(format!("{bad}→{good}"));
+                            }
+                        }
+                        if !changed_notes.is_empty() {
+                            fixed_blocks += 1;
+                            block.target = updated.clone();
+                            findings.push(ReviewFinding {
+                                segment_id: block.segment_id.clone(),
+                                block_id: block.block_id.clone(),
+                                kind: "spell_fix".to_string(),
+                                severity: "medium".to_string(),
+                                message: format!("Spell-batch fix: {}", changed_notes.join(", ")),
+                                snippet: changed_notes.join(", "),
+                                suggested_translation: Some(updated.clone()),
+                                reviewer_model: "fast-spell-batch".to_string(),
+                            });
+                            applied_patches.push(AppliedBlockPatch {
+                                segment_id: block.segment_id.clone(),
+                                block_id: block.block_id.clone(),
+                                text: updated,
+                            });
+                        }
+                    }
+                    tracing::info!(
+                        target: "bookforge::ru_qa",
+                        job_id = %job_id,
+                        typos = fixes.len(),
+                        fixed_blocks,
+                        "spell_batch fixed {} typo(s) across {fixed_blocks} block(s)",
+                        fixes.len()
+                    );
+                }
+            }
+            Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+            Err(err) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    error = %err,
+                    "spell_batch skipped due to provider error"
+                );
+            }
+        }
+    }
+
+    let mut escalated_to_helium: Vec<FlaggedBlock> = Vec::new();
+    let mut patch_queues: Vec<(&str, Vec<FlaggedBlock>, usize, bool)> = Vec::new();
+    if options.do_patch && !deepseek_queue.is_empty() {
+        patch_queues.push((
+            "deepseek",
+            deepseek_queue,
+            DEFAULT_MAX_DEEPSEEK_BATCHES,
+            true,
+        ));
+    }
+    if options.do_patch && !helium_queue.is_empty() {
+        patch_queues.push(("helium", helium_queue, max_helium_batches, false));
+    }
+
+    for (queue_name, mut flagged, max_batches, is_fast_queue) in patch_queues {
+        if !is_fast_queue && !escalated_to_helium.is_empty() {
+            flagged.append(&mut escalated_to_helium);
+        }
         flagged.sort_by_key(|block| std::cmp::Reverse(flagged_block_priority(block)));
-        let target_tokens = options
-            .patch_batch_token_target
-            .filter(|value| *value > 0)
-            .unwrap_or(DEFAULT_PATCH_BATCH_TARGET_TOKENS);
-        let block_batches = pack_indices_by_tokens(flagged.len(), target_tokens, |index| {
+        let mut block_batches = pack_indices_by_tokens(flagged.len(), target_tokens, |index| {
             estimate_flagged_block_tokens(&blocks, &flagged[index])
         });
-        for batch in block_batches {
+        let total_untrimmed = block_batches.len();
+        if block_batches.len() > max_batches {
+            tracing::info!(
+                target: "bookforge::ru_qa",
+                job_id = %job_id,
+                queue = queue_name,
+                flagged_blocks = flagged.len(),
+                total_batches = total_untrimmed,
+                capped_batches = max_batches,
+                "patch_judge[{queue_name}] capping batches to respect budget"
+            );
+            block_batches.truncate(max_batches);
+        }
+        let total_batches = block_batches.len();
+        tracing::info!(
+            target: "bookforge::ru_qa",
+            job_id = %job_id,
+            queue = queue_name,
+            flagged_blocks = flagged.len(),
+            total_batches,
+            target_tokens,
+            "patch_judge[{queue_name}] started: {total_batches} batch(es) from {} block(s)",
+            flagged.len()
+        );
+        if options.human_stdout {
+            eprintln!(
+                "patch_judge[{queue_name}] started: {total_batches} batch(es) from {} block(s)",
+                flagged.len()
+            );
+        }
+        for (batch_idx, batch) in block_batches.into_iter().enumerate() {
+            let batch_started = std::time::Instant::now();
+            tracing::info!(
+                target: "bookforge::ru_qa",
+                job_id = %job_id,
+                queue = queue_name,
+                batch = batch_idx + 1,
+                total_batches,
+                blocks = batch.len(),
+                "patch_judge[{queue_name}] batch {}/{total_batches} ({} blocks) started",
+                batch_idx + 1,
+                batch.len()
+            );
             check_review_cancel(&options)?;
             let feedbacks: Vec<String> = batch
                 .iter()
@@ -1660,12 +2198,34 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     ..RequestMetadata::default()
                 },
             };
-            let response = match patch_provider.complete(req).await {
-                Ok(response) => response,
+            let propose_res = if is_fast_queue {
+                semantic_provider.complete(req).await
+            } else {
+                patch_provider.complete(req).await
+            };
+            let response = match propose_res {
+                Ok(response) => {
+                    tracing::info!(
+                        target: "bookforge::ru_qa",
+                        job_id = %job_id,
+                        queue = queue_name,
+                        batch = batch_idx + 1,
+                        total_batches,
+                        elapsed_s = batch_started.elapsed().as_secs(),
+                        "patch_judge[{queue_name}] batch {}/{total_batches} proposed in {}s",
+                        batch_idx + 1,
+                        batch_started.elapsed().as_secs()
+                    );
+                    response
+                }
                 Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
                 Err(err) => {
                     tracing::warn!(
                         job_id = %job_id,
+                        queue = queue_name,
+                        batch = batch_idx + 1,
+                        total_batches,
+                        elapsed_s = batch_started.elapsed().as_secs(),
                         error = %err,
                         "batched patch proposal failed"
                     );
@@ -1845,7 +2405,12 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                             ..RequestMetadata::default()
                         },
                     };
-                    match patch_provider.complete(req).await {
+                    let judge_res = if is_fast_queue {
+                        semantic_provider.complete(req).await
+                    } else {
+                        patch_provider.complete(req).await
+                    };
+                    match judge_res {
                         Ok(response) => {
                             let parsed = bookforge_llm::parse_batched_judge_verdicts(
                                 &response.content,
@@ -1857,6 +2422,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         Err(err) => {
                             tracing::warn!(
                                 job_id = %job_id,
+                                queue = queue_name,
                                 error = %err,
                                 "batched patch judge failed"
                             );
@@ -1865,7 +2431,8 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 }
             }
             for (flagged_index, patches) in block_patches {
-                let block = &blocks[flagged[flagged_index].block_index];
+                let flagged_block = &flagged[flagged_index];
+                let block = &blocks[flagged_block.block_index];
                 let mut block_verdicts: HashMap<(String, String), bookforge_llm::JudgeVerdict> =
                     HashMap::new();
                 for patch in &patches {
@@ -1893,22 +2460,43 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         kind: "patch_suggestion".to_string(),
                         severity: "medium".to_string(),
                         message: format!(
-                            "Patch-judge applied {} verified surgical fix(es)",
+                            "Patch-judge[{queue_name}] applied {} verified surgical fix(es)",
                             applied.applied
                         ),
                         snippet: String::new(),
                         suggested_translation: Some(applied.text.clone()),
-                        reviewer_model: reviewer_label.to_string(),
+                        reviewer_model: if is_fast_queue {
+                            "fast-deepseek-patch".to_string()
+                        } else {
+                            reviewer_label.to_string()
+                        },
                     });
                     applied_patches.push(AppliedBlockPatch {
                         segment_id: block.segment_id.clone(),
                         block_id: block.block_id.clone(),
                         text: applied.text,
                     });
+                } else if is_fast_queue && escalated_to_helium.len() < 12 {
+                    escalated_to_helium.push(FlaggedBlock {
+                        block_index: flagged_block.block_index,
+                        issues_summary: flagged_block.issues_summary.clone(),
+                        style_card: flagged_block.style_card.clone(),
+                    });
                 }
             }
         }
-        if patch_provider.quota_fallback_used() {
+        if is_fast_queue && !escalated_to_helium.is_empty() {
+            // Note: patch_queues is iterated sequentially; any rejected fast patch
+            // is logged so operators can inspect escalation count.
+            tracing::info!(
+                target: "bookforge::ru_qa",
+                job_id = %job_id,
+                escalated = escalated_to_helium.len(),
+                "deepseek queue finished with {} patch(es) rejected",
+                escalated_to_helium.len()
+            );
+        }
+        if !is_fast_queue && patch_provider.quota_fallback_used() {
             patch_status = "ran (fallback to draft provider after quota exhaustion)".to_string();
             tracing::warn!(
                 job_id = %job_id,
@@ -1916,49 +2504,13 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             );
         }
     }
+    if options.do_patch && patch_provider.quota_fallback_used() {
+        patch_status = "ran (fallback to draft provider after quota exhaustion)".to_string();
+    }
 
-    let owned_findings: Vec<OwnedEditorialFinding> = findings
-        .iter()
-        .map(|f| OwnedEditorialFinding {
-            segment_id: f.segment_id.clone(),
-            block_id: f.block_id.clone(),
-            kind: f.kind.clone(),
-            severity: f.severity.clone(),
-            message: f.message.clone(),
-            translation_excerpt: if f.snippet.is_empty() {
-                None
-            } else {
-                Some(f.snippet.clone())
-            },
-            suggested_translation: f.suggested_translation.clone(),
-            reviewer_model: f.reviewer_model.clone(),
-        })
-        .collect();
-    let save_store_path = store_path.clone();
-    let save_job_id = job_id_owned.clone();
-    let saved = run_blocking_review_io("findings save", move || -> Result<usize> {
-        let store = JobStore::open(&save_store_path)?;
-        let inputs: Vec<EditorialQaFindingInput<'_>> = owned_findings
-            .iter()
-            .map(|f| EditorialQaFindingInput {
-                segment_id: &f.segment_id,
-                block_id: Some(&f.block_id),
-                kind: &f.kind,
-                severity: &f.severity,
-                message: &f.message,
-                source_excerpt: None,
-                translation_excerpt: f.translation_excerpt.as_deref(),
-                suggested_translation: f.suggested_translation.as_deref(),
-                reviewer_model: Some(f.reviewer_model.as_str()),
-            })
-            .collect();
-        Ok(store.replace_editorial_findings_in_namespace(
-            &save_job_id,
-            "editorial_ruqa",
-            &inputs,
-        )?)
-    })
-    .await?;
+    if !applied_patches.is_empty() {
+        saved = save_editorial_findings_snapshot(&store_path, &job_id_owned, &findings).await?;
+    }
     if let Some(reason) = decision_fallback {
         decision_status = format!("fallback to semantic_judge ({reason})");
     }
@@ -2013,6 +2565,9 @@ pub(crate) async fn run_review_job(
     gemini_proxy: Option<&str>,
     provider_override: Option<&str>,
     model_override: Option<&str>,
+    critic_provider_override: Option<&str>,
+    critic_model_override: Option<&str>,
+    decision_scope: DecisionScope,
     gemini_key_pool: bool,
     min_confidence: f64,
     min_risk: f64,
@@ -2062,6 +2617,9 @@ pub(crate) async fn run_review_job(
         key_manager: None,
         decision_endpoint_override: None,
         patch_batch_token_target: None,
+        decision_scope,
+        enable_spell_batch: true,
+        is_nonfiction: false,
     };
     if !(do_semantic || do_patch) {
         let dummy = MockProvider::new(MockMode::Identity, "Russian");
@@ -2082,7 +2640,7 @@ pub(crate) async fn run_review_job(
         return Ok(());
     }
     let same_provider = prov_name == job.provider;
-    let cfg = build_openai_config(
+    let mut cfg = build_openai_config(
         prov_name,
         model_override.or(Some(&job.model)),
         same_provider.then_some(job.base_url.as_deref()).flatten(),
@@ -2091,8 +2649,74 @@ pub(crate) async fn run_review_job(
             .flatten(),
         ReasoningMode::Off,
     )?;
+    cfg.timeout_seconds = cfg.timeout_seconds.min(90);
     let label = format!("{prov_name}/{}", cfg.model);
-    if gemini_key_pool && prov_name == "gemini" {
+    let critic_requested = critic_provider_override.is_some() || critic_model_override.is_some();
+    if critic_requested {
+        let fast = OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+            cfg,
+            tokio_util::sync::CancellationToken::new(),
+            gemini_proxy,
+        )?;
+        let critic_name = critic_provider_override.unwrap_or("gemini");
+        let critic_same = critic_name == job.provider;
+        let mut critic_cfg = build_openai_config(
+            critic_name,
+            critic_model_override,
+            critic_same.then_some(job.base_url.as_deref()).flatten(),
+            critic_same.then_some(job.api_key_env.as_deref()).flatten(),
+            ReasoningMode::Off,
+        )?;
+        critic_cfg.timeout_seconds = critic_cfg.timeout_seconds.min(120);
+        let critic_label = format!("{critic_name}/{}", critic_cfg.model);
+        if gemini_key_pool && critic_name == "gemini" {
+            let keys = discover_gemini_keys_from_env();
+            if keys.is_empty() {
+                anyhow::bail!("--gemini-key-pool set but no GEMINI_API_KEY* env vars found");
+            }
+            let manager = KeyManagerV106::new(keys.len(), gemini_free_tier_pool_config(keys.len()));
+            let mut ps = Vec::with_capacity(keys.len());
+            for k in &keys {
+                ps.push(
+                    OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+                        critic_cfg.clone(),
+                        tokio_util::sync::CancellationToken::new(),
+                        gemini_proxy,
+                    )?
+                    .with_bearer_credential(Some(k.expose().to_string())),
+                );
+            }
+            let pool = MultiKeyProvider::new_shared(critic_cfg.model.clone(), ps, manager.clone());
+            let patch_chain = bookforge_llm::QuotaFallbackProvider::new(pool, fast.clone());
+            let mut options = options;
+            options.key_manager = Some(manager);
+            run_review_job_with_providers(
+                &store,
+                job_id,
+                &fast,
+                &patch_chain,
+                &critic_label,
+                options,
+            )
+            .await?;
+        } else {
+            let critic = OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+                critic_cfg,
+                tokio_util::sync::CancellationToken::new(),
+                gemini_proxy,
+            )?;
+            let patch_chain = bookforge_llm::QuotaFallbackProvider::new(critic, fast.clone());
+            run_review_job_with_providers(
+                &store,
+                job_id,
+                &fast,
+                &patch_chain,
+                &critic_label,
+                options,
+            )
+            .await?;
+        }
+    } else if gemini_key_pool && prov_name == "gemini" {
         let keys = discover_gemini_keys_from_env();
         if keys.is_empty() {
             anyhow::bail!("--gemini-key-pool set but no GEMINI_API_KEY* env vars found");
@@ -2739,6 +3363,9 @@ mod review_job_tests {
             key_manager: None,
             decision_endpoint_override: None,
             patch_batch_token_target: None,
+            decision_scope: DecisionScope::Targeted,
+            enable_spell_batch: true,
+            is_nonfiction: false,
         }
     }
 
@@ -3204,6 +3831,9 @@ mod review_job_tests {
                 None,
                 None,
                 None,
+                None,
+                None,
+                DecisionScope::Targeted,
                 false,
                 0.65,
                 0.55,
@@ -3655,7 +4285,7 @@ mod review_job_tests {
     }
 
     #[tokio::test]
-    async fn n8_06_clause_gap_block_leads_batched_helium_requests() {
+    async fn n8_06_clause_gap_block_routes_to_helium_and_gender_slip_to_deepseek() {
         if load_ru_syntax(None).is_none() || load_en_syntax(None).is_none() {
             return;
         }
@@ -3663,35 +4293,57 @@ mod review_job_tests {
             "Vashti met the alien.",
             "The man who came here told us that the ship had arrived, and then he left.",
         ];
-        let translations = ["Вашти встретила его.", "Мужчина сказал о корабле."];
+        let translations = ["Вашти сказал да.", "Мужчина сказал о корабле."];
         let (fixture, store) = setup_job("Russian", Some("book-n8-06"), &paragraphs, &translations);
+        add_book_entity(
+            &store,
+            "book-n8-06",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
         add_book_glossary(&store, "book-n8-06", "alien", "чужой");
-        let provider = BatchedPatchProvider::new(fixture.block_ids.clone());
+        let fast = BatchedPatchProvider::new(fixture.block_ids.clone());
+        let critic = BatchedPatchProvider::new(fixture.block_ids.clone());
         let mut opts = options();
         opts.do_semantic = false;
         opts.do_patch = true;
         opts.do_decision = false;
+        opts.enable_spell_batch = false;
         opts.patch_batch_token_target = Some(1);
-        run_review_job_with_provider(&store, &fixture.job_id, &provider, "helium/test", opts)
+        run_review_job_with_providers(&store, &fixture.job_id, &fast, &critic, "helium/test", opts)
             .await
             .expect("review stage succeeds");
 
-        let requests = provider.requests.lock().expect("requests mutex").clone();
-        let propose: Vec<_> = requests
+        let fast_propose: Vec<_> = fast
+            .requests
+            .lock()
+            .expect("fast requests")
             .iter()
-            .filter(|request| request.system.contains("Return strict JSON patches only"))
+            .filter(|r| r.system.contains("Return strict JSON patches only"))
+            .cloned()
             .collect();
-        assert!(propose.len() >= 2, "tiny batch budget must split blocks");
-        let first_prompt = &propose[0].user;
-        let preview: String = first_prompt.chars().take(300).collect();
-        assert!(
-            first_prompt.contains("Мужчина сказал о корабле."),
-            "SYN-CLAUSE-GAP block must lead the Helium batch queue: {preview}"
+        let critic_propose: Vec<_> = critic
+            .requests
+            .lock()
+            .expect("critic requests")
+            .iter()
+            .filter(|r| r.system.contains("Return strict JSON patches only"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            fast_propose.len(),
+            1,
+            "gender_slip must go to fast/DeepSeek"
         );
-        assert!(
-            first_prompt.contains("SYN-CLAUSE-GAP"),
-            "complex flag missing from Helium feedback: {preview}"
+        assert!(fast_propose[0].user.contains("Вашти сказал да."));
+        assert_eq!(
+            critic_propose.len(),
+            1,
+            "SYN-CLAUSE-GAP must go to critic/Helium"
         );
+        assert!(critic_propose[0].user.contains("Мужчина сказал о корабле."));
+        assert!(critic_propose[0].user.contains("SYN-CLAUSE-GAP"));
 
         let complex = FlaggedBlock {
             block_index: 0,
@@ -3714,5 +4366,146 @@ mod review_job_tests {
         assert_eq!(parse_decision_concurrency(Some("0")), 1);
         assert_eq!(parse_decision_concurrency(Some("6")), 6);
         assert_eq!(parse_decision_concurrency(Some("99")), 16);
+    }
+
+    #[test]
+    fn max_patch_batches_env_defaults_and_clamps() {
+        assert_eq!(parse_max_patch_batches(None), 3);
+        assert_eq!(parse_max_patch_batches(Some("")), 3);
+        assert_eq!(parse_max_patch_batches(Some("bad")), 3);
+        assert_eq!(parse_max_patch_batches(Some("0")), 1);
+        assert_eq!(parse_max_patch_batches(Some("5")), 5);
+        assert_eq!(parse_max_patch_batches(Some("999")), 50);
+    }
+
+    #[tokio::test]
+    async fn warning_only_glossary_finding_does_not_spend_helium_patch_call() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-warn-only"),
+            &["Vashti met the alien."],
+            &["Вашти встретила его."],
+        );
+        add_book_glossary(&store, "book-warn-only", "alien", "чужой");
+        let fast = BatchedPatchProvider::new(fixture.block_ids.clone());
+        let critic = BatchedPatchProvider::new(fixture.block_ids.clone());
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        opts.enable_spell_batch = false;
+        run_review_job_with_providers(&store, &fixture.job_id, &fast, &critic, "helium/test", opts)
+            .await
+            .expect("review stage succeeds");
+
+        let critic_requests = critic.requests.lock().expect("critic mutex").clone();
+        assert!(
+            critic_requests.is_empty(),
+            "GLOSSARY-MISSING must never invoke critic/Helium: {critic_requests:?}"
+        );
+        let fast_requests = fast.requests.lock().expect("fast mutex").clone();
+        assert!(
+            fast_requests
+                .iter()
+                .any(|r| r.system.contains("Return strict JSON patches only")),
+            "GLOSSARY-MISSING must route to fast/DeepSeek"
+        );
+        let saved = findings(&store, &fixture.job_id);
+        assert!(
+            saved.iter().any(|f| f.kind.contains("glossary")),
+            "warning finding must still be persisted in SQLite"
+        );
+    }
+
+    #[test]
+    fn patch_route_separates_deepseek_helium_and_ignore() {
+        assert_eq!(
+            route_finding_code("RHYTHM-MONOTONOUS", Severity::Warning, false),
+            PatchRoute::Ignore
+        );
+        assert_eq!(
+            route_finding_code("SPELL-UNKNOWN", Severity::Warning, false),
+            PatchRoute::Ignore
+        );
+        assert_eq!(
+            route_finding_code("RU-ASPECT-HINT", Severity::Hint, false),
+            PatchRoute::Ignore
+        );
+        assert_eq!(
+            route_finding_code("SYN-CASE-GOV", Severity::Warning, false),
+            PatchRoute::DeepSeek
+        );
+        assert_eq!(
+            route_finding_code("gender_slip", Severity::Error, false),
+            PatchRoute::DeepSeek
+        );
+        assert_eq!(
+            route_finding_code("GLOSSARY-MISSING", Severity::Warning, false),
+            PatchRoute::DeepSeek
+        );
+        assert_eq!(
+            route_finding_code("SYN-CLAUSE-GAP", Severity::Warning, false),
+            PatchRoute::Helium
+        );
+        assert_eq!(
+            route_finding_code("SYN-HEAVY-TREE", Severity::Warning, false),
+            PatchRoute::Helium
+        );
+        assert_eq!(
+            route_finding_code("KANC-01", Severity::Error, false),
+            PatchRoute::Helium
+        );
+        assert_eq!(
+            route_finding_code("KANC-01", Severity::Error, true),
+            PatchRoute::Ignore
+        );
+    }
+
+    #[test]
+    fn spell_batch_parser_and_case_preserving_replace() {
+        let mut allowed = HashSet::new();
+        allowed.insert("безсветной".to_string());
+        allowed.insert("экзогеолог".to_string());
+        let raw = r#"{"typos":[{"bad":"безсветной","fixed":"бессветной"},{"bad":"чужоеслово","fixed":"другоеслово"},{"bad":"экзогеолог","fixed":"экзогеолог"}]}"#;
+        let fixes = parse_spell_batch_corrections(raw, &allowed);
+        assert_eq!(
+            fixes,
+            vec![("безсветной".to_string(), "бессветной".to_string())]
+        );
+        let (out, hits) = replace_whole_word_case_preserving(
+            "Безсветной была та безсветной бездна.",
+            "безсветной",
+            "бессветной",
+        );
+        assert_eq!(hits, 2);
+        assert_eq!(out, "Бессветной была та бессветной бездна.");
+    }
+
+    #[test]
+    fn targeted_decision_indices_prioritize_risky_and_sample_clean() {
+        let blocks: Vec<ReviewBlock> = (0..60)
+            .map(|i| ReviewBlock {
+                segment_id: format!("s{i}"),
+                block_id: format!("b{i}"),
+                source: "Plain sentence.".into(),
+                target: if i == 5 {
+                    "— Привет! — сказала она.".into()
+                } else {
+                    "Обычное предложение.".into()
+                },
+            })
+            .collect();
+        let mut flagged = vec![false; 60];
+        flagged[17] = true;
+        let targeted = select_decision_indices(&blocks, &flagged, DecisionScope::Targeted, 400);
+        assert!(targeted.contains(&17), "flagged block must be included");
+        assert!(targeted.contains(&5), "dialogue block must be included");
+        assert!(
+            targeted.len() < 15,
+            "targeted scope must skip most clean blocks: {}",
+            targeted.len()
+        );
+        let full = select_decision_indices(&blocks, &flagged, DecisionScope::Full, 400);
+        assert_eq!(full.len(), 60);
     }
 }

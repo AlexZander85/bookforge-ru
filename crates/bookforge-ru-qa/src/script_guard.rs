@@ -81,7 +81,7 @@ fn is_whitelisted_latin(word: &str) -> bool {
         "NASA", "USA", "US", "UK", "EU", "UN", "FBI", "CIA", "CEO", "CFO", "CTO", "AI", "ML",
         "DNA", "RNA", "MRI", "HIV", "HTML", "HTTP", "HTTPS", "JSON", "API", "LLM", "ISBN", "URL",
         "PDF", "EPUB", "OCR", "GPS", "TV", "DVD", "PC", "OS", "CPU", "GPU", "RAM", "USB", "VIP",
-        "FAQ", "DIY", "CEO", "NASA", "NATO", "WHO", "IMF", "GDP", "IPO", "MVP", "SOS", "AKA",
+        "FAQ", "DIY", "CEO", "NASA", "NATO", "WHO", "IMF", "GDP", "IPO", "MVP", "SOS", "AKA", "pH",
     ];
     ABBREVIATIONS.contains(&word)
 }
@@ -108,13 +108,22 @@ pub fn find_mixed_words(text: &str, protected: &HashSet<String>) -> Vec<String> 
     out
 }
 
-/// Finds whole unexpected Latin words inside Russian prose (excluding acronyms & glossary entries).
+/// Finds whole unexpected Latin words inside Russian prose (excluding acronyms,
+/// glossary entries, and single-letter digit suffixes such as `413b` or `413g`).
 pub fn find_unexpected_latin_words(text: &str, protected: &HashSet<String>) -> Vec<String> {
     let masked = mask_markup(text);
     let mut out = Vec::new();
     for m in WORD_RE.find_iter(&masked) {
         let w = m.as_str();
         if !w.chars().all(is_ascii_latin) {
+            continue;
+        }
+        if w.len() == 1
+            && masked[..m.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_digit())
+        {
             continue;
         }
         if protected.contains(&w.to_lowercase()) || is_whitelisted_latin(w) {
@@ -203,6 +212,18 @@ mod tests {
             !find_prompt_leaks("Текст с <m1>парным</m1> маркером")
                 .iter()
                 .any(|s| s == "<m1>")
+        );
+        // Live Shroud v2 regressions: exoplanet suffixes (`413b`, `413g`) and `pH`.
+        assert!(
+            find_unexpected_latin_words(
+                "Мы вышли на орбиту Старателя-413b (уровень pH 6.2).",
+                &protected
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            find_unexpected_latin_words("Это слово immortality забыли перевести.", &protected),
+            vec!["immortality"]
         );
     }
 }
