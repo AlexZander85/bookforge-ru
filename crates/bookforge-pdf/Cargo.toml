@@ -35,6 +35,9 @@ hayro-syntax = { version = "0.10.0", optional = true }
 [features]
 default = []
 ocr-rten = ["dep:ocrs", "dep:rten"]
+# Embed `models/text-detection.onnx` + `models/text-recognition.onnx` into the binary
+# (CC BY-SA 4.0, robertknight/ocrs). Opt-in so CI builds without `models/` stay green.
+embed-models = ["ocr-rten"]
 pdf-hayro = ["dep:hayro", "dep:hayro-interpret", "dep:hayro-syntax"]
 
 [dev-dependencies]

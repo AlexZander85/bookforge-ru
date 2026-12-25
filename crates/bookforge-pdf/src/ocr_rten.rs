@@ -23,6 +23,15 @@ pub const DEFAULT_DETECTION_MODEL_URL: &str =
 pub const DEFAULT_RECOGNITION_MODEL_URL: &str =
     "https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.onnx";
 
+#[cfg(feature = "embed-models")]
+const EMBEDDED_DETECTION_ONNX: &[u8] = include_bytes!("../../../models/text-detection.onnx");
+#[cfg(feature = "embed-models")]
+const EMBEDDED_RECOGNITION_ONNX: &[u8] = include_bytes!("../../../models/text-recognition.onnx");
+
+pub fn has_embedded_models() -> bool {
+    cfg!(feature = "embed-models")
+}
+
 /// Resolve `(detection_model, recognition_model)` inside a directory,
 /// preferring `.onnx` over legacy `.rten`.
 pub fn models_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -108,6 +117,36 @@ impl RtenOcrEngine {
         })
     }
 
+    pub fn from_static_bytes(
+        detection_bytes: &'static [u8],
+        recognition_bytes: &'static [u8],
+    ) -> Result<Self, OcrError> {
+        let detection_model = Model::load_static_slice(detection_bytes).map_err(|err| {
+            OcrError::Provider(format!("failed to load embedded ocrs detection model: {err}"))
+        })?;
+        let recognition_model = Model::load_static_slice(recognition_bytes).map_err(|err| {
+            OcrError::Provider(format!(
+                "failed to load embedded ocrs recognition model: {err}"
+            ))
+        })?;
+        let engine = OcrsEngine::new(OcrEngineParams {
+            detection_model: Some(detection_model),
+            recognition_model: Some(recognition_model),
+            ..Default::default()
+        })
+        .map_err(|err| OcrError::Provider(format!("failed to initialize ocrs engine: {err}")))?;
+        Ok(Self {
+            engine,
+            detection_path: PathBuf::from("<embedded:text-detection.onnx>"),
+            recognition_path: PathBuf::from("<embedded:text-recognition.onnx>"),
+        })
+    }
+
+    #[cfg(feature = "embed-models")]
+    pub fn from_embedded() -> Result<Self, OcrError> {
+        Self::from_static_bytes(EMBEDDED_DETECTION_ONNX, EMBEDDED_RECOGNITION_ONNX)
+    }
+
     pub fn from_models_dir(dir: &Path) -> Result<Self, OcrError> {
         let (det, rec) = models_in_dir(dir).ok_or_else(|| {
             OcrError::Provider(format!(
@@ -119,12 +158,17 @@ impl RtenOcrEngine {
     }
 
     pub fn discover() -> Result<Self, OcrError> {
-        let (det, rec) = discover_models().ok_or_else(|| {
-            OcrError::Provider(format!(
-                "ocrs models not found (checked BOOKFORGE_OCR_MODELS_DIR and models/). Download:\n  {DEFAULT_DETECTION_MODEL_URL}\n  {DEFAULT_RECOGNITION_MODEL_URL}"
-            ))
-        })?;
-        Self::from_files(det, rec)
+        if let Some((det, rec)) = discover_models() {
+            return Self::from_files(det, rec);
+        }
+        #[cfg(feature = "embed-models")]
+        {
+            return Self::from_embedded();
+        }
+        #[cfg(not(feature = "embed-models"))]
+        Err(OcrError::Provider(format!(
+            "ocrs models not found (checked BOOKFORGE_OCR_MODELS_DIR and models/). Download:\n  {DEFAULT_DETECTION_MODEL_URL}\n  {DEFAULT_RECOGNITION_MODEL_URL}"
+        )))
     }
 
     pub fn model_paths(&self) -> (&Path, &Path) {

@@ -157,6 +157,12 @@ impl RuSyntaxChecker {
         Ok(Self { parser })
     }
 
+    pub fn from_model_bytes(data: &[u8]) -> Result<Self, String> {
+        let parser = rusyntax::Parser::from_bytes(data)
+            .map_err(|e| format!("rusyntax embedded model load failed: {e}"))?;
+        Ok(Self { parser })
+    }
+
     pub fn check_text(
         &self,
         text: &str,

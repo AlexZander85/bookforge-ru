@@ -69,6 +69,9 @@ default = ["tui", "serve", "ocr-rten", "pdf-hayro"]
 ocr-rten = ["bookforge-pdf/ocr-rten"]
 # Pure-Rust PDF backend (`hayro`), replacing external Poppler tools by default.
 pdf-hayro = ["bookforge-pdf/pdf-hayro"]
+# Optional all-in-one build: embed all 4 local model files (18.62 MB, CC BY-SA 4.0)
+# directly inside `bookforge.exe`. Requires `models/` to be present at build time.
+embed-models = ["bookforge-pdf/embed-models"]
 # Terminal UI (`--ui tui` and the `watch` command). Default-on; build with
 # --no-default-features to drop the ratatui dependency for a minimal binary.
 tui = ["dep:ratatui"]

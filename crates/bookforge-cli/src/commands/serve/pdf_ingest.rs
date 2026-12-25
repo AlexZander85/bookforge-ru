@@ -260,8 +260,7 @@ fn is_latin_ocr_language(lang_tag: &str) -> bool {
 
 #[cfg(feature = "ocr-rten")]
 struct LazyRtenOcrEngine {
-    det_path: std::path::PathBuf,
-    rec_path: std::path::PathBuf,
+    paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
     inner: std::sync::OnceLock<std::result::Result<bookforge_pdf::RtenOcrEngine, String>>,
 }
 
@@ -274,9 +273,10 @@ impl bookforge_pdf::OcrEngine for LazyRtenOcrEngine {
     ) -> std::result::Result<String, bookforge_pdf::OcrError> {
         let engine = self
             .inner
-            .get_or_init(|| {
-                bookforge_pdf::RtenOcrEngine::from_files(&self.det_path, &self.rec_path)
-                    .map_err(|err| err.to_string())
+            .get_or_init(|| match &self.paths {
+                Some((det, rec)) => bookforge_pdf::RtenOcrEngine::from_files(det, rec)
+                    .map_err(|err| err.to_string()),
+                None => bookforge_pdf::RtenOcrEngine::discover().map_err(|err| err.to_string()),
             })
             .as_ref()
             .map_err(|msg| bookforge_pdf::OcrError::Provider(msg.clone()))?;
@@ -294,10 +294,12 @@ fn maybe_build_local_ocr(lang_tag: &str) -> Option<LazyRtenOcrEngine> {
     if !is_latin_ocr_language(lang_tag) {
         return None;
     }
-    let (det_path, rec_path) = bookforge_pdf::discover_rten_ocr_models()?;
+    let paths = bookforge_pdf::discover_rten_ocr_models();
+    if paths.is_none() && !bookforge_pdf::has_embedded_ocr_models() {
+        return None;
+    }
     Some(LazyRtenOcrEngine {
-        det_path,
-        rec_path,
+        paths,
         inner: std::sync::OnceLock::new(),
     })
 }

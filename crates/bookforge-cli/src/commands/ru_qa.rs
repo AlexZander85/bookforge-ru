@@ -149,6 +149,35 @@ fn resolve_model_path(explicit: Option<&Path>, default_filename: &str) -> Option
     None
 }
 
+#[cfg(feature = "embed-models")]
+const EMBEDDED_RU_SYNTAX: &[u8] = include_bytes!("../../../../models/ru-syntax.bin");
+#[cfg(feature = "embed-models")]
+const EMBEDDED_EN_SYNTAX: &[u8] = include_bytes!("../../../../models/en-syntax.bin");
+
+fn load_ru_syntax(explicit: Option<&Path>) -> Option<RuSyntaxChecker> {
+    if let Some(p) = resolve_model_path(explicit, "ru-syntax.bin") {
+        return RuSyntaxChecker::from_model_path(p).ok();
+    }
+    #[cfg(feature = "embed-models")]
+    {
+        return RuSyntaxChecker::from_model_bytes(EMBEDDED_RU_SYNTAX).ok();
+    }
+    #[cfg(not(feature = "embed-models"))]
+    None
+}
+
+fn load_en_syntax(explicit: Option<&Path>) -> Option<bookforge_ru_qa::ensyntax::Parser> {
+    if let Some(p) = resolve_model_path(explicit, "en-syntax.bin") {
+        return bookforge_ru_qa::ensyntax::Parser::from_path(p).ok();
+    }
+    #[cfg(feature = "embed-models")]
+    {
+        return bookforge_ru_qa::ensyntax::Parser::from_bytes(EMBEDDED_EN_SYNTAX).ok();
+    }
+    #[cfg(not(feature = "embed-models"))]
+    None
+}
+
 fn open_store(db: Option<&Path>) -> Result<JobStore> {
     match db {
         Some(p) => Ok(JobStore::open(p)?),
@@ -265,11 +294,27 @@ fn run_keys_status() -> Result<()> {
     }
     let ru_m = resolve_model_path(None, "ru-syntax.bin");
     let en_m = resolve_model_path(None, "en-syntax.bin");
-    println!(
-        "Syntax models: ru-syntax.bin={} | en-syntax.bin={}",
-        ru_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into()),
-        en_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into())
-    );
+    let ru_label = ru_m
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            if cfg!(feature = "embed-models") {
+                "<embedded>".into()
+            } else {
+                "MISSING".into()
+            }
+        });
+    let en_label = en_m
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            if cfg!(feature = "embed-models") {
+                "<embedded>".into()
+            } else {
+                "MISSING".into()
+            }
+        });
+    println!("Syntax models: ru-syntax.bin={ru_label} | en-syntax.bin={en_label}");
     #[cfg(feature = "pdf-hayro")]
     println!("PDF backend: hayro (pure Rust, no external Poppler required; --pdf-backend poppler available)");
     #[cfg(not(feature = "pdf-hayro"))]
@@ -282,6 +327,9 @@ fn run_keys_status() -> Result<()> {
                 det.display(),
                 rec.display()
             ),
+            None if bookforge_pdf::has_embedded_ocr_models() => {
+                println!("OCR models (ocrs): <embedded:text-detection.onnx> | <embedded:text-recognition.onnx>")
+            }
             None => println!("OCR models (ocrs): MISSING (place text-detection.onnx + text-recognition.onnx in models/)"),
         }
     }
@@ -330,10 +378,7 @@ fn run_index_bible(
         .join("\n");
 
     let candidates = index_en_candidates(&full_text, &morph, min_count, lowercase_min, max_items);
-    let en_model = resolve_model_path(en_syntax_model, "en-syntax.bin");
-    let en_parser = en_model
-        .as_ref()
-        .and_then(|p| bookforge_ru_qa::ensyntax::Parser::from_path(p).ok());
+    let en_parser = load_en_syntax(en_syntax_model);
 
     let verifications = if let Some(bp) = bible_path {
         let b = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
@@ -727,8 +772,7 @@ pub(crate) async fn run_review_job(
         .collect();
 
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
-    let ru_syntax = resolve_model_path(ru_syntax_model, "ru-syntax.bin")
-        .and_then(|p| RuSyntaxChecker::from_model_path(p).ok());
+    let ru_syntax = load_ru_syntax(ru_syntax_model);
 
     let (glossary, characters) = if let Some(bp) = bible_path {
         let b = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
@@ -855,8 +899,7 @@ fn run_epub_audit(
     max_samples: usize,
 ) -> Result<()> {
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
-    let ru_syntax = resolve_model_path(ru_syntax_model, "ru-syntax.bin")
-        .and_then(|p| RuSyntaxChecker::from_model_path(p).ok());
+    let ru_syntax = load_ru_syntax(ru_syntax_model);
     let src_book = read_epub(source).with_context(|| format!("reading {}", source.display()))?;
     let tgt_book = read_epub(target).with_context(|| format!("reading {}", target.display()))?;
 

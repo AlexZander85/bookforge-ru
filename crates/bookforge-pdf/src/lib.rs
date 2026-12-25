@@ -32,7 +32,7 @@ pub use ocr::{HttpOcrClient, OcrConfig, OcrDialect, OcrEngine, OcrError};
 #[cfg(feature = "ocr-rten")]
 pub use ocr_rten::{
     DEFAULT_DETECTION_MODEL_URL, DEFAULT_RECOGNITION_MODEL_URL, RtenOcrEngine,
-    discover_models as discover_rten_ocr_models,
+    discover_models as discover_rten_ocr_models, has_embedded_models as has_embedded_ocr_models,
 };
 pub use parse::parse_pdf2xml;
 pub use reconstruct::reconstruct;
