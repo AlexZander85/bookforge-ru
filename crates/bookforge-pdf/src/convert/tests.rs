@@ -574,6 +574,59 @@ fn image_regions_match_by_dimensions_not_position() {
 }
 
 #[test]
+fn f51_same_aspect_images_match_by_scale_not_raw_pixels() {
+    let page = Page {
+        number: 1,
+        width: 600,
+        height: 800,
+        fragments: vec![
+            fragment(260, 100, 240, 12, "Figure 1. Large image."),
+            fragment(470, 100, 240, 12, "Figure 2. Small image."),
+        ],
+        images: vec![
+            ImageRegion {
+                top: 100,
+                left: 100,
+                width: 300,
+                height: 150,
+                src: None,
+            },
+            ImageRegion {
+                top: 400,
+                left: 100,
+                width: 80,
+                height: 40,
+                src: None,
+            },
+        ],
+        font_sizes: HashMap::new(),
+    };
+    let pages_by_number = HashMap::from([(1, &page)]);
+    let images = vec![
+        ExtractedImage {
+            page: 1,
+            index: 0,
+            width: Some(800),
+            height: Some(400),
+            path: PathBuf::from("small.png"),
+            extension: "png".to_string(),
+        },
+        ExtractedImage {
+            page: 1,
+            index: 1,
+            width: Some(3000),
+            height: Some(1500),
+            path: PathBuf::from("large.png"),
+            extension: "png".to_string(),
+        },
+    ];
+
+    let candidates = image_figure_candidates(&pages_by_number, &images);
+    assert_eq!(candidates[0].region.expect("small region").top, 400);
+    assert_eq!(candidates[1].region.expect("large region").top, 100);
+}
+
+#[test]
 fn regionless_small_and_repeated_images_are_reported_not_emitted() {
     let dir = tempfile::tempdir().expect("temp dir");
     let repeated = b"repeated ornament bytes";
@@ -2812,6 +2865,84 @@ fn strip_full_page_scan_figures_keeps_inline_and_captioned_images() {
         })
         .collect();
     assert_eq!(kept_ids, vec!["small-inline", "captioned-full"]);
+}
+
+#[test]
+fn f50_sparse_ocr_labels_keep_a_full_page_diagram_but_body_text_drops_scan() {
+    let page = Page {
+        number: 1,
+        width: 1000,
+        height: 1400,
+        fragments: Vec::new(),
+        images: Vec::new(),
+        font_sizes: std::collections::HashMap::new(),
+    };
+    let figure = || AnchoredBlock {
+        block: DocBlock::Figure {
+            image: crate::model::ImageAsset {
+                id: "full-scan".to_string(),
+                href: "images/full-scan.png".to_string(),
+                media_type: "image/png".to_string(),
+                bytes: vec![1, 2, 3],
+                page: 1,
+                top: Some(0),
+                left: Some(0),
+                width: Some(980),
+                height: Some(1380),
+            },
+            caption: None,
+        },
+        anchor: BlockAnchor {
+            page: 1,
+            top: 0,
+            left: 0,
+            width: 980,
+        },
+    };
+    let paragraph = |text: &str| AnchoredBlock {
+        block: DocBlock::Paragraph {
+            spans: vec![Span {
+                text: text.to_string(),
+                bold: false,
+                italic: false,
+                superscript: false,
+            }],
+        },
+        anchor: BlockAnchor {
+            page: 1,
+            top: 10,
+            left: 10,
+            width: 100,
+        },
+    };
+    let pages_set = std::collections::HashSet::from([1_u32]);
+
+    // A full-page diagram recovered only as short OCR labels must stay.
+    let mut diagram_blocks = vec![figure(), paragraph("A"), paragraph("Figure 2")];
+    let removed =
+        strip_full_page_scan_figures(&mut diagram_blocks, std::slice::from_ref(&page), &pages_set);
+    assert_eq!(removed, 0);
+    assert!(
+        diagram_blocks
+            .iter()
+            .any(|block| matches!(block.block, DocBlock::Figure { .. }))
+    );
+
+    // A real scan page with OCR body prose drops its redundant background.
+    let mut scan_blocks = vec![
+        figure(),
+        paragraph(
+            "The scanned body paragraph carries enough words and characters to be a real page of prose text after OCR recovers it in full.",
+        ),
+    ];
+    let removed =
+        strip_full_page_scan_figures(&mut scan_blocks, std::slice::from_ref(&page), &pages_set);
+    assert_eq!(removed, 1);
+    assert!(
+        scan_blocks
+            .iter()
+            .all(|block| !matches!(block.block, DocBlock::Figure { .. }))
+    );
 }
 
 #[test]

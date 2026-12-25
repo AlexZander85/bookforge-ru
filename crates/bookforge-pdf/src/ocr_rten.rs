@@ -6,6 +6,7 @@
 //! committed to git.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use image::ImageFormat;
 use ocrs::{ImageSource, OcrEngine as OcrsEngine, OcrEngineParams};
@@ -159,6 +160,21 @@ impl RtenOcrEngine {
         Self::from_files(det, rec)
     }
 
+    /// F54: process-wide cached engine so consecutive PDF/dashboard requests
+    /// do not reload the 12 MB ONNX models per conversion.
+    pub fn discover_cached() -> Result<&'static Self, OcrError> {
+        static CACHE: OnceLock<Result<RtenOcrEngine, String>> = OnceLock::new();
+        let entry = CACHE.get_or_init(|| {
+            #[cfg(test)]
+            CACHED_INIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Self::discover().map_err(|err| err.to_string())
+        });
+        match entry {
+            Ok(engine) => Ok(engine),
+            Err(message) => Err(OcrError::Provider(message.clone())),
+        }
+    }
+
     pub fn discover() -> Result<Self, OcrError> {
         if let Some((det, rec)) = discover_models() {
             return Self::from_files(det, rec);
@@ -177,6 +193,9 @@ impl RtenOcrEngine {
         (&self.detection_path, &self.recognition_path)
     }
 }
+
+#[cfg(test)]
+static CACHED_INIT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl OcrEngine for RtenOcrEngine {
     fn ocr_page(&self, image_png: &[u8], page_number: u32) -> Result<String, OcrError> {
@@ -254,6 +273,24 @@ mod tests {
         let engine = RtenOcrEngine::from_files(det, rec).expect("load ocrs models");
         let err = engine.ocr_page(b"not a png", 1).expect_err("invalid png");
         assert!(matches!(err, OcrError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn f54_cached_discover_loads_the_engine_only_once() {
+        if discover_models().is_none() && !has_embedded_models() {
+            return;
+        }
+        let first = RtenOcrEngine::discover_cached().expect("cached engine loads");
+        let second = RtenOcrEngine::discover_cached().expect("cached engine reuses");
+        assert!(
+            std::ptr::eq(first, second),
+            "must share one OnceLock engine"
+        );
+        assert_eq!(
+            CACHED_INIT_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "model init closure must run exactly once"
+        );
     }
 
     #[test]

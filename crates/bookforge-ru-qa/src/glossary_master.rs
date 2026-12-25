@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 #[cfg(feature = "embed-glossary")]
 const EMBEDDED_MASTER_GLOSSARY_GZ: &[u8] = include_bytes!("../../../models/master_glossary.tsv.gz");
@@ -49,8 +49,8 @@ static RU_OPTION_JUNK_RE: LazyLock<Regex> =
 
 #[derive(Debug, Clone)]
 pub struct MasterGlossaryEntry {
-    pub en_term: String,
-    pub ru_options: String,
+    pub en_term: Arc<str>,
+    pub ru_options: Arc<str>,
     pub score: f64,
 }
 
@@ -65,7 +65,10 @@ pub struct MasterGlossaryStats {
 }
 
 pub struct MasterGlossary {
-    entries: HashMap<String, MasterGlossaryEntry>,
+    /// F62: keys and values share compact `Arc<str>` storage instead of two
+    /// owning `String` buffers per entry (saves ~8-16 bytes of header plus
+    /// duplication per row across ~160k rows).
+    entries: HashMap<Arc<str>, MasterGlossaryEntry>,
     pub stats: MasterGlossaryStats,
 }
 
@@ -136,11 +139,12 @@ impl MasterGlossary {
                 let _ = genre_tag;
                 ru_opts
             };
+            let key: Arc<str> = Arc::from(en.to_lowercase());
             entries.insert(
-                en.to_lowercase(),
+                key,
                 MasterGlossaryEntry {
-                    en_term: en.to_string(),
-                    ru_options: cleaned_opts,
+                    en_term: Arc::from(en),
+                    ru_options: Arc::from(cleaned_opts),
                     score,
                 },
             );
@@ -157,8 +161,23 @@ impl MasterGlossary {
         self.entries.is_empty()
     }
 
+    /// F62 approximate live heap + table footprint of the loaded glossary.
+    /// No RSS measurement is claimed here; callers/tests use this compact
+    /// structural estimate (Arc headers + string payloads + table slots).
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let table = self.entries.capacity()
+            * (std::mem::size_of::<Arc<str>>() + std::mem::size_of::<MasterGlossaryEntry>());
+        let payload: usize = self
+            .entries
+            .values()
+            .map(|entry| entry.en_term.len() + entry.ru_options.len())
+            .sum();
+        table + payload
+    }
+
     pub fn lookup(&self, en_term: &str, genre_tag: &str) -> Option<String> {
-        let entry = self.entries.get(&en_term.trim().to_lowercase())?;
+        let key = en_term.trim().to_lowercase();
+        let entry = self.entries.get(key.as_str())?;
         let selected = select_best_term(&entry.ru_options, genre_tag);
         if selected.is_empty() {
             None
@@ -176,7 +195,7 @@ impl MasterGlossary {
     /// matches `planet`). Returns lowercase matched EN terms (`F65`).
     pub fn matched_terms_in_text(&self, text: &str) -> std::collections::HashSet<String> {
         use aho_corasick::{AhoCorasickBuilder, MatchKind};
-        let mut keys: Vec<&str> = self.entries.keys().map(|k| k.as_str()).collect();
+        let mut keys: Vec<&str> = self.entries.keys().map(|k| &**k).collect();
         keys.sort_unstable();
         if keys.is_empty() {
             return std::collections::HashSet::new();
@@ -272,22 +291,24 @@ impl MasterGlossary {
                     stats.dropped_bad_agreement += 1;
                     continue;
                 }
+                let key: Arc<str> = Arc::from(en.to_lowercase());
                 entries.insert(
-                    en.to_lowercase(),
+                    key,
                     MasterGlossaryEntry {
-                        en_term: en.to_string(),
-                        ru_options: kept.join(" || "),
+                        en_term: Arc::from(en),
+                        ru_options: Arc::from(kept.join(" || ")),
                         score,
                     },
                 );
                 stats.kept_rows += 1;
                 continue;
             }
+            let key: Arc<str> = Arc::from(en.to_lowercase());
             entries.insert(
-                en.to_lowercase(),
+                key,
                 MasterGlossaryEntry {
-                    en_term: en.to_string(),
-                    ru_options: ru_opts.to_string(),
+                    en_term: Arc::from(en),
+                    ru_options: Arc::from(ru_opts),
                     score,
                 },
             );
@@ -385,18 +406,18 @@ mod tests {
     fn tsv_gz_roundtrip_preserves_genre_tags_and_filters_by_score() {
         let mut entries = HashMap::new();
         entries.insert(
-            "airlock".to_string(),
+            Arc::from("airlock"),
             MasterGlossaryEntry {
-                en_term: "airlock".to_string(),
-                ru_options: "шлюзовая камера::sci || шлюз::lit || тамбур::gen".to_string(),
+                en_term: Arc::from("airlock"),
+                ru_options: Arc::from("шлюзовая камера::sci || шлюз::lit || тамбур::gen"),
                 score: 0.92,
             },
         );
         entries.insert(
-            "weak".to_string(),
+            Arc::from("weak"),
             MasterGlossaryEntry {
-                en_term: "weak".to_string(),
-                ru_options: "слабый::gen".to_string(),
+                en_term: Arc::from("weak"),
+                ru_options: Arc::from("слабый::gen"),
                 score: 0.72,
             },
         );
@@ -466,14 +487,36 @@ mod wave4_tests {
     }
 
     #[test]
+    fn f62_glossary_entries_use_compact_arc_storage() {
+        assert!(
+            std::mem::size_of::<MasterGlossaryEntry>()
+                < std::mem::size_of::<(String, String, f64)>()
+        );
+        let mut entries = HashMap::new();
+        entries.insert(
+            Arc::from("airlock"),
+            MasterGlossaryEntry {
+                en_term: Arc::from("airlock"),
+                ru_options: Arc::from("шлюз::lit"),
+                score: 0.9,
+            },
+        );
+        let mg = MasterGlossary {
+            entries,
+            stats: MasterGlossaryStats::default(),
+        };
+        assert!(mg.estimated_memory_bytes() >= "airlock".len() + "шлюз::lit".len());
+    }
+
+    #[test]
     fn f65_matched_terms_in_text_respects_word_boundaries() {
         let mut entries = HashMap::new();
         for (en, ru) in [("plan", "план"), ("land", "земля")] {
             entries.insert(
-                en.to_string(),
+                Arc::from(en),
                 MasterGlossaryEntry {
-                    en_term: en.to_string(),
-                    ru_options: format!("{ru}::lit"),
+                    en_term: Arc::from(en),
+                    ru_options: Arc::from(format!("{ru}::lit")),
                     score: 0.9,
                 },
             );

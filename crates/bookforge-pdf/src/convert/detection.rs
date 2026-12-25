@@ -1010,13 +1010,20 @@ pub(super) fn image_figure_candidates<'a>(
     images: &'a [ExtractedImage],
 ) -> Vec<ImageFigureCandidate<'a>> {
     let mut used_regions: HashMap<u32, HashSet<usize>> = HashMap::new();
+    let mut page_image_maxima: HashMap<u32, (u32, u32)> = HashMap::new();
+    for image in images {
+        let entry = page_image_maxima.entry(image.page).or_insert((0, 0));
+        entry.0 = entry.0.max(image.width.unwrap_or(0));
+        entry.1 = entry.1.max(image.height.unwrap_or(0));
+    }
     let mut candidates = Vec::new();
 
     for image in images {
         let page = pages_by_number.get(&image.page).copied();
+        let page_max = page_image_maxima.get(&image.page).copied();
         let region = page.and_then(|page| {
             let used = used_regions.entry(page.number).or_default();
-            match_best_image_region(image, page, used).map(|index| {
+            match_best_image_region(image, page, used, page_max).map(|index| {
                 used.insert(index);
                 &page.images[index]
             })
@@ -1036,12 +1043,37 @@ fn match_best_image_region(
     image: &ExtractedImage,
     page: &Page,
     used: &HashSet<usize>,
+    page_image_max: Option<(u32, u32)>,
 ) -> Option<usize> {
     let (image_width, image_height) = (image.width?, image.height?);
     if image_width == 0 || image_height == 0 {
         return None;
     }
     let image_aspect = image_width as f64 / image_height as f64;
+    // F51: compare normalized dimensions (relative to the page's largest
+    // raster and largest XML region), never raw pixels vs PDF points. An
+    // embedded image may be stored at 72-600 DPI while the XML region is
+    // always in 1.5x zoomed page units, so absolute deltas are meaningless
+    // and used to collapse every tie to the first region.
+    let max_region_w = page
+        .images
+        .iter()
+        .map(|r| r.width.max(0))
+        .max()
+        .unwrap_or(0) as f64;
+    let max_region_h = page
+        .images
+        .iter()
+        .map(|r| r.height.max(0))
+        .max()
+        .unwrap_or(0) as f64;
+    let max_image_w = page_image_max.map(|(w, _)| w).unwrap_or(0).max(image_width) as f64;
+    let max_image_h = page_image_max
+        .map(|(_, h)| h)
+        .unwrap_or(0)
+        .max(image_height) as f64;
+    let norm_image_w = image_width as f64 / max_image_w.max(1.0);
+    let norm_image_h = image_height as f64 / max_image_h.max(1.0);
     page.images
         .iter()
         .enumerate()
@@ -1049,14 +1081,20 @@ fn match_best_image_region(
         .filter_map(|(index, region)| {
             let region_aspect = region.width as f64 / region.height as f64;
             let aspect_delta = relative_delta(image_aspect, region_aspect);
-            (aspect_delta <= 0.20).then(|| {
-                let width_delta = relative_delta(image_width as f64, region.width as f64);
-                let height_delta = relative_delta(image_height as f64, region.height as f64);
-                let score = aspect_delta * 3.0 + width_delta.min(2.0) + height_delta.min(2.0);
-                (index, score)
-            })
+            if aspect_delta > 0.20 {
+                return None;
+            }
+            let norm_region_w = region.width as f64 / max_region_w.max(1.0);
+            let norm_region_h = region.height as f64 / max_region_h.max(1.0);
+            let width_delta = relative_delta(norm_image_w, norm_region_w);
+            let height_delta = relative_delta(norm_image_h, norm_region_h);
+            let score = aspect_delta * 3.0 + width_delta + height_delta;
+            Some((index, score))
         })
-        .min_by(|(_, left), (_, right)| left.total_cmp(right))
+        .min_by(|(left_index, left), (right_index, right)| {
+            left.total_cmp(right)
+                .then_with(|| left_index.cmp(right_index))
+        })
         .map(|(index, _)| index)
 }
 

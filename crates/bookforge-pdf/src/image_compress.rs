@@ -42,7 +42,7 @@ fn compress_asset_if_smaller(asset: &mut ImageAsset) -> Option<usize> {
         return None;
     }
     let decoded = image::load_from_memory_with_format(&asset.bytes, ImageFormat::Png).ok()?;
-    if has_non_opaque_alpha(&decoded) {
+    if has_non_opaque_alpha(&decoded) || looks_like_line_art(&decoded) {
         return None;
     }
     let (w, h) = decoded.dimensions();
@@ -77,6 +77,55 @@ fn has_non_opaque_alpha(image: &DynamicImage) -> bool {
     }
     let rgba = image.to_rgba8();
     rgba.pixels().any(|px| px[3] < u8::MAX)
+}
+
+/// F53: line-art, charts and diagrams lose their thin strokes and flat
+/// fills in JPEG. Keep them as PNG when the palette is limited or when the
+/// image is mostly flat background crossed by crisp edges. Only continuous
+/// tone photographs take the JPEG path.
+fn looks_like_line_art(image: &DynamicImage) -> bool {
+    const MAX_SAMPLED_COLORS: usize = 64;
+    let rgb = image.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let total = (w as usize).saturating_mul(h as usize);
+    let step = (total / 32_768).max(1);
+    let mut palette = std::collections::HashSet::new();
+    for (idx, px) in rgb.pixels().enumerate() {
+        if idx % step != 0 {
+            continue;
+        }
+        palette.insert(px.0);
+        if palette.len() > MAX_SAMPLED_COLORS {
+            break;
+        }
+    }
+    if palette.len() <= MAX_SAMPLED_COLORS {
+        return true;
+    }
+    let mut pairs = 0usize;
+    let mut flat = 0usize;
+    let mut edges = 0usize;
+    let sample_stride = (((total as f64 / 65_536.0).sqrt().ceil() as usize).max(1)).max(1) as u32;
+    for y in (0..h).step_by(sample_stride as usize) {
+        for x in (0..w.saturating_sub(1)).step_by(sample_stride as usize) {
+            let a = rgb.get_pixel(x, y).0;
+            let b = rgb.get_pixel(x + 1, y).0;
+            pairs += 1;
+            let diff = (a[0] as i32 - b[0] as i32)
+                .abs()
+                .max((a[1] as i32 - b[1] as i32).abs())
+                .max((a[2] as i32 - b[2] as i32).abs());
+            if diff <= 4 {
+                flat += 1;
+            } else if diff >= 48 {
+                edges += 1;
+            }
+        }
+    }
+    pairs > 0 && flat * 100 >= pairs * 55 && edges * 100 >= pairs * 5
 }
 
 #[cfg(test)]
@@ -140,6 +189,44 @@ mod tests {
             .expect("valid jpeg");
         assert!(decoded.width() <= MAX_FIGURE_EDGE_PX);
         assert!(decoded.height() <= MAX_FIGURE_EDGE_PX);
+    }
+
+    #[test]
+    fn f53_line_art_and_limited_palette_diagrams_stay_png() {
+        let diagram = DynamicImage::ImageRgb8(image::RgbImage::from_fn(400, 300, |x, y| {
+            if x % 20 == 0 || y % 20 == 0 {
+                image::Rgb([0, 0, 0])
+            } else {
+                image::Rgb([255, 255, 255])
+            }
+        }));
+        assert!(looks_like_line_art(&diagram));
+
+        let (w, h) = (1200_u32, 900_u32);
+        let mut limited = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let n = x.wrapping_mul(1_103_515_245) ^ y.wrapping_mul(12_345) ^ (x >> 3);
+                let pick = (n % 12) as u8;
+                limited.extend_from_slice(&[
+                    pick.wrapping_mul(17),
+                    pick.wrapping_add(3).wrapping_mul(19),
+                    pick.wrapping_add(7).wrapping_mul(13),
+                ]);
+            }
+        }
+        let rgb = image::RgbImage::from_raw(w, h, limited).expect("rgb");
+        let png = encode_png(DynamicImage::ImageRgb8(rgb).to_rgba8());
+        assert!(png.len() > MIN_PNG_BYTES_TO_COMPRESS);
+        let mut blocks = vec![DocBlock::Figure {
+            image: make_asset(png),
+            caption: None,
+        }];
+        assert_eq!(compress_large_png_figures(&mut blocks).converted, 0);
+        let DocBlock::Figure { image, .. } = &blocks[0] else {
+            unreachable!()
+        };
+        assert_eq!(image.media_type, "image/png");
     }
 
     #[test]

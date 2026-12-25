@@ -137,7 +137,7 @@ pub fn convert_pdf_with_backend(
             }
             #[cfg(not(feature = "pdf-hayro"))]
             {
-                Err(PdfError::InvalidInput(
+                Err(crate::PdfError::InvalidInput(
                     "Hayro backend requested, but bookforge-pdf was built without feature 'pdf-hayro'"
                         .to_string(),
                 ))
@@ -489,21 +489,43 @@ fn refresh_page_char_counts(
 }
 
 /// Drop redundant full-page raster backgrounds on `image_only_candidate` pages
-/// once OCR has recovered their text, while preserving smaller inline figures
-/// and any captioned illustration.
+/// once OCR has recovered their text, while preserving smaller inline figures,
+/// captioned illustrations, and full-page diagrams that only produced sparse
+/// OCR labels (`F50`).
 fn strip_full_page_scan_figures(
     blocks: &mut Vec<AnchoredBlock>,
     pages: &[Page],
     recovered_scan_pages: &std::collections::HashSet<u32>,
 ) -> usize {
-    let page_areas: HashMap<u32, u64> = pages
+    let page_dims: HashMap<u32, (i32, i32)> = pages
         .iter()
-        .map(|page| {
-            let area = u64::try_from(page.width.max(0)).unwrap_or(0)
-                * u64::try_from(page.height.max(0)).unwrap_or(0);
-            (page.number, area)
-        })
+        .map(|page| (page.number, (page.width.max(0), page.height.max(0))))
         .collect();
+    let mut has_text: HashSet<u32> = HashSet::new();
+    let mut text_chars: HashMap<u32, usize> = HashMap::new();
+    for anchored in blocks.iter() {
+        if matches!(anchored.block, DocBlock::Figure { .. }) {
+            continue;
+        }
+        let text = anchored.block.text();
+        if text.trim().is_empty() {
+            continue;
+        }
+        has_text.insert(anchored.anchor.page);
+        let non_ws = text.chars().filter(|ch| !ch.is_whitespace()).count();
+        *text_chars.entry(anchored.anchor.page).or_default() += non_ws;
+    }
+    // A real scanned text page yields a substantial OCR body; a full-page
+    // diagram yields only a few short axis/caption labels. When in doubt keep
+    // the figure and warn rather than deleting a diagram.
+    const SCAN_BODY_MIN_CHARS: usize = 100;
+    // Only a figure that covers the whole page box (both axes) is a scan
+    // background candidate; diagrams floating inside margins stay.
+    const NEAR_PAGE_PERCENT: i64 = 85;
+    let is_full_page = |w: i32, h: i32, page_w: i32, page_h: i32| -> bool {
+        i64::from(w) * 100 >= i64::from(page_w) * NEAR_PAGE_PERCENT
+            && i64::from(h) * 100 >= i64::from(page_h) * NEAR_PAGE_PERCENT
+    };
     let before = blocks.len();
     blocks.retain(|anchored| {
         if !recovered_scan_pages.contains(&anchored.anchor.page) {
@@ -515,17 +537,32 @@ fn strip_full_page_scan_figures(
         if caption.is_some() {
             return true;
         }
-        let Some(&page_area) = page_areas.get(&anchored.anchor.page) else {
+        let Some((page_w, page_h)) = page_dims.get(&anchored.anchor.page).copied() else {
             return true;
         };
-        if page_area == 0 {
+        if page_w <= 0 || page_h <= 0 {
             return true;
         }
         let (Some(w), Some(h)) = (image.width, image.height) else {
             return true;
         };
-        let fig_area = u64::try_from(w.max(0)).unwrap_or(0) * u64::try_from(h.max(0)).unwrap_or(0);
-        fig_area * 2 < page_area
+        if !is_full_page(w, h, page_w, page_h) {
+            return true;
+        }
+        if has_text.contains(&anchored.anchor.page)
+            && text_chars
+                .get(&anchored.anchor.page)
+                .copied()
+                .unwrap_or(0)
+                < SCAN_BODY_MIN_CHARS
+        {
+            tracing::warn!(
+                page = anchored.anchor.page,
+                "keeping full-page figure on OCR-recovered page: only sparse OCR labels found (likely a diagram, not a scan background)"
+            );
+            return true;
+        }
+        false
     });
     before - blocks.len()
 }

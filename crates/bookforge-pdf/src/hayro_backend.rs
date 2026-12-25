@@ -7,8 +7,10 @@
 use std::{
     collections::HashMap,
     fs,
+    hash::{Hash, Hasher},
     io::Cursor,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use hayro::{
@@ -35,22 +37,67 @@ use crate::tools::{
 const PDF_POINTS_PER_INCH: f32 = 72.0;
 const PDF_UNITS_PER_EM: f64 = 1000.0;
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HayroBackend;
+struct CachedPdf {
+    path: PathBuf,
+    pdf: Arc<Pdf>,
+}
 
-impl HayroBackend {
-    pub fn new() -> Self {
-        Self
+pub struct HayroBackend {
+    parsed: Mutex<Option<CachedPdf>>,
+    #[cfg(test)]
+    parse_count: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for HayroBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HayroBackend").finish_non_exhaustive()
     }
 }
 
-fn load_pdf(pdf_path: &Path) -> Result<Pdf, ToolError> {
-    let bytes = fs::read(pdf_path)?;
-    Pdf::new(bytes).map_err(|err| ToolError::Failed {
-        tool: "hayro",
-        code: None,
-        stderr: format!("failed to parse PDF {}: {err:?}", pdf_path.display()),
-    })
+impl Default for HayroBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HayroBackend {
+    pub fn new() -> Self {
+        Self {
+            parsed: Mutex::new(None),
+            #[cfg(test)]
+            parse_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// F49: parse the PDF once per conversion/backend instance and reuse the
+    /// resulting syntax tree for XML, baseline text, image extraction and
+    /// every page render.
+    fn load_pdf(&self, pdf_path: &Path) -> Result<Arc<Pdf>, ToolError> {
+        let mut guard = self
+            .parsed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.path == pdf_path
+        {
+            return Ok(Arc::clone(&cached.pdf));
+        }
+        let bytes = fs::read(pdf_path)?;
+        #[cfg(test)]
+        self.parse_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pdf = Pdf::new(bytes).map_err(|err| ToolError::Failed {
+            tool: "hayro",
+            code: None,
+            stderr: format!("failed to parse PDF {}: {err:?}", pdf_path.display()),
+        })?;
+        let pdf = Arc::new(pdf);
+        *guard = Some(CachedPdf {
+            path: pdf_path.to_path_buf(),
+            pdf: Arc::clone(&pdf),
+        });
+        Ok(pdf)
+    }
 }
 
 fn xml_zoom() -> f64 {
@@ -218,34 +265,94 @@ fn font_style_from_dict(font_dict: &hayro::hayro_syntax::object::Dict<'_>) -> (b
 /// Extract sequential `(bold, italic)` styles for text-show operations inside a
 /// page stream so Type1 / standard fonts (where `OutlineGlyph::font_data()` is
 /// `None`) still carry accurate `<b>`/`<i>` markup.
+///
+/// F48: only operations that actually draw glyphs (`() Tj` draws none) are
+/// recorded, and Form XObjects are traversed in drawing order with their own
+/// resources so `Tf` switches inside a form stay aligned with the real device
+/// draw calls.
 fn collect_type1_run_styles(page: &hayro::hayro_syntax::page::Page<'_>) -> Vec<(bool, bool)> {
-    use hayro::hayro_syntax::content::ops::TypedInstruction;
-    let resources = page.resources();
-    let mut style_cache: HashMap<Vec<u8>, (bool, bool)> = HashMap::new();
-    let mut cur_style = (false, false);
     let mut runs = Vec::new();
-    let mut ops = page.typed_operations();
+    let mut cur_style = (false, false);
+    if let Some(stream) = page.page_stream() {
+        collect_run_styles_from_content(stream, page.resources(), &mut cur_style, &mut runs, 0);
+    }
+    runs
+}
+
+fn collect_run_styles_from_content(
+    content: &[u8],
+    resources: &hayro::hayro_syntax::page::Resources<'_>,
+    cur_style: &mut (bool, bool),
+    runs: &mut Vec<(bool, bool)>,
+    depth: usize,
+) {
+    use hayro::hayro_syntax::content::TypedIter;
+    use hayro::hayro_syntax::content::ops::TypedInstruction;
+    use hayro::hayro_syntax::object::{Dict, Name, Object};
+    if depth > 16 {
+        return;
+    }
+    let mut ops = TypedIter::new(content);
     while let Some(op) = ops.next() {
         match op {
             TypedInstruction::TextFont(tf) => {
-                let key = tf.0.as_ref().to_vec();
-                cur_style = *style_cache.entry(key).or_insert_with(|| {
-                    resources
-                        .get_font(tf.0)
-                        .map(|d| font_style_from_dict(&d))
-                        .unwrap_or((false, false))
-                });
+                *cur_style = resources
+                    .get_font(tf.0)
+                    .map(|d| font_style_from_dict(&d))
+                    .unwrap_or((false, false));
             }
-            TypedInstruction::ShowText(_)
-            | TypedInstruction::ShowTexts(_)
-            | TypedInstruction::NextLineAndShowText(_)
-            | TypedInstruction::ShowTextWithParameters(_) => {
-                runs.push(cur_style);
+            TypedInstruction::ShowText(t) => {
+                if !t.0.as_bytes().is_empty() {
+                    runs.push(*cur_style);
+                }
+            }
+            TypedInstruction::NextLineAndShowText(t) => {
+                if !t.0.as_bytes().is_empty() {
+                    runs.push(*cur_style);
+                }
+            }
+            TypedInstruction::ShowTextWithParameters(t) => {
+                if !t.2.as_bytes().is_empty() {
+                    runs.push(*cur_style);
+                }
+            }
+            TypedInstruction::ShowTexts(t) => {
+                let has_text = t.0.iter::<Object<'_>>().any(|obj| match obj {
+                    Object::String(s) => !s.as_bytes().is_empty(),
+                    _ => false,
+                });
+                if has_text {
+                    runs.push(*cur_style);
+                }
+            }
+            TypedInstruction::XObject(x) => {
+                let Some(stream) = resources.get_x_object(x.0) else {
+                    continue;
+                };
+                let dict = stream.dict();
+                let is_form = dict
+                    .get::<Name<'_>>(b"Subtype")
+                    .is_some_and(|subtype| subtype.as_ref() == b"Form");
+                if !is_form {
+                    continue;
+                }
+                let form_resources = dict
+                    .get::<Dict<'_>>(b"Resources")
+                    .map(hayro::hayro_syntax::page::Resources::new);
+                let resources = form_resources.as_ref().unwrap_or(resources);
+                if let Ok(decoded) = stream.decoded_data() {
+                    collect_run_styles_from_content(
+                        decoded.as_ref(),
+                        resources,
+                        cur_style,
+                        runs,
+                        depth + 1,
+                    );
+                }
             }
             _ => {}
         }
     }
-    runs
 }
 
 #[derive(Debug, Clone)]
@@ -257,7 +364,7 @@ struct CapturedImage {
     src: String,
 }
 
-type ExtractedRaster = (u32, u32, DynamicImage);
+type ExtractedRaster = (String, u32, u32, DynamicImage);
 type CollectedFragments = (Vec<TextFragment>, Vec<CapturedImage>, Vec<ExtractedRaster>);
 type CollectedPage = (
     i32,
@@ -271,12 +378,13 @@ struct PageCollector {
     page_transform: Affine,
     glyphs: Vec<GlyphChunk>,
     images: Vec<CapturedImage>,
-    extracted: Vec<(u32, u32, DynamicImage)>,
+    extracted: Vec<(String, u32, u32, DynamicImage)>,
     capture_pixels: bool,
     page_number: u32,
     outline_style_cache: HashMap<u128, (bool, bool)>,
     stream_run_styles: Vec<(bool, bool)>,
     stream_run_index: usize,
+    pending_fill_run: Option<u64>,
 }
 
 impl PageCollector {
@@ -296,6 +404,7 @@ impl PageCollector {
             outline_style_cache: HashMap::new(),
             stream_run_styles,
             stream_run_index: 0,
+            pending_fill_run: None,
         }
     }
 
@@ -360,6 +469,18 @@ impl PageCollector {
     }
 }
 
+fn glyph_run_signature(glyph_run: &GlyphRun<'_, '_>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    glyph_run.glyphs().len().hash(&mut hasher);
+    for glyph in glyph_run.glyphs() {
+        glyph.char_code().hash(&mut hasher);
+        for coeff in glyph.transform().as_coeffs() {
+            coeff.to_bits().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 impl<'a> Device<'a> for PageCollector {
     fn draw_path(&mut self, _: &BezPath, _: hayro::hayro_interpret::DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
@@ -379,8 +500,26 @@ impl<'a> Device<'a> for PageCollector {
         &mut self,
         glyph_run: &GlyphRun<'_, 'a>,
         _: hayro::hayro_interpret::DrawProps<'a>,
-        _: &DrawMode,
+        draw_mode: &DrawMode,
     ) {
+        // F47: FillStroke renders the same glyph run twice (fill + stroke);
+        // emit the text once and advance `stream_run_index` once. Invisible
+        // text (including clip-only text) is still kept because it carries
+        // the extractable text layer. A lone stroke pass is kept as well.
+        match draw_mode {
+            DrawMode::Fill(_) => {
+                self.pending_fill_run = Some(glyph_run_signature(glyph_run));
+            }
+            DrawMode::Stroke(_) => {
+                let signature = glyph_run_signature(glyph_run);
+                if self.pending_fill_run.take() == Some(signature) {
+                    return;
+                }
+            }
+            DrawMode::FillAndStroke(..) | DrawMode::Invisible => {
+                self.pending_fill_run = None;
+            }
+        }
         let upem = PDF_UNITS_PER_EM;
         let fallback_style = self
             .stream_run_styles
@@ -459,20 +598,24 @@ impl<'a> Device<'a> for PageCollector {
             return;
         }
         let idx = self.images.len() + 1;
-        let src = format!("hayro-{}_{idx}.png", self.page_number);
+        let src = format!("hayro-img-{:04}-{idx:04}.png", self.page_number);
         self.images.push(CapturedImage {
             left,
             top,
             width,
             height,
-            src,
+            src: src.clone(),
         });
         if self.capture_pixels {
             raster.with_rgba(
                 |color_data, alpha_data| {
                     if let Some(dyn_img) = image_data_to_dynamic(color_data, alpha_data) {
-                        self.extracted
-                            .push((dyn_img.width(), dyn_img.height(), dyn_img));
+                        self.extracted.push((
+                            src.clone(),
+                            dyn_img.width(),
+                            dyn_img.height(),
+                            dyn_img,
+                        ));
                     }
                 },
                 None,
@@ -548,7 +691,7 @@ fn collect_page<'a>(
 
 impl PopplerBackend for HayroBackend {
     fn pdf_to_xml(&self, pdf_path: &Path) -> Result<String, ToolError> {
-        let pdf = load_pdf(pdf_path)?;
+        let pdf = self.load_pdf(pdf_path)?;
         let cache = InterpreterCache::new();
         let settings = InterpreterSettings::default();
         let mut font_ids: HashMap<u32, u32> = HashMap::new();
@@ -601,7 +744,7 @@ impl PopplerBackend for HayroBackend {
     }
 
     fn pdf_to_text(&self, pdf_path: &Path) -> Result<String, ToolError> {
-        let pdf = load_pdf(pdf_path)?;
+        let pdf = self.load_pdf(pdf_path)?;
         let cache = InterpreterCache::new();
         let settings = InterpreterSettings::default();
         let mut out = String::new();
@@ -627,7 +770,7 @@ impl PopplerBackend for HayroBackend {
         output_dir: &Path,
     ) -> Result<Vec<ExtractedImage>, ToolError> {
         fs::create_dir_all(output_dir)?;
-        let pdf = load_pdf(pdf_path)?;
+        let pdf = self.load_pdf(pdf_path)?;
         let cache = InterpreterCache::new();
         let settings = InterpreterSettings::default();
         let mut results = Vec::new();
@@ -636,8 +779,7 @@ impl PopplerBackend for HayroBackend {
         for (idx, page) in pdf.pages().iter().enumerate() {
             let page_number = (idx + 1) as u32;
             let (_, _, _, _, extracted) = collect_page(page, page_number, &cache, &settings, true);
-            for (pw, ph, img) in extracted {
-                let file_name = format!("hayro-img-{:04}.png", global_index + 1);
+            for (file_name, pw, ph, img) in extracted {
                 let path = output_dir.join(file_name);
                 let mut png_bytes = Vec::new();
                 img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
@@ -678,7 +820,7 @@ impl PopplerBackend for HayroBackend {
         dpi: u32,
     ) -> Result<PathBuf, ToolError> {
         fs::create_dir_all(output_dir)?;
-        let pdf = load_pdf(pdf_path)?;
+        let pdf = self.load_pdf(pdf_path)?;
         let pages = pdf.pages();
         let idx = page.checked_sub(1).ok_or_else(|| ToolError::Failed {
             tool: "hayro",
@@ -756,5 +898,159 @@ mod tests {
             xml.contains("left=\"108\""),
             "expected 1.5x zoomed 72pt->108px margin:\n{xml}"
         );
+    }
+
+    fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            out.extend_from_slice(object);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn stream_object(extra: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = format!("<< /Length {} {} >>\nstream\n", data.len(), extra).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream");
+        out
+    }
+
+    fn text_pdf(content: &str) -> Vec<u8> {
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>".to_vec(),
+            stream_object("", content.as_bytes()),
+        ])
+    }
+
+    fn write_temp_pdf(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).expect("write pdf");
+        (dir, path)
+    }
+
+    #[test]
+    fn f47_fill_stroke_text_is_emitted_once_and_styles_stay_aligned() {
+        let (_dir, path) = write_temp_pdf(
+            "fill-stroke.pdf",
+            &text_pdf(
+                "BT /F1 12 Tf 2 Tr 72 700 Td (Hello) Tj ET\nBT /F2 12 Tf 0 Tr 72 680 Td (Bold) Tj ET\n",
+            ),
+        );
+        let backend = HayroBackend::new();
+        let xml = backend.pdf_to_xml(&path).expect("pdf_to_xml");
+        assert_eq!(
+            xml.matches("Hello").count(),
+            1,
+            "FillStroke text must appear exactly once:\n{xml}"
+        );
+        assert!(xml.contains(">Hello</text>"), "{xml}");
+        assert!(
+            xml.contains("<b>Bold</b>"),
+            "styled run after FillStroke must keep its bold style:\n{xml}"
+        );
+    }
+
+    #[test]
+    fn f48_empty_tj_and_form_xobject_styles_stay_aligned() {
+        let form_content = b"BT /FF1 12 Tf 72 20 Td (BoldFromForm) Tj ET";
+        let form = stream_object(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 100] /Resources << /Font << /FF1 5 0 R >> >>",
+            form_content,
+        );
+        let page_content = "BT /F1 12 Tf 72 700 Td (Before) Tj ET\nBT /F1 12 Tf 72 680 Td () Tj (AfterEmpty) Tj ET\nq 1 0 0 1 0 0 cm /Fm1 Do Q\n";
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Fm1 7 0 R >> >> /Contents 6 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>".to_vec(),
+            stream_object("", page_content.as_bytes()),
+            form,
+        ]);
+        let (_dir, path) = write_temp_pdf("form.pdf", &pdf);
+        let backend = HayroBackend::new();
+        let xml = backend.pdf_to_xml(&path).expect("pdf_to_xml");
+        assert_eq!(xml.matches("Before").count(), 1, "{xml}");
+        assert_eq!(xml.matches("AfterEmpty").count(), 1, "{xml}");
+        assert!(
+            !xml.contains("<b>AfterEmpty</b>"),
+            "empty () Tj must not shift styles:\n{xml}"
+        );
+        assert!(
+            xml.contains("<b>BoldFromForm</b>"),
+            "Tf inside Form XObject must be tracked:\n{xml}"
+        );
+    }
+
+    #[test]
+    fn f49_parsed_pdf_is_cached_for_the_whole_conversion() {
+        let (_dir, path) = write_temp_pdf(
+            "cached.pdf",
+            &text_pdf("BT /F1 12 Tf 72 700 Td (Hello) Tj ET"),
+        );
+        let backend = HayroBackend::new();
+        let xml = backend.pdf_to_xml(&path).expect("pdf_to_xml");
+        assert!(xml.contains("Hello"));
+        let baseline = backend.pdf_to_text(&path).expect("pdf_to_text");
+        assert!(baseline.contains("Hello"));
+        let _ = backend.extract_images(&path, _dir.path()).expect("images");
+        assert_eq!(
+            backend
+                .parse_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Pdf::new must run exactly once per conversion"
+        );
+    }
+
+    #[test]
+    fn f52_xml_image_src_matches_extracted_file_names() {
+        let image_data = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            stream_object(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                &image_data,
+            ),
+            stream_object("", b"q 100 0 0 100 50 50 cm /Im1 Do Q"),
+        ]);
+        let (dir, path) = write_temp_pdf("image.pdf", &pdf);
+        let backend = HayroBackend::new();
+        let xml = backend.pdf_to_xml(&path).expect("pdf_to_xml");
+        let out_dir = dir.path().join("images");
+        let images = backend.extract_images(&path, &out_dir).expect("images");
+        assert_eq!(images.len(), 1, "one raster image expected:\n{xml}");
+        let src = xml
+            .split("src=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("image src in xml");
+        assert_eq!(src, "hayro-img-0001-0001.png");
+        assert_eq!(images[0].path.file_name().unwrap(), src);
+        assert!(out_dir.join(src).is_file(), "referenced image must exist");
     }
 }

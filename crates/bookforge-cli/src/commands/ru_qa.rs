@@ -618,7 +618,7 @@ fn run_import_master_glossary(
                 id: None,
                 scope_kind: GlossaryScopeKind::Book,
                 scope_id: Some(book_id.to_string()),
-                source_text: e.en_term.clone(),
+                source_text: e.en_term.to_string(),
                 target_text: ru,
                 category: GlossaryCategory::Phrase,
                 notes: Some(format!(
@@ -720,6 +720,35 @@ struct ReviewFinding {
     snippet: String,
     suggested_translation: Option<String>,
     reviewer_model: String,
+}
+
+/// Owned snapshot of a finding so the final SQLite write can move it into
+/// `spawn_blocking` (`F61`) without borrowing the async stack frame.
+struct OwnedEditorialFinding {
+    segment_id: String,
+    block_id: String,
+    kind: String,
+    severity: String,
+    message: String,
+    translation_excerpt: Option<String>,
+    suggested_translation: Option<String>,
+    reviewer_model: String,
+}
+
+#[cfg(test)]
+static F61_BLOCKING_TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// F61: run synchronous SQLite/FS/EPUB work on Tokio's blocking pool.
+async fn run_blocking_review_io<T, F>(label: &'static str, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    #[cfg(test)]
+    F61_BLOCKING_TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    tokio::task::spawn_blocking(f)
+        .await
+        .with_context(|| format!("blocking {label} task failed"))?
 }
 
 #[derive(Default)]
@@ -1070,30 +1099,68 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
     reviewer_label: &str,
     options: ReviewJobOptions<'_>,
 ) -> Result<ReviewJobOutcome> {
-    let job = store
-        .get_job(job_id)?
-        .with_context(|| format!("job '{job_id}' not found"))?;
+    // F61: every synchronous SQLite / ZIP / EPUB / FS step runs on Tokio's
+    // blocking pool. A fresh connection is opened per blocking step from the
+    // store path so the closure is `'static` and works on current-thread
+    // runtimes too (`spawn_blocking`, never `block_in_place`).
+    let store_path = store.path().to_path_buf();
+    let job_id_owned = job_id.to_string();
+    let job_lookup_path = store_path.clone();
+    let job_lookup_id = job_id_owned.clone();
+    let job: bookforge_store::JobRecord =
+        run_blocking_review_io("job lookup", move || -> Result<_> {
+            let store = JobStore::open(&job_lookup_path)?;
+            store
+                .get_job(&job_lookup_id)?
+                .with_context(|| format!("job '{job_lookup_id}' not found"))
+        })
+        .await?;
     if !is_russian_target(&job.target_lang) {
         anyhow::bail!(
             "ru-qa review-job requires a Russian target job (job '{job_id}' targets '{}'); RU QA checks are Russian-only",
             job.target_lang
         );
     }
-    let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
-    let ru_syntax = load_ru_syntax(options.ru_syntax_model);
-    let bible = load_bible_context(store, &job, options.bible_path)?;
+    let morph = run_blocking_review_io("morph engine load", || {
+        MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))
+    })
+    .await?;
+    let ru_syntax_path = options.ru_syntax_model.map(Path::to_path_buf);
+    let ru_syntax = run_blocking_review_io("ru-syntax load", move || {
+        Ok(load_ru_syntax(ru_syntax_path.as_deref()))
+    })
+    .await?;
+    let bible_path = options.bible_path.map(Path::to_path_buf);
+    let bible_job = job.clone();
+    let bible_store_path = store_path.clone();
+    let bible = run_blocking_review_io("bible context", move || -> Result<BibleContext> {
+        let store = JobStore::open(&bible_store_path)?;
+        load_bible_context(&store, &bible_job, bible_path.as_deref())
+    })
+    .await?;
     let protected_latin = build_protected_latin(&bible.glossary);
     let glossary_block = render_glossary_block(&bible.glossary);
 
-    let src_book = read_epub(&job.input_path)
-        .with_context(|| format!("reading job input {}", job.input_path.display()))?;
+    let input_path = job.input_path.clone();
+    let src_book = run_blocking_review_io("EPUB read", move || {
+        read_epub(&input_path)
+            .with_context(|| format!("reading job input {}", input_path.display()))
+    })
+    .await?;
     let src_by_block: HashMap<String, String> = src_book
         .blocks
         .iter()
         .map(|b| (b.id.0.clone(), block_text(b)))
         .collect();
+    let segments_store_path = store_path.clone();
+    let segments_job_id = job_id_owned.clone();
+    let segments = run_blocking_review_io("segment load", move || -> Result<_> {
+        let store = JobStore::open(&segments_store_path)?;
+        Ok(store.load_terminal_segment_translations(&segments_job_id)?)
+    })
+    .await?;
     let mut blocks = Vec::new();
-    for segment in store.load_terminal_segment_translations(job_id)? {
+    for segment in segments {
         for block in segment.blocks {
             let source = src_by_block
                 .get(&block.block_id.0)
@@ -1437,25 +1504,48 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
         }
     }
 
-    let inputs: Vec<EditorialQaFindingInput<'_>> = findings
+    let owned_findings: Vec<OwnedEditorialFinding> = findings
         .iter()
-        .map(|f| EditorialQaFindingInput {
-            segment_id: &f.segment_id,
-            block_id: Some(&f.block_id),
-            kind: &f.kind,
-            severity: &f.severity,
-            message: &f.message,
-            source_excerpt: None,
+        .map(|f| OwnedEditorialFinding {
+            segment_id: f.segment_id.clone(),
+            block_id: f.block_id.clone(),
+            kind: f.kind.clone(),
+            severity: f.severity.clone(),
+            message: f.message.clone(),
             translation_excerpt: if f.snippet.is_empty() {
                 None
             } else {
-                Some(f.snippet.as_str())
+                Some(f.snippet.clone())
             },
-            suggested_translation: f.suggested_translation.as_deref(),
-            reviewer_model: Some(f.reviewer_model.as_str()),
+            suggested_translation: f.suggested_translation.clone(),
+            reviewer_model: f.reviewer_model.clone(),
         })
         .collect();
-    let saved = store.replace_editorial_findings_in_namespace(job_id, "editorial_ruqa", &inputs)?;
+    let save_store_path = store_path.clone();
+    let save_job_id = job_id_owned.clone();
+    let saved = run_blocking_review_io("findings save", move || -> Result<usize> {
+        let store = JobStore::open(&save_store_path)?;
+        let inputs: Vec<EditorialQaFindingInput<'_>> = owned_findings
+            .iter()
+            .map(|f| EditorialQaFindingInput {
+                segment_id: &f.segment_id,
+                block_id: Some(&f.block_id),
+                kind: &f.kind,
+                severity: &f.severity,
+                message: &f.message,
+                source_excerpt: None,
+                translation_excerpt: f.translation_excerpt.as_deref(),
+                suggested_translation: f.suggested_translation.as_deref(),
+                reviewer_model: Some(f.reviewer_model.as_str()),
+            })
+            .collect();
+        Ok(store.replace_editorial_findings_in_namespace(
+            &save_job_id,
+            "editorial_ruqa",
+            &inputs,
+        )?)
+    })
+    .await?;
     if let Some(reason) = decision_fallback {
         decision_status = format!("fallback to semantic_judge ({reason})");
     }
@@ -1514,10 +1604,28 @@ pub(crate) async fn run_review_job(
     min_risk: f64,
     min_style: f64,
 ) -> Result<()> {
-    let store = open_store(db)?;
-    let job = store
-        .get_job(job_id)?
-        .with_context(|| format!("job '{job_id}' not found"))?;
+    let store = if let Some(path) = db {
+        let path = path.to_path_buf();
+        run_blocking_review_io("store open", move || -> Result<JobStore> {
+            Ok(JobStore::open(path)?)
+        })
+        .await?
+    } else {
+        run_blocking_review_io("default store open", || -> Result<JobStore> {
+            Ok(JobStore::open_default()?)
+        })
+        .await?
+    };
+    let lookup_path = store.path().to_path_buf();
+    let lookup_id = job_id.to_string();
+    let job: bookforge_store::JobRecord =
+        run_blocking_review_io("job lookup", move || -> Result<_> {
+            let store = JobStore::open(&lookup_path)?;
+            store
+                .get_job(&lookup_id)?
+                .with_context(|| format!("job '{lookup_id}' not found"))
+        })
+        .await?;
     if !is_russian_target(&job.target_lang) {
         anyhow::bail!(
             "ru-qa review-job requires a Russian target job (job '{job_id}' targets '{}'); RU QA checks are Russian-only",
@@ -2369,6 +2477,48 @@ mod review_job_tests {
         assert!(
             kinds.contains(&"editorial_ruqa_gender_slip".to_string()),
             "{kinds:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn f61_review_job_io_uses_blocking_pool_on_current_thread() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["Vashti said hello."],
+            &["Вашти сказала привет."],
+        );
+        let before = F61_BLOCKING_TASKS.load(std::sync::atomic::Ordering::SeqCst);
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_patch = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+            .await
+            .expect("review stage succeeds");
+        assert!(
+            F61_BLOCKING_TASKS.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "review-job sync IO must run through spawn_blocking"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f61_review_job_io_uses_blocking_pool_on_multi_thread() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["Vashti said hello."],
+            &["Вашти сказала привет."],
+        );
+        let before = F61_BLOCKING_TASKS.load(std::sync::atomic::Ordering::SeqCst);
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_patch = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+            .await
+            .expect("review stage succeeds");
+        assert!(
+            F61_BLOCKING_TASKS.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "review-job sync IO must run through spawn_blocking"
         );
     }
 
