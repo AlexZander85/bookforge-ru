@@ -530,18 +530,115 @@ where
                 stage: "book_bible".to_string(),
                 timestamp_ms: bookforge_core::progress::now_ms(),
             });
+            let use_primary = cli_args.bible_provider.is_none() && cli_args.bible_model.is_none();
+            let (bible_provider_name, bible_model) = if use_primary {
+                (config.provider.clone(), provider_run.model.clone())
+            } else {
+                let provider_name = cli_args
+                    .bible_provider
+                    .as_deref()
+                    .unwrap_or(&config.provider)
+                    .to_string();
+                let model = if let Some(model) = cli_args.bible_model.as_deref() {
+                    model.to_string()
+                } else if provider_name == config.provider {
+                    provider_run.model.clone()
+                } else if provider_name == "mock" {
+                    "mock-identity".to_string()
+                } else {
+                    bookforge_core::providers::provider_defaults(&provider_name)
+                        .and_then(|defaults| defaults.default_model)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--bible-provider {provider_name} requires --bible-model"
+                            )
+                        })?
+                        .to_string()
+                };
+                (provider_name, model)
+            };
             let bible_cfg = bookforge_llm::BookBibleConfig::new(
                 config.source_language.clone(),
                 &config.target_language,
-                &config.provider,
-                &provider_run.model,
+                &bible_provider_name,
+                &bible_model,
             );
-            let bible_report = bookforge_llm::generate_book_bible(
-                provider_run.provider.clone(),
-                &book,
-                &bible_cfg,
-            )
-            .await
+            let bible_report = if use_primary {
+                bookforge_llm::generate_book_bible(
+                    provider_run.provider.clone(),
+                    &book,
+                    &bible_cfg,
+                )
+                .await
+            } else if bible_provider_name == "mock" {
+                let provider = MockProvider::new(mock_mode(&bible_model), &config.target_language)
+                    .with_cancel(provider_run.cancel_token.clone());
+                bookforge_llm::generate_book_bible(provider, &book, &bible_cfg).await
+            } else {
+                let bible_base_url = if cli_args.bible_base_url.is_some() {
+                    cli_args.bible_base_url.clone()
+                } else if bible_provider_name == config.provider {
+                    provider_run.base_url.clone()
+                } else {
+                    None
+                };
+                let bible_api_key_env = if cli_args.bible_api_key_env.is_some() {
+                    cli_args.bible_api_key_env.clone()
+                } else if bible_provider_name == config.provider {
+                    provider_run.api_key_env.clone()
+                } else {
+                    None
+                };
+                let cfg_wire = provider_config(
+                    &bible_provider_name,
+                    Some(&bible_model),
+                    bible_base_url.as_deref(),
+                    bible_api_key_env.as_deref(),
+                    settings.provider.timeout_seconds,
+                    2,
+                    settings.provider.reasoning_mode,
+                    bookforge_core::RetryAfterPolicy::JitteredExponential,
+                    30,
+                    4,
+                    settings.provider.json_mode,
+                )?;
+                if cli_args.gemini_key_pool && bible_provider_name == "gemini" {
+                    let keys = bookforge_llm::discover_gemini_keys_from_env();
+                    if keys.is_empty() {
+                        anyhow::bail!(
+                            "--gemini-key-pool was set for --bible-provider gemini, but no GEMINI_API_KEYS or GEMINI_API_KEY* env vars were found"
+                        );
+                    }
+                    let manager = bookforge_llm::KeyManagerV106::new(
+                        keys.len(),
+                        bookforge_llm::gemini_helium_pool_config(keys.len(), &bible_model),
+                    );
+                    let mut providers = Vec::with_capacity(keys.len());
+                    for key in &keys {
+                        providers.push(
+                            OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+                                cfg_wire.clone(),
+                                provider_run.cancel_token.clone(),
+                                cli_args.gemini_proxy.as_deref(),
+                            )?
+                            .with_bearer_credential(Some(key.expose().to_string())),
+                        );
+                    }
+                    let pool = bookforge_llm::MultiKeyProvider::new_shared(
+                        bible_model.clone(),
+                        providers,
+                        manager,
+                    );
+                    bookforge_llm::generate_book_bible(pool, &book, &bible_cfg).await
+                } else {
+                    let provider = OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+                        cfg_wire,
+                        provider_run.cancel_token.clone(),
+                        cli_args.gemini_proxy.as_deref(),
+                    )?;
+                    bookforge_llm::generate_book_bible(provider, &book, &bible_cfg).await
+                }
+            }
             .map_err(|err| anyhow::anyhow!("auto Book Bible pass failed: {err}"))?;
             let saved = crate::commands::bible::apply_book_bible_to_store(
                 &store,

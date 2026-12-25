@@ -52,16 +52,21 @@ pub use glossary_proposal::{
     propose_glossary_renderings,
 };
 pub use multi_key::{
-    AcquireOutcome, CircuitState, ClassifiedError, DiscoveredKeyMeta, GEMINI_FREE_TIER_TPM_PER_KEY,
-    KeyErrorClass, KeyManagerV106, KeyPoolConfig, KeyPoolSnapshot, KeySecret, MultiKeyProvider,
-    classify_key_error, discover_gemini_keys_from_env, estimate_request_tokens_pessimistic,
-    gemini_free_tier_pool_config, is_daily_quota_error, parse_retry_after_seconds,
+    AcquireOutcome, CircuitState, ClassifiedError, DiscoveredKeyMeta, EffectiveKeyLimits,
+    GEMINI_FREE_TIER_TPM_PER_KEY, GEMINI_HELIUM_MODEL_ENV, GEMINI_HELIUM_RPD_PER_KEY,
+    GEMINI_HELIUM_RPM_PER_KEY, GEMINI_HELIUM_TPM_PER_KEY, KeyErrorClass, KeyManagerV106,
+    KeyPoolConfig, KeyPoolSnapshot, KeySecret, ModelLimitProfile, MultiKeyProvider,
+    QuotaFallbackProvider, classify_key_error, discover_gemini_keys_from_env,
+    estimate_request_tokens_pessimistic, gemini_free_tier_pool_config, gemini_helium_pool_config,
+    is_daily_quota_error, parse_retry_after_seconds, resolve_gemini_helium_model,
 };
 pub use patch_judge::{
-    EditorialPatch, JudgeVerdict, PatchApplyResult, PatchOutcome, PatchStatus,
-    apply_verified_patches, apply_verified_patches_with_verdicts, build_judge_patch_prompt,
-    build_judge_patch_prompt_with_context, build_propose_patches_prompt, parse_judge_verdict,
-    parse_patches, patch_context_window,
+    BlockPatchProposal, EditorialPatch, JudgeVerdict, PatchApplyResult, PatchJudgeBlock,
+    PatchOutcome, PatchProposalBlock, PatchStatus, apply_verified_patches,
+    apply_verified_patches_with_verdicts, build_judge_patch_prompt,
+    build_judge_patch_prompt_with_context, build_judge_patches_batch_prompt,
+    build_propose_patches_batch_prompt, build_propose_patches_prompt, parse_batched_judge_verdicts,
+    parse_batched_patches, parse_judge_verdict, parse_patches, patch_context_window,
 };
 pub use prompt::{PromptLibrary, PromptTemplate, Rendered, Substitutions};
 pub use ru_prompts::{

@@ -189,17 +189,17 @@ where
     // D1/F01/F64: the coherent `--ru-full` editorial stage runs BEFORE the
     // final EPUB publication, with ledger observer + cancellation attached.
     if cli_args.ru_full {
-        let review_provider = provider
-            .clone()
-            .attach_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
         match apply_ru_full_review_stage(
-            &review_provider,
+            provider,
             cancel_token,
             cli_args,
             translations,
             store,
             job,
             run_config,
+            snapshot,
+            settings,
+            ledger.observer(bookforge_llm::AttemptPhase::Qa),
             gemini_manager,
         )
         .await
@@ -329,7 +329,7 @@ where
 /// surgical patch_judge) against the job store and apply approved patches to
 /// the in-memory translations used by the final EPUB rebuild.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
+pub(crate) async fn apply_ru_full_review_stage<P>(
     provider: &P,
     cancel_token: &tokio_util::sync::CancellationToken,
     cli_args: &TranslateArgs,
@@ -337,8 +337,14 @@ pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
     store: &JobStore,
     job: &JobRecord,
     run_config: &TranslationRunConfig,
+    snapshot: &RunConfigSnapshot,
+    settings: &ResolvedRunSettings,
+    review_observer: Arc<dyn bookforge_llm::WireAttemptObserver>,
     gemini_manager: Option<&bookforge_llm::KeyManagerV106>,
-) -> Result<crate::commands::ru_qa::ReviewJobReport> {
+) -> Result<crate::commands::ru_qa::ReviewJobReport>
+where
+    P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
+{
     let options = crate::commands::ru_qa::ReviewJobOptions {
         bible_path: None,
         ru_syntax_model: None,
@@ -354,12 +360,53 @@ pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
         gemini_keys_override: None,
         key_manager: gemini_manager.cloned(),
         decision_endpoint_override: None,
+        patch_batch_token_target: None,
     };
-    let label = format!("{}/{}", run_config.provider, run_config.model);
-    let outcome = crate::commands::ru_qa::run_review_job_with_provider(
-        store, &job.id, provider, &label, options,
-    )
-    .await?;
+    let review_endpoint = ReviewEndpoint {
+        provider: cli_args.double_check_provider.as_deref(),
+        model: cli_args.double_check_model.as_deref(),
+        base_url: cli_args.double_check_base_url.as_deref(),
+        api_key_env: cli_args.double_check_api_key_env.as_deref(),
+    };
+    let primary_observed = provider
+        .clone()
+        .attach_attempt_observer(review_observer.clone());
+    let outcome = if review_endpoint.is_overridden() {
+        let review_reasoning = cli_args
+            .double_check_reasoning
+            .unwrap_or(settings.provider.reasoning_mode);
+        let (review_provider, review_config) = configured_review_provider::<P>(
+            snapshot,
+            settings,
+            run_config,
+            review_endpoint,
+            review_reasoning,
+            cancel_token.clone(),
+            review_observer,
+        )?;
+        let label = format!("{}/{}", review_config.provider, review_config.model);
+        let patch_provider =
+            bookforge_llm::QuotaFallbackProvider::new(review_provider, primary_observed.clone());
+        crate::commands::ru_qa::run_review_job_with_providers(
+            store,
+            &job.id,
+            &primary_observed,
+            &patch_provider,
+            &label,
+            options,
+        )
+        .await?
+    } else {
+        let label = format!("{}/{}", run_config.provider, run_config.model);
+        crate::commands::ru_qa::run_review_job_with_provider(
+            store,
+            &job.id,
+            &primary_observed,
+            &label,
+            options,
+        )
+        .await?
+    };
     let changed = apply_review_patches_to_translations(translations, &outcome.applied_patches);
     if !changed.is_empty() {
         persist_corrected_translations(store, &job.id, run_config, translations, &changed)?;
@@ -368,7 +415,12 @@ pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
     if !post_changed.is_empty() {
         persist_corrected_translations(store, &job.id, run_config, translations, &post_changed)?;
     }
-    for line in ru_full_review_stdout_lines(cli_args.ui, &job.id, &outcome.report, true) {
+    for line in ru_full_review_stdout_lines(
+        cli_args.ui,
+        &job.id,
+        &outcome.report,
+        outcome.report.rusyntax_on,
+    ) {
         println!("{line}");
     }
     Ok(outcome.report)
@@ -508,6 +560,14 @@ where
             Self::OpenAi(provider) => provider.is_reasoning(),
         }
     }
+
+    fn quota_fallback_used(&self) -> bool {
+        match self {
+            Self::Primary(provider) => provider.quota_fallback_used(),
+            Self::Mock(provider) => provider.quota_fallback_used(),
+            Self::OpenAi(provider) => provider.quota_fallback_used(),
+        }
+    }
 }
 
 async fn run_double_check_pass<P>(pass: DoubleCheckPass<'_, P>) -> Result<bool>
@@ -625,7 +685,7 @@ where
         })
         .collect();
     if !inputs.is_empty() {
-        let _ = store.replace_editorial_findings(job_id, &inputs);
+        let _ = persist_double_check_findings(store, job_id, &inputs);
     }
 
     // Deterministic stop/lifecycle ordering (wave-2 LLM-9 follow-up): the
@@ -661,6 +721,16 @@ where
     }
 
     Ok(true)
+}
+
+/// H7-06: double-check findings live in their own `editorial_dc_*` namespace
+/// so the coherent RU review stage (`editorial_ruqa_*`) never wipes them.
+pub(crate) fn persist_double_check_findings(
+    store: &JobStore,
+    job_id: &str,
+    inputs: &[bookforge_store::EditorialQaFindingInput<'_>],
+) -> Result<usize> {
+    Ok(store.replace_editorial_findings_in_namespace(job_id, "editorial_dc", inputs)?)
 }
 
 /// A review stage's endpoint overrides. Unset fields inherit the job's

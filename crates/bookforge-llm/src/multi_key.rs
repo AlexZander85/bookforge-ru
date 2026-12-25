@@ -13,7 +13,10 @@
 //!   is exhausted so callers exit with code 3 instead of writing `EN-FALLBACK`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use crate::{CompletionRequest, CompletionResponse, LlmError, LlmProvider, ProviderCapabilities};
@@ -356,6 +359,45 @@ struct ModelKeyState {
     /// Sliding 60-second `(timestamp, tokens)` ledger for TPM-capped endpoints
     /// such as `gemini-decision-2` (50,000 TPM per free-tier key).
     token_window: VecDeque<(Instant, u64)>,
+    /// Sliding 60-second request timestamps for explicit RPM caps.
+    request_window: VecDeque<Instant>,
+    /// Sliding 24-hour request timestamps for explicit RPD caps.
+    day_window: VecDeque<Instant>,
+}
+
+/// Model-aware per-(model, key) limits for endpoints whose quotas differ from
+/// the default 50K TPM free-tier Gemini pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelLimitProfile {
+    /// Exact model ID this profile applies to (configured, never guessed).
+    pub model: String,
+    pub min_interval: Option<Duration>,
+    pub max_requests_per_minute: Option<u32>,
+    pub max_tokens_per_minute: Option<u64>,
+    pub max_requests_per_day: Option<u32>,
+}
+
+impl ModelLimitProfile {
+    /// Gemini Helium profile (H7-03): 5 RPM / 250K TPM / 20 RPD per key. The
+    /// model ID is supplied by the caller because Google AI Studio model IDs
+    /// change between previews and must stay configurable.
+    pub fn gemini_helium(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into().trim().to_string(),
+            min_interval: Some(Duration::from_secs(12)),
+            max_requests_per_minute: Some(GEMINI_HELIUM_RPM_PER_KEY),
+            max_tokens_per_minute: Some(GEMINI_HELIUM_TPM_PER_KEY),
+            max_requests_per_day: Some(GEMINI_HELIUM_RPD_PER_KEY),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveKeyLimits {
+    pub min_interval: Duration,
+    pub max_requests_per_minute: Option<u32>,
+    pub max_tokens_per_minute: Option<u64>,
+    pub max_requests_per_day: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -370,6 +412,12 @@ pub struct KeyPoolConfig {
     pub max_attempts_per_call: usize,
     /// Optional sliding 60-second tokens-per-minute cap per `(model, key_idx)`.
     pub max_tokens_per_minute: Option<u64>,
+    /// Optional sliding 60-second requests-per-minute cap per `(model, key_idx)`.
+    pub max_requests_per_minute: Option<u32>,
+    /// Optional sliding 24-hour requests-per-day cap per `(model, key_idx)`.
+    pub max_requests_per_day: Option<u32>,
+    /// Model-specific overrides matched by exact model ID.
+    pub model_profiles: Vec<ModelLimitProfile>,
     /// Global circuit breaker open duration.
     pub circuit_open_duration: Duration,
 }
@@ -382,13 +430,43 @@ impl Default for KeyPoolConfig {
             daily_quota_cooldown: Duration::from_secs(6 * 3600),
             max_attempts_per_call: 6,
             max_tokens_per_minute: None,
+            max_requests_per_minute: None,
+            max_requests_per_day: None,
+            model_profiles: Vec::new(),
             circuit_open_duration: Duration::from_secs(300),
+        }
+    }
+}
+
+impl KeyPoolConfig {
+    pub fn effective_limits(&self, model: &str) -> EffectiveKeyLimits {
+        let profile = self
+            .model_profiles
+            .iter()
+            .find(|profile| profile.model == model);
+        EffectiveKeyLimits {
+            min_interval: profile
+                .and_then(|p| p.min_interval)
+                .unwrap_or(self.min_interval),
+            max_requests_per_minute: profile
+                .and_then(|p| p.max_requests_per_minute)
+                .or(self.max_requests_per_minute),
+            max_tokens_per_minute: profile
+                .and_then(|p| p.max_tokens_per_minute)
+                .or(self.max_tokens_per_minute),
+            max_requests_per_day: profile
+                .and_then(|p| p.max_requests_per_day)
+                .or(self.max_requests_per_day),
         }
     }
 }
 
 /// Official free-tier Gemini limit per key (`50K TPM`, `200 RPM`).
 pub const GEMINI_FREE_TIER_TPM_PER_KEY: u64 = 50_000;
+pub const GEMINI_HELIUM_RPM_PER_KEY: u32 = 5;
+pub const GEMINI_HELIUM_TPM_PER_KEY: u64 = 250_000;
+pub const GEMINI_HELIUM_RPD_PER_KEY: u32 = 20;
+pub const GEMINI_HELIUM_MODEL_ENV: &str = "BOOKFORGE_GEMINI_HELIUM_MODEL";
 
 /// Shared key-pool configuration for free-tier Gemini keys: 50K TPM sliding
 /// window per key, 320 ms spacing (~200 RPM) and bounded rotation attempts.
@@ -399,6 +477,36 @@ pub fn gemini_free_tier_pool_config(total_keys: usize) -> KeyPoolConfig {
         max_attempts_per_call: (total_keys * 2).max(3),
         ..Default::default()
     }
+}
+
+/// Resolve the configured Gemini Helium model ID from an explicit flag or
+/// `BOOKFORGE_GEMINI_HELIUM_MODEL`. No unverified model ID is hardcoded.
+pub fn resolve_gemini_helium_model(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var(GEMINI_HELIUM_MODEL_ENV)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// Key pool with a model-aware Gemini Helium profile layered over the regular
+/// 50K TPM free-tier base. Other models in the same manager (for example
+/// `gemini-decision-2`) keep the 50K TPM pool and are not blocked by Helium's
+/// 20 RPD window.
+pub fn gemini_helium_pool_config(total_keys: usize, model: impl Into<String>) -> KeyPoolConfig {
+    let mut config = gemini_free_tier_pool_config(total_keys);
+    let model = model.into().trim().to_string();
+    if !model.is_empty() {
+        config
+            .model_profiles
+            .push(ModelLimitProfile::gemini_helium(model));
+    }
+    config
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,8 +607,11 @@ impl KeyManagerV106 {
         }
 
         let total = g.total_keys;
-        let min_interval = g.config.min_interval;
-        let tpm_cap = g.config.max_tokens_per_minute;
+        let limits = g.config.effective_limits(model);
+        let min_interval = limits.min_interval;
+        let tpm_cap = limits.max_tokens_per_minute;
+        let rpm_cap = limits.max_requests_per_minute;
+        let rpd_cap = limits.max_requests_per_day;
         if let Some(cap) = tpm_cap
             && estimated_tokens > cap
         {
@@ -510,6 +621,7 @@ impl KeyManagerV106 {
             };
         }
         let window_len = Duration::from_secs(60);
+        let day_len = Duration::from_secs(24 * 3600);
         let start = g.cursor % total;
 
         let mut best_ready: Option<(usize, Duration, u64)> = None;
@@ -520,7 +632,32 @@ impl KeyManagerV106 {
             let idx = (start + off) % total;
             let st = g.states.entry((model.to_string(), idx)).or_default();
 
+            if st.daily_exhausted_until.is_some_and(|until| until <= now) {
+                st.daily_exhausted_until = None;
+            }
             if st.invalid || st.daily_exhausted_until.is_some_and(|until| until > now) {
+                dead_keys += 1;
+                continue;
+            }
+            while st
+                .day_window
+                .front()
+                .is_some_and(|ts| now.saturating_duration_since(*ts) >= day_len)
+            {
+                st.day_window.pop_front();
+            }
+            if let Some(cap) = rpd_cap
+                && st.day_window.len() >= cap as usize
+            {
+                let reset = st
+                    .day_window
+                    .front()
+                    .map(|ts| *ts + day_len)
+                    .unwrap_or(now + day_len);
+                st.daily_exhausted_until = Some(
+                    st.daily_exhausted_until
+                        .map_or(reset, |until| until.max(reset)),
+                );
                 dead_keys += 1;
                 continue;
             }
@@ -542,6 +679,13 @@ impl KeyManagerV106 {
             {
                 st.token_window.pop_front();
             }
+            while st
+                .request_window
+                .front()
+                .is_some_and(|ts| now.saturating_duration_since(*ts) >= window_len)
+            {
+                st.request_window.pop_front();
+            }
             let used_tokens: u64 = st.token_window.iter().map(|(_, t)| *t).sum();
             let mut wait = st
                 .last_used
@@ -554,9 +698,19 @@ impl KeyManagerV106 {
                 let tpm_wait = st
                     .token_window
                     .front()
-                    .map(|(ts, _)| window_len.saturating_sub(now.duration_since(*ts)))
+                    .map(|(ts, _)| window_len.saturating_sub(now.saturating_duration_since(*ts)))
                     .unwrap_or(Duration::from_secs(5));
                 wait = wait.max(tpm_wait);
+            }
+            if let Some(cap) = rpm_cap
+                && st.request_window.len() >= cap as usize
+            {
+                let rpm_wait = st
+                    .request_window
+                    .front()
+                    .map(|ts| window_len.saturating_sub(now.saturating_duration_since(*ts)))
+                    .unwrap_or(window_len);
+                wait = wait.max(rpm_wait);
             }
             let score = used_tokens + st.successes + st.errors;
             match best_ready {
@@ -574,6 +728,12 @@ impl KeyManagerV106 {
                 st.last_used = Some(ts);
                 if estimated_tokens > 0 && tpm_cap.is_some() {
                     st.token_window.push_back((ts, estimated_tokens));
+                }
+                if rpm_cap.is_some() {
+                    st.request_window.push_back(ts);
+                }
+                if rpd_cap.is_some() {
+                    st.day_window.push_back(ts);
                 }
             }
             g.cursor = (key_idx + 1) % total;
@@ -815,6 +975,70 @@ impl<P: LlmProvider> MultiKeyProvider<P> {
     }
 }
 
+fn is_quota_fallback_error(err: &LlmError) -> bool {
+    crate::is_quota_exhausted_error(err)
+        || classify_key_error(&err.to_string()).class == KeyErrorClass::QuotaExhausted
+}
+
+/// Wraps a review/patch provider (typically Gemini Helium) with the draft
+/// provider: on `QUOTA_EXHAUSTED` or a daily 429 the first failure latches the
+/// fallback so every remaining request goes straight to the draft provider
+/// (H7-04).
+pub struct QuotaFallbackProvider<P, F> {
+    primary: P,
+    fallback: F,
+    fallback_used: Arc<AtomicBool>,
+}
+
+impl<P, F> QuotaFallbackProvider<P, F> {
+    pub fn new(primary: P, fallback: F) -> Self {
+        Self {
+            primary,
+            fallback,
+            fallback_used: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn fallback_used(&self) -> bool {
+        self.fallback_used.load(Ordering::SeqCst)
+    }
+}
+
+impl<P: LlmProvider, F: LlmProvider> LlmProvider for QuotaFallbackProvider<P, F> {
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> std::result::Result<CompletionResponse, LlmError> {
+        if self.fallback_used.load(Ordering::SeqCst) {
+            return self.fallback.complete(request).await;
+        }
+        match self.primary.complete(request.clone()).await {
+            Ok(response) => Ok(response),
+            Err(err) if is_quota_fallback_error(&err) => {
+                self.fallback_used.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    error = %err,
+                    "review provider quota exhausted; falling back to draft provider for remaining requests"
+                );
+                self.fallback.complete(request).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.primary.capabilities()
+    }
+
+    fn is_reasoning(&self) -> bool {
+        self.primary.is_reasoning()
+    }
+
+    fn quota_fallback_used(&self) -> bool {
+        self.fallback_used()
+    }
+}
+
 impl<P: LlmProvider> LlmProvider for MultiKeyProvider<P> {
     async fn complete(
         &self,
@@ -1045,6 +1269,76 @@ mod tests {
             mgr.acquire_at(model, t0 + Duration::from_secs(600)),
             AcquireOutcome::AllExhausted { .. }
         ));
+    }
+
+    #[test]
+    fn h7_03_helium_profile_enforces_rpm_tpm_rpd_without_blocking_decision() {
+        let helium = "configured-helium-model";
+        let base = gemini_free_tier_pool_config(1);
+        let helium_limits = gemini_helium_pool_config(1, helium).effective_limits(helium);
+        assert_eq!(helium_limits.max_tokens_per_minute, Some(250_000));
+        assert_eq!(helium_limits.max_requests_per_minute, Some(5));
+        assert_eq!(helium_limits.max_requests_per_day, Some(20));
+        let decision_limits = base.effective_limits("gemini-decision-2");
+        assert_eq!(decision_limits.max_tokens_per_minute, Some(50_000));
+        assert_eq!(decision_limits.max_requests_per_day, None);
+
+        // 5 RPM: the sixth reservation inside a minute waits for slot release.
+        let rpm_mgr = KeyManagerV106::new(1, gemini_helium_pool_config(1, helium));
+        let t0 = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            match rpm_mgr.acquire_with_tokens_at(helium, 0, t0) {
+                AcquireOutcome::Ready { wait, .. } => waits.push(wait),
+                other => panic!("expected Ready, got {other:?}"),
+            }
+        }
+        assert!(waits[0].is_zero(), "{waits:?}");
+        assert!(waits[1] >= Duration::from_secs(12), "{waits:?}");
+        assert!(waits[5] >= Duration::from_secs(60), "{waits:?}");
+
+        // 250K TPM: a 300K pair cannot fit in one minute on the same key.
+        let tpm_mgr = KeyManagerV106::new(1, gemini_helium_pool_config(1, helium));
+        assert!(matches!(
+            tpm_mgr.acquire_with_tokens_at(helium, 100_000, t0),
+            AcquireOutcome::Ready { wait, .. } if wait.is_zero()
+        ));
+        match tpm_mgr.acquire_with_tokens_at(helium, 200_000, t0) {
+            AcquireOutcome::Ready { wait, .. } => {
+                assert!(wait >= Duration::from_secs(60), "{wait:?}");
+            }
+            other => panic!("expected Ready with TPM wait, got {other:?}"),
+        }
+
+        // 20 RPD: the 21st request exhausts the key for the day.
+        let rpd_mgr = KeyManagerV106::new(1, gemini_helium_pool_config(1, helium));
+        for _ in 0..20 {
+            assert!(matches!(
+                rpd_mgr.acquire_with_tokens_at(helium, 1_000, t0),
+                AcquireOutcome::Ready { .. }
+            ));
+        }
+        assert!(matches!(
+            rpd_mgr.acquire_with_tokens_at(helium, 1_000, t0),
+            AcquireOutcome::AllExhausted { .. }
+        ));
+
+        // Helium's exhausted 20 RPD window must not block decision-2 on the
+        // same manager; decision-2 keeps the 50K TPM pool.
+        assert!(matches!(
+            rpd_mgr.acquire_with_tokens_at("gemini-decision-2", 30_000, t0),
+            AcquireOutcome::Ready { wait, .. } if wait.is_zero()
+        ));
+        match rpd_mgr.acquire_with_tokens_at("gemini-decision-2", 30_000, t0) {
+            AcquireOutcome::Ready { wait, .. } => {
+                assert!(wait >= Duration::from_secs(60), "{wait:?}");
+            }
+            other => panic!("expected Ready TPM wait for decision-2, got {other:?}"),
+        }
+        assert_eq!(
+            resolve_gemini_helium_model(Some(" configured ")),
+            Some("configured".to_string())
+        );
     }
 
     #[test]

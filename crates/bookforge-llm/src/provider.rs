@@ -75,6 +75,12 @@ pub trait LlmProvider: Send + Sync + 'static {
     fn is_reasoning(&self) -> bool {
         false
     }
+
+    /// True once a quota-fallback wrapper has switched away from its primary
+    /// provider (H7-04). Plain providers never fall back.
+    fn quota_fallback_used(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

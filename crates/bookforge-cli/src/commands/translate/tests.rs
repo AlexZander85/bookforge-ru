@@ -1184,6 +1184,189 @@ async fn spawn_openai_prefix_server() -> (String, tokio::task::JoinHandle<()>) {
     (format!("http://{address}"), server)
 }
 
+#[derive(Clone, Copy)]
+enum Wave7FixtureRole {
+    Draft,
+    Bible,
+    Review,
+}
+
+async fn spawn_wave7_fixture(
+    role: Wave7FixtureRole,
+) -> (
+    String,
+    Arc<Mutex<Vec<(String, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("wave-7 fixture should bind");
+    let address = listener.local_addr().unwrap();
+    let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let records = recorded.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let Ok(read) = stream.read(&mut chunk).await else {
+                    break None;
+                };
+                if read == 0 {
+                    break None;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break Some(index + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Content-Length: ")
+                        .or_else(|| line.strip_prefix("content-length: "))
+                })
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let Ok(read) = stream.read(&mut chunk).await else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+
+            let body: serde_json::Value =
+                serde_json::from_slice(&request[header_end..header_end + content_length]).unwrap();
+            let model = body["model"].as_str().unwrap_or_default().to_string();
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let system = messages
+                .iter()
+                .find(|message| message["role"] == "system")
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let user = messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .replace("\r\n", "\n");
+            records
+                .lock()
+                .unwrap()
+                .push((model.clone(), format!("{system}\n{user}")));
+
+            let content = match role {
+                Wave7FixtureRole::Draft => {
+                    if system.contains("compare an English passage") {
+                        "yes".to_string()
+                    } else if let Some((_, source_blocks)) =
+                        user.split_once("Source blocks:\n\n```json\n")
+                    {
+                        let segment_id = user
+                            .rsplit_once(r#""segment_id": ""#)
+                            .and_then(|(_, value)| value.split('"').next())
+                            .unwrap_or_default();
+                        let source_blocks = source_blocks.split_once("\n```").unwrap().0;
+                        let blocks = serde_json::from_str::<Vec<serde_json::Value>>(source_blocks)
+                            .unwrap()
+                            .into_iter()
+                            .map(|block| {
+                                let source = block["text"].as_str().unwrap_or_default();
+                                let translation = if source.contains("Vashti") {
+                                    "Вашти сказал да."
+                                } else {
+                                    "Глава."
+                                };
+                                serde_json::json!({
+                                    "block_id": block["block_id"],
+                                    "translation": translation,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        serde_json::json!({"segment_id": segment_id, "blocks": blocks}).to_string()
+                    } else if let Some((_, value)) = user.rsplit_once(r#""segment_id": ""#) {
+                        let segment_id = value.split('"').next().unwrap_or_default();
+                        serde_json::json!({
+                            "segment_id": segment_id,
+                            "translation": "Вашти сказал да.",
+                        })
+                        .to_string()
+                    } else {
+                        "yes".to_string()
+                    }
+                }
+                Wave7FixtureRole::Bible => serde_json::json!({
+                    "summary": "test book",
+                    "entities": [{
+                        "source_name": "Vashti",
+                        "target_name": "Вашти",
+                        "gender_target": "f",
+                        "role": "hero"
+                    }],
+                    "glossary_terms": [],
+                    "style": {}
+                })
+                .to_string(),
+                Wave7FixtureRole::Review => {
+                    if system.contains("Return strict JSON patches only") {
+                        serde_json::json!({"patches": [{
+                            "bad_ru": "сказал",
+                            "fixed_ru": "сказала",
+                            "reason": "female gender agreement",
+                            "src_quote": "Vashti said",
+                            "category": "grammar",
+                            "severity": "HIGH"
+                        }]})
+                        .to_string()
+                    } else if system.contains("Return strict JSON verdict only") {
+                        serde_json::json!({
+                            "approved": true,
+                            "confidence": 0.95,
+                            "reason": "fixes gender"
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_string()
+                    }
+                }
+            };
+            let response_body = serde_json::json!({
+                "choices": [{
+                    "message": {"content": content},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+            })
+            .to_string();
+            let response_headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            );
+            stream.write_all(response_headers.as_bytes()).await.unwrap();
+            stream.write_all(response_body.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://{address}"), recorded, server)
+}
+
 fn progress_event_kinds(events: &[bookforge_core::ProgressEvent]) -> Vec<String> {
     events
         .iter()
@@ -1367,6 +1550,10 @@ fn translate_args_with_preset(
         strict_epubcheck: false,
         book_id: None,
         auto_bible: false,
+        bible_provider: None,
+        bible_model: None,
+        bible_base_url: None,
+        bible_api_key_env: None,
         genre: None,
         series_id: None,
         glossary: Vec::new(),
@@ -1844,12 +2031,13 @@ fn f64_ru_full_json_ui_emits_no_human_stdout_lines() {
         decision_status: "skipped (no Gemini key)".into(),
         semantic_status: "ran".into(),
         patch_status: "ran".into(),
+        rusyntax_on: false,
     };
     let json_lines = super::finalization::ru_full_review_stdout_lines(
         crate::progress::UiMode::Json,
         "job_1",
         &report,
-        true,
+        report.rusyntax_on,
     );
     assert!(
         json_lines.is_empty(),
@@ -1866,8 +2054,182 @@ fn f64_ru_full_json_ui_emits_no_human_stdout_lines() {
         crate::progress::UiMode::Auto,
         "job_1",
         &report,
-        true,
+        report.rusyntax_on,
     );
     assert_eq!(human_lines.len(), 1);
     assert!(human_lines[0].contains("skipped (no Gemini key)"));
+    assert!(
+        human_lines[0].contains("rusyntax=OFF"),
+        "missing ru-syntax must report OFF, not the old hardcoded ON: {}",
+        human_lines[0]
+    );
+}
+
+#[test]
+fn h7_06_double_check_findings_use_editorial_dc_namespace() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let input = temp.path().join("input.epub");
+    build_translation_fixture(&input);
+    let store = JobStore::open(temp.path().join("jobs.sqlite")).expect("store opens");
+    let job = store
+        .create_job(CreateJob {
+            input: &input,
+            output: &temp.path().join("output.epub"),
+            source_lang: Some("English"),
+            target_lang: "Russian",
+            provider: "mock",
+            model: "mock",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .expect("job created");
+    let book = bookforge_epub::read_epub(&input).expect("fixture read");
+    let segments = bookforge_core::segment::build_segments(
+        &book,
+        &TranslationProfile::Safe.resolve().segmentation,
+    )
+    .expect("segments");
+    store
+        .insert_segments(&job.id, &segments, "v3", "mock", "mock", "test")
+        .expect("segments inserted");
+    let input = bookforge_store::EditorialQaFindingInput {
+        segment_id: &segments[0].id.0,
+        block_id: segments[0].block_ids.first().map(|id| id.0.as_str()),
+        kind: "mistranslation",
+        severity: "high",
+        message: "double-check finding",
+        source_excerpt: None,
+        translation_excerpt: None,
+        suggested_translation: None,
+        reviewer_model: Some("double-check"),
+    };
+    super::finalization::persist_double_check_findings(&store, &job.id, &[input])
+        .expect("dc findings persist");
+    let kinds: Vec<String> = store
+        .segment_qa_findings(&job.id)
+        .expect("findings")
+        .into_iter()
+        .map(|finding| finding.kind)
+        .collect();
+    assert!(
+        kinds.contains(&"editorial_dc_mistranslation".to_string()),
+        "expected editorial_dc_* finding, got {kinds:?}"
+    );
+}
+
+#[tokio::test]
+async fn h7_01_ru_full_routes_draft_bible_and_patch_judge_to_distinct_models() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let input = temp.path().join("h7-01.epub");
+    let output = temp.path().join("h7-01.out.epub");
+    let store_path = temp.path().join("h7-01.sqlite");
+    build_epub_fixture(&input, "en", &["Vashti said yes.".to_string()]);
+
+    let (draft_url, draft_requests, draft_server) =
+        spawn_wave7_fixture(Wave7FixtureRole::Draft).await;
+    let (bible_url, bible_requests, bible_server) =
+        spawn_wave7_fixture(Wave7FixtureRole::Bible).await;
+    let (review_url, review_requests, review_server) =
+        spawn_wave7_fixture(Wave7FixtureRole::Review).await;
+
+    let mut settings = TranslationProfile::V1Fast.resolve();
+    settings.batch.enabled = false;
+    settings.scheduler.concurrency = 1;
+    settings.scheduler.max_attempts = 1;
+    settings.provider.provider_max_attempts = 1;
+    settings.provider.json_mode = bookforge_core::JsonMode::PromptOnly;
+
+    let mut args = translate_args_with_preset(None);
+    args.input = input.clone();
+    args.out = Some(output.clone());
+    args.language.source = Some("English".to_string());
+    args.language.target = "Russian".to_string();
+    args.provider.provider = "openai-compatible".to_string();
+    args.provider.model = Some("draft-model".to_string());
+    args.provider.base_url = Some(draft_url);
+    args.provider.api_key_env = Some("OLLAMA_API_KEY".to_string());
+    args.auto_bible = true;
+    args.ru_full = true;
+    args.decision_judge = false;
+    args.validate_output = false;
+    args.ui = crate::progress::UiMode::Quiet;
+    args.bible_provider = Some("openai-compatible".to_string());
+    args.bible_model = Some("bible-model".to_string());
+    args.bible_base_url = Some(bible_url);
+    args.bible_api_key_env = Some("OLLAMA_API_KEY".to_string());
+    args.double_check_provider = Some("openai-compatible".to_string());
+    args.double_check_model = Some("review-model".to_string());
+    args.double_check_base_url = Some(review_url);
+    args.double_check_api_key_env = Some("OLLAMA_API_KEY".to_string());
+    let config = TranslationConfig {
+        source_language: Some("English".to_string()),
+        target_language: "Russian".to_string(),
+        provider: "openai-compatible".to_string(),
+        model: Some("draft-model".to_string()),
+        concurrency: 1,
+        max_attempts: 1,
+        output: output.clone(),
+    };
+    let progress = Arc::new(RecordingProgressSink::default());
+    let result = orchestration::run_openai_compatible_translation_with_store(
+        &input,
+        &config,
+        &args.provider,
+        &args,
+        &settings,
+        None,
+        &tokio_util::sync::CancellationToken::new(),
+        progress.clone(),
+        Some(JobStore::open(&store_path).unwrap()),
+    )
+    .await;
+    draft_server.abort();
+    bible_server.abort();
+    review_server.abort();
+    result.expect("wave-7 routing pipeline should finish");
+
+    let draft_requests = draft_requests.lock().unwrap().clone();
+    let bible_requests = bible_requests.lock().unwrap().clone();
+    let review_requests = review_requests.lock().unwrap().clone();
+
+    assert!(
+        !draft_requests.is_empty(),
+        "draft endpoint must receive translation requests"
+    );
+    assert!(
+        draft_requests.iter().all(|(model, prompt)| {
+            model == "draft-model" && !prompt.contains("Return strict JSON patches only")
+        }),
+        "draft endpoint leaked review work: {draft_requests:?}"
+    );
+    assert!(
+        bible_requests
+            .iter()
+            .all(|(model, _)| model == "bible-model"),
+        "Book Bible must use --bible-model: {bible_requests:?}"
+    );
+    assert!(
+        !bible_requests.is_empty(),
+        "Book Bible endpoint must receive a request"
+    );
+    assert!(
+        review_requests
+            .iter()
+            .all(|(model, _)| model == "review-model"),
+        "patch_judge must use --double-check-model: {review_requests:?}"
+    );
+    assert!(
+        review_requests
+            .iter()
+            .any(|(_, prompt)| prompt.contains("Return strict JSON patches only")),
+        "patch_judge propose missing: {review_requests:?}"
+    );
+    assert!(
+        review_requests
+            .iter()
+            .any(|(_, prompt)| prompt.contains("Return strict JSON verdict only")),
+        "patch_judge verdict missing: {review_requests:?}"
+    );
 }

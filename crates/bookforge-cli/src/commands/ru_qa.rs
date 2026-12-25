@@ -9,10 +9,8 @@ use bookforge_llm::{
     CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyManagerV106, LlmProvider,
     MockMode, MockProvider, MultiKeyProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
     RequestMetadata, ResponseFormat, SemanticVerdict, apply_verified_patches_with_verdicts,
-    build_judge_patch_prompt_with_context, build_propose_patches_prompt,
     decision_contract_fallback_reason, discover_gemini_keys_from_env, gemini_free_tier_pool_config,
-    is_russian_target, judge_pair_semantic, parse_judge_verdict, parse_patches,
-    resolve_gemini_proxy,
+    is_russian_target, judge_pair_semantic, resolve_gemini_proxy,
 };
 use bookforge_ru_qa::{
     LegacyBible, MasterGlossary, MorphEngine, PassportEvidence, RuSyntaxChecker, Severity,
@@ -653,6 +651,7 @@ pub(crate) struct ReviewJobReport {
     pub decision_status: String,
     pub semantic_status: String,
     pub patch_status: String,
+    pub rusyntax_on: bool,
 }
 
 impl ReviewJobReport {
@@ -702,6 +701,9 @@ pub(crate) struct ReviewJobOptions<'a> {
     pub key_manager: Option<KeyManagerV106>,
     /// Test seam for the `gemini-decision-2` endpoint.
     pub decision_endpoint_override: Option<&'a str>,
+    /// Optional override for the batched patch_judge token budget (~40-60K by
+    /// default; test seam).
+    pub patch_batch_token_target: Option<usize>,
 }
 
 struct ReviewBlock {
@@ -1039,42 +1041,77 @@ fn is_fatal_review_error(err: &bookforge_llm::LlmError) -> bool {
             .contains("interrupted by user")
 }
 
-async fn judge_patch_with_provider<P: LlmProvider>(
-    provider: &P,
-    block: &ReviewBlock,
-    patch: &bookforge_llm::EditorialPatch,
-    judge_context: &str,
-) -> Result<bookforge_llm::JudgeVerdict> {
-    let jp = build_judge_patch_prompt_with_context(
-        &block.source,
-        Some(&block.target),
-        patch,
-        judge_context,
-    );
-    let jreq = CompletionRequest {
-        system: "Return strict JSON verdict only.".to_string(),
-        user: jp,
-        response_format: ResponseFormat::Json,
-        temperature: 0.0,
-        max_output_tokens: Some(256),
-        metadata: RequestMetadata {
-            prompt_template: Some("patch_judge".to_string()),
-            segment_id: Some(block.segment_id.clone()),
-            segment_ids: vec![block.segment_id.clone()],
-            block_ids: vec![block.block_id.clone()],
-            phase: Some(bookforge_llm::AttemptPhase::Qa),
-            ..RequestMetadata::default()
-        },
-    };
-    match provider.complete(jreq).await {
-        Ok(jr) => Ok(parse_judge_verdict(&jr.content)),
-        Err(err) if is_fatal_review_error(&err) => Err(err.into()),
-        Err(_) => Ok(bookforge_llm::JudgeVerdict {
-            approved: false,
-            reason: "judge_error".into(),
-            confidence: 0.0,
-        }),
+/// H7-02: ~40-60K token batches of flagged blocks for the patch critic.
+const DEFAULT_PATCH_BATCH_TARGET_TOKENS: usize = 48_000;
+
+struct FlaggedBlock {
+    block_index: usize,
+    issues_summary: Vec<String>,
+    style_card: String,
+}
+
+struct PatchJudgeWork {
+    flagged_index: usize,
+    block_index: usize,
+    block_id: String,
+    patch: bookforge_llm::EditorialPatch,
+}
+
+fn pack_indices_by_tokens(
+    len: usize,
+    target_tokens: usize,
+    mut estimate: impl FnMut(usize) -> u64,
+) -> Vec<Vec<usize>> {
+    let target = target_tokens.max(1) as u64;
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut used = 256u64;
+    for index in 0..len {
+        let est = estimate(index).max(64);
+        if !current.is_empty() && used.saturating_add(est) > target {
+            batches.push(std::mem::take(&mut current));
+            used = 256;
+        }
+        current.push(index);
+        used = used.saturating_add(est);
     }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn estimate_flagged_block_tokens(blocks: &[ReviewBlock], flagged: &FlaggedBlock) -> u64 {
+    let block = &blocks[flagged.block_index];
+    bookforge_llm::estimate_request_tokens_pessimistic(&block.source)
+        .saturating_add(bookforge_llm::estimate_request_tokens_pessimistic(
+            &block.target,
+        ))
+        .saturating_add(bookforge_llm::estimate_request_tokens_pessimistic(
+            &flagged.issues_summary.join("\n"),
+        ))
+        .saturating_add(bookforge_llm::estimate_request_tokens_pessimistic(
+            &flagged.style_card,
+        ))
+        .saturating_add(256)
+}
+
+fn estimate_patch_judge_tokens(work: &PatchJudgeWork, blocks: &[ReviewBlock]) -> u64 {
+    let block = &blocks[work.block_index];
+    bookforge_llm::estimate_request_tokens_pessimistic(&block.source)
+        .saturating_add(bookforge_llm::estimate_request_tokens_pessimistic(
+            &block.target,
+        ))
+        .saturating_add(bookforge_llm::estimate_request_tokens_pessimistic(
+            &work.patch.bad_ru,
+        ))
+        .saturating_add(bookforge_llm::estimate_request_tokens_pessimistic(
+            &work.patch.fixed_ru,
+        ))
+        .saturating_add(bookforge_llm::estimate_request_tokens_pessimistic(
+            &work.patch.reason,
+        ))
+        .saturating_add(256)
 }
 
 fn check_review_cancel(options: &ReviewJobOptions<'_>) -> Result<()> {
@@ -1096,6 +1133,21 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
     store: &JobStore,
     job_id: &str,
     provider: &P,
+    reviewer_label: &str,
+    options: ReviewJobOptions<'_>,
+) -> Result<ReviewJobOutcome> {
+    run_review_job_with_providers(store, job_id, provider, provider, reviewer_label, options).await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal orchestration function forwarding QA layer dependencies"
+)]
+pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider>(
+    store: &JobStore,
+    job_id: &str,
+    semantic_provider: &P,
+    patch_provider: &Q,
     reviewer_label: &str,
     options: ReviewJobOptions<'_>,
 ) -> Result<ReviewJobOutcome> {
@@ -1208,7 +1260,7 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
     };
     let mut decision_fallback: Option<&'static str> = None;
     let mut semantic_ran = false;
-    let patch_status = if options.do_patch {
+    let mut patch_status = if options.do_patch {
         "ran".to_string()
     } else {
         "disabled".to_string()
@@ -1216,7 +1268,8 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
 
     let mut findings: Vec<ReviewFinding> = Vec::new();
     let mut applied_patches: Vec<AppliedBlockPatch> = Vec::new();
-    for block in &blocks {
+    let mut flagged: Vec<FlaggedBlock> = Vec::new();
+    for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let mut issues_summary = Vec::new();
 
@@ -1362,7 +1415,8 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
         if run_semantic {
             check_review_cancel(&options)?;
             semantic_ran = true;
-            match judge_pair_semantic(provider, &morph, &block.source, &block.target).await {
+            match judge_pair_semantic(semantic_provider, &morph, &block.source, &block.target).await
+            {
                 Ok(SemanticVerdict::No) => {
                     let message = "Count-guided semantic judge answered 'no'".to_string();
                     issues_summary.push("semantic-judge: RU may omit or distort EN meaning".into());
@@ -1384,123 +1438,325 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
         }
 
         if options.do_patch && !issues_summary.is_empty() && has_src_tgt {
+            flagged.push(FlaggedBlock {
+                block_index,
+                issues_summary,
+                style_card,
+            });
+        }
+    }
+
+    if options.do_patch && !flagged.is_empty() {
+        let target_tokens = options
+            .patch_batch_token_target
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_PATCH_BATCH_TARGET_TOKENS);
+        let block_batches = pack_indices_by_tokens(flagged.len(), target_tokens, |index| {
+            estimate_flagged_block_tokens(&blocks, &flagged[index])
+        });
+        for batch in block_batches {
             check_review_cancel(&options)?;
-            let prompt = build_propose_patches_prompt(
-                &block.source,
-                &block.target,
-                &issues_summary.join("\n"),
-                &judge_context,
+            let feedbacks: Vec<String> = batch
+                .iter()
+                .map(|index| flagged[*index].issues_summary.join("\n"))
+                .collect();
+            let proposal_blocks: Vec<bookforge_llm::PatchProposalBlock<'_>> = batch
+                .iter()
+                .enumerate()
+                .map(|(position, index)| {
+                    let flagged_block = &flagged[*index];
+                    let block = &blocks[flagged_block.block_index];
+                    bookforge_llm::PatchProposalBlock {
+                        block_id: block.block_id.as_str(),
+                        source: block.source.as_str(),
+                        draft_ru: block.target.as_str(),
+                        critic_feedback: feedbacks[position].as_str(),
+                        style_card: flagged_block.style_card.as_str(),
+                    }
+                })
+                .collect();
+            let prompt = bookforge_llm::build_propose_patches_batch_prompt(
+                &proposal_blocks,
+                &glossary_block,
                 6,
             );
+            let segment_ids: Vec<String> = batch
+                .iter()
+                .map(|index| blocks[flagged[*index].block_index].segment_id.clone())
+                .collect();
+            let block_ids: Vec<String> = batch
+                .iter()
+                .map(|index| blocks[flagged[*index].block_index].block_id.clone())
+                .collect();
             let req = CompletionRequest {
                 system: "Return strict JSON patches only.".to_string(),
                 user: prompt,
                 response_format: ResponseFormat::Json,
                 temperature: 0.1,
-                max_output_tokens: Some(1024),
+                max_output_tokens: Some((1024usize * batch.len()).clamp(1024, 8192) as u32),
                 metadata: RequestMetadata {
                     prompt_template: Some("patch_propose".to_string()),
-                    segment_id: Some(block.segment_id.clone()),
-                    segment_ids: vec![block.segment_id.clone()],
-                    block_ids: vec![block.block_id.clone()],
+                    segment_id: segment_ids.first().cloned(),
+                    segment_ids,
+                    block_ids,
                     phase: Some(bookforge_llm::AttemptPhase::Qa),
                     ..RequestMetadata::default()
                 },
             };
-            match provider.complete(req).await {
-                Ok(resp) => {
-                    let patches = parse_patches(&resp.content, 6);
-                    if !patches.is_empty() {
-                        let mut verdicts: HashMap<(String, String), bookforge_llm::JudgeVerdict> =
-                            HashMap::new();
-                        for p in &patches {
-                            check_review_cancel(&options)?;
-                            let verdict = if let Some(dc) = decision_client
-                                .as_ref()
-                                .filter(|_| decision_fallback.is_none())
-                            {
-                                match dc
-                                    .judge_patch_calibrated_with_context(
-                                        &block.source,
-                                        &p.bad_ru,
-                                        &p.fixed_ru,
-                                        &p.reason,
-                                        &judge_context,
-                                    )
-                                    .await
-                                {
-                                    Ok((approved, prob)) => bookforge_llm::JudgeVerdict {
+            let response = match patch_provider.complete(req).await {
+                Ok(response) => response,
+                Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        error = %err,
+                        "batched patch proposal failed"
+                    );
+                    continue;
+                }
+            };
+            let default_block_id = if batch.len() == 1 {
+                Some(blocks[flagged[batch[0]].block_index].block_id.as_str())
+            } else {
+                None
+            };
+            let proposals =
+                bookforge_llm::parse_batched_patches(&response.content, default_block_id, 6);
+            let allowed: HashSet<&str> = batch
+                .iter()
+                .map(|index| blocks[flagged[*index].block_index].block_id.as_str())
+                .collect();
+            let mut by_block: HashMap<String, Vec<bookforge_llm::EditorialPatch>> = HashMap::new();
+            for proposal in proposals {
+                if !allowed.contains(proposal.block_id.as_str()) {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        block_id = %proposal.block_id,
+                        "ignoring batch patch for unknown block_id"
+                    );
+                    continue;
+                }
+                by_block
+                    .entry(proposal.block_id)
+                    .or_default()
+                    .push(proposal.patch);
+            }
+            let mut block_patches: Vec<(usize, Vec<bookforge_llm::EditorialPatch>)> = Vec::new();
+            for index in &batch {
+                let block = &blocks[flagged[*index].block_index];
+                if let Some(patches) = by_block.remove(&block.block_id)
+                    && !patches.is_empty()
+                {
+                    block_patches.push((*index, patches));
+                }
+            }
+            if block_patches.is_empty() {
+                continue;
+            }
+            let mut verdicts: HashMap<(String, String, String), bookforge_llm::JudgeVerdict> =
+                HashMap::new();
+            let mut pending_judge: Vec<PatchJudgeWork> = Vec::new();
+            for (flagged_index, patches) in &block_patches {
+                let flagged_block = &flagged[*flagged_index];
+                let block = &blocks[flagged_block.block_index];
+                for patch in patches {
+                    check_review_cancel(&options)?;
+                    if let Some(dc) = decision_client
+                        .as_ref()
+                        .filter(|_| decision_fallback.is_none())
+                    {
+                        let judge_context =
+                            build_judge_context(&glossary_block, &flagged_block.style_card);
+                        match dc
+                            .judge_patch_calibrated_with_context(
+                                &block.source,
+                                &patch.bad_ru,
+                                &patch.fixed_ru,
+                                &patch.reason,
+                                &judge_context,
+                            )
+                            .await
+                        {
+                            Ok((approved, prob)) => {
+                                verdicts.insert(
+                                    (
+                                        block.block_id.clone(),
+                                        patch.bad_ru.clone(),
+                                        patch.fixed_ru.clone(),
+                                    ),
+                                    bookforge_llm::JudgeVerdict {
                                         approved,
                                         reason: format!("gemini-decision-2 calibrated p={prob:.3}"),
                                         confidence: prob,
                                     },
-                                    Err(err) if is_fatal_review_error(&err) => {
-                                        return Err(err.into());
-                                    }
-                                    Err(err) => {
-                                        if let Some(reason) =
-                                            decision_contract_fallback_reason(&err)
-                                        {
-                                            tracing::warn!(
-                                                job_id = %job_id,
-                                                reason,
-                                                error = %err,
-                                                "gemini-decision-2 patch judge unavailable; falling back to patch_judge"
-                                            );
-                                            decision_fallback = Some(reason);
-                                            judge_patch_with_provider(
-                                                provider,
-                                                block,
-                                                p,
-                                                &judge_context,
-                                            )
-                                            .await?
-                                        } else {
-                                            bookforge_llm::JudgeVerdict {
-                                                approved: false,
-                                                reason: "decision_error".into(),
-                                                confidence: 0.0,
-                                            }
-                                        }
-                                    }
+                                );
+                            }
+                            Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+                            Err(err) => {
+                                if let Some(reason) = decision_contract_fallback_reason(&err) {
+                                    tracing::warn!(
+                                        job_id = %job_id,
+                                        reason,
+                                        error = %err,
+                                        "gemini-decision-2 patch judge unavailable; falling back to patch_judge"
+                                    );
+                                    decision_fallback = Some(reason);
+                                    pending_judge.push(PatchJudgeWork {
+                                        flagged_index: *flagged_index,
+                                        block_index: flagged_block.block_index,
+                                        block_id: block.block_id.clone(),
+                                        patch: patch.clone(),
+                                    });
+                                } else {
+                                    verdicts.insert(
+                                        (
+                                            block.block_id.clone(),
+                                            patch.bad_ru.clone(),
+                                            patch.fixed_ru.clone(),
+                                        ),
+                                        bookforge_llm::JudgeVerdict {
+                                            approved: false,
+                                            reason: "decision_error".into(),
+                                            confidence: 0.0,
+                                        },
+                                    );
                                 }
-                            } else {
-                                judge_patch_with_provider(provider, block, p, &judge_context)
-                                    .await?
-                            };
-                            verdicts.insert((p.bad_ru.clone(), p.fixed_ru.clone()), verdict);
+                            }
                         }
-                        let applied = apply_verified_patches_with_verdicts(
-                            &block.target,
-                            patches,
-                            &verdicts,
-                            options.min_confidence,
-                        );
-                        if applied.applied > 0 {
-                            findings.push(ReviewFinding {
-                                segment_id: block.segment_id.clone(),
-                                block_id: block.block_id.clone(),
-                                kind: "patch_suggestion".to_string(),
-                                severity: "medium".to_string(),
-                                message: format!(
-                                    "Patch-judge applied {} verified surgical fix(es)",
-                                    applied.applied
-                                ),
-                                snippet: String::new(),
-                                suggested_translation: Some(applied.text.clone()),
-                                reviewer_model: reviewer_label.to_string(),
-                            });
-                            applied_patches.push(AppliedBlockPatch {
-                                segment_id: block.segment_id.clone(),
-                                block_id: block.block_id.clone(),
-                                text: applied.text,
-                            });
+                    } else {
+                        pending_judge.push(PatchJudgeWork {
+                            flagged_index: *flagged_index,
+                            block_index: flagged_block.block_index,
+                            block_id: block.block_id.clone(),
+                            patch: patch.clone(),
+                        });
+                    }
+                }
+            }
+            if !pending_judge.is_empty() {
+                let judge_batches =
+                    pack_indices_by_tokens(pending_judge.len(), target_tokens, |index| {
+                        estimate_patch_judge_tokens(&pending_judge[index], &blocks)
+                    });
+                for judge_batch in judge_batches {
+                    check_review_cancel(&options)?;
+                    let judge_items: Vec<bookforge_llm::PatchJudgeBlock<'_>> = judge_batch
+                        .iter()
+                        .map(|index| {
+                            let work = &pending_judge[*index];
+                            let block = &blocks[work.block_index];
+                            bookforge_llm::PatchJudgeBlock {
+                                block_id: work.block_id.as_str(),
+                                src_text: block.source.as_str(),
+                                draft_ru: block.target.as_str(),
+                                patch: &work.patch,
+                                style_card: flagged[work.flagged_index].style_card.as_str(),
+                            }
+                        })
+                        .collect();
+                    let prompt = bookforge_llm::build_judge_patches_batch_prompt(
+                        &judge_items,
+                        &glossary_block,
+                    );
+                    let segment_ids: Vec<String> = judge_items
+                        .iter()
+                        .filter_map(|item| {
+                            blocks
+                                .iter()
+                                .find(|block| block.block_id.as_str() == item.block_id)
+                                .map(|block| block.segment_id.clone())
+                        })
+                        .collect();
+                    let block_ids: Vec<String> = judge_items
+                        .iter()
+                        .map(|item| item.block_id.to_string())
+                        .collect();
+                    let req = CompletionRequest {
+                        system: "Return strict JSON verdict only.".to_string(),
+                        user: prompt,
+                        response_format: ResponseFormat::Json,
+                        temperature: 0.0,
+                        max_output_tokens: Some(
+                            (512usize * judge_batch.len()).clamp(256, 8192) as u32
+                        ),
+                        metadata: RequestMetadata {
+                            prompt_template: Some("patch_judge".to_string()),
+                            segment_id: segment_ids.first().cloned(),
+                            segment_ids,
+                            block_ids,
+                            phase: Some(bookforge_llm::AttemptPhase::Qa),
+                            ..RequestMetadata::default()
+                        },
+                    };
+                    match patch_provider.complete(req).await {
+                        Ok(response) => {
+                            let parsed = bookforge_llm::parse_batched_judge_verdicts(
+                                &response.content,
+                                &judge_items,
+                            );
+                            verdicts.extend(parsed);
+                        }
+                        Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+                        Err(err) => {
+                            tracing::warn!(
+                                job_id = %job_id,
+                                error = %err,
+                                "batched patch judge failed"
+                            );
                         }
                     }
                 }
-                Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
-                Err(_) => {}
             }
+            for (flagged_index, patches) in block_patches {
+                let block = &blocks[flagged[flagged_index].block_index];
+                let mut block_verdicts: HashMap<(String, String), bookforge_llm::JudgeVerdict> =
+                    HashMap::new();
+                for patch in &patches {
+                    if let Some(verdict) = verdicts.get(&(
+                        block.block_id.clone(),
+                        patch.bad_ru.clone(),
+                        patch.fixed_ru.clone(),
+                    )) {
+                        block_verdicts.insert(
+                            (patch.bad_ru.clone(), patch.fixed_ru.clone()),
+                            verdict.clone(),
+                        );
+                    }
+                }
+                let applied = apply_verified_patches_with_verdicts(
+                    &block.target,
+                    patches,
+                    &block_verdicts,
+                    options.min_confidence,
+                );
+                if applied.applied > 0 {
+                    findings.push(ReviewFinding {
+                        segment_id: block.segment_id.clone(),
+                        block_id: block.block_id.clone(),
+                        kind: "patch_suggestion".to_string(),
+                        severity: "medium".to_string(),
+                        message: format!(
+                            "Patch-judge applied {} verified surgical fix(es)",
+                            applied.applied
+                        ),
+                        snippet: String::new(),
+                        suggested_translation: Some(applied.text.clone()),
+                        reviewer_model: reviewer_label.to_string(),
+                    });
+                    applied_patches.push(AppliedBlockPatch {
+                        segment_id: block.segment_id.clone(),
+                        block_id: block.block_id.clone(),
+                        text: applied.text,
+                    });
+                }
+            }
+        }
+        if patch_provider.quota_fallback_used() {
+            patch_status = "ran (fallback to draft provider after quota exhaustion)".to_string();
+            tracing::warn!(
+                job_id = %job_id,
+                "patch_judge provider quota exhausted; remaining batches used the draft provider"
+            );
         }
     }
 
@@ -1563,9 +1819,10 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
         decision_status,
         semantic_status,
         patch_status,
+        rusyntax_on: ru_syntax.is_some(),
     };
     if options.human_stdout {
-        println!("{}", report.summary_line(job_id, ru_syntax.is_some()));
+        println!("{}", report.summary_line(job_id, report.rusyntax_on));
     } else {
         tracing::info!(
             target: "bookforge::ru_qa",
@@ -1647,6 +1904,7 @@ pub(crate) async fn run_review_job(
         gemini_keys_override: None,
         key_manager: None,
         decision_endpoint_override: None,
+        patch_batch_token_target: None,
     };
     if !(do_semantic || do_patch) {
         let dummy = MockProvider::new(MockMode::Identity, "Russian");
@@ -2307,6 +2565,7 @@ mod review_job_tests {
             gemini_keys_override: Some(Vec::new()),
             key_manager: None,
             decision_endpoint_override: None,
+            patch_batch_token_target: None,
         }
     }
 
@@ -2968,6 +3227,257 @@ mod review_job_tests {
                 .filter(|request| request.system.contains("compare an English passage"))
                 .count();
             assert_eq!(semantic_calls, 2, "semantic judge covers every block");
+        }
+    }
+
+    #[derive(Clone)]
+    struct BatchedPatchProvider {
+        requests: Arc<Mutex<Vec<CompletionRequest>>>,
+        block_ids: Vec<String>,
+        fail_message: Option<String>,
+    }
+
+    impl BatchedPatchProvider {
+        fn new(block_ids: Vec<String>) -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                block_ids,
+                fail_message: None,
+            }
+        }
+
+        fn failing(block_ids: Vec<String>, message: &str) -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                block_ids,
+                fail_message: Some(message.to_string()),
+            }
+        }
+    }
+
+    impl LlmProvider for BatchedPatchProvider {
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> std::result::Result<CompletionResponse, bookforge_llm::LlmError> {
+            self.requests
+                .lock()
+                .expect("requests mutex")
+                .push(request.clone());
+            if let Some(message) = &self.fail_message {
+                return Err(bookforge_llm::LlmError::Provider(message.clone()));
+            }
+            let content = if request.system.contains("Return strict JSON patches only") {
+                let patches: Vec<serde_json::Value> = self
+                    .block_ids
+                    .iter()
+                    .map(|block_id| {
+                        serde_json::json!({
+                            "block_id": block_id,
+                            "bad_ru": "сказал",
+                            "fixed_ru": "сказала",
+                            "reason": "female gender agreement",
+                            "src_quote": "Vashti said",
+                            "category": "grammar",
+                            "severity": "HIGH"
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"patches": patches}).to_string()
+            } else if request.system.contains("Return strict JSON verdict only") {
+                let verdicts: Vec<serde_json::Value> = self
+                    .block_ids
+                    .iter()
+                    .map(|block_id| {
+                        serde_json::json!({
+                            "block_id": block_id,
+                            "bad_ru": "сказал",
+                            "fixed_ru": "сказала",
+                            "approved": true,
+                            "confidence": 0.95,
+                            "reason": "fixes gender"
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"verdicts": verdicts}).to_string()
+            } else {
+                "yes".to_string()
+            };
+            Ok(CompletionResponse {
+                content,
+                input_tokens: Some(1),
+                input_cached_tokens: Some(0),
+                output_tokens: Some(1),
+                finish_reason: FinishReason::Stop,
+                provider_latency_ms: 0,
+                raw: serde_json::json!({}),
+            })
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                supports_json_response_format: true,
+                supports_usage_tokens: true,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h7_02_twenty_flagged_blocks_batch_into_one_or_two_requests() {
+        let paragraphs: Vec<String> = (0..20)
+            .map(|index| format!("Vashti said yes {index}."))
+            .collect();
+        let translations: Vec<String> = (0..20).map(|_| "Вашти сказал да.".to_string()).collect();
+        let paragraph_refs: Vec<&str> = paragraphs.iter().map(String::as_str).collect();
+        let translation_refs: Vec<&str> = translations.iter().map(String::as_str).collect();
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-h7-02"),
+            &paragraph_refs,
+            &translation_refs,
+        );
+        add_book_entity(
+            &store,
+            "book-h7-02",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
+        let provider = BatchedPatchProvider::new(fixture.block_ids.clone());
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        let outcome =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "batched/test", opts)
+                .await
+                .expect("batched review succeeds");
+
+        let requests = provider.requests.lock().expect("requests mutex").clone();
+        let propose = requests
+            .iter()
+            .filter(|request| request.system.contains("Return strict JSON patches only"))
+            .count();
+        let judge = requests
+            .iter()
+            .filter(|request| request.system.contains("Return strict JSON verdict only"))
+            .count();
+        assert_eq!(
+            propose, 1,
+            "20 flagged blocks must pack into one propose batch"
+        );
+        assert_eq!(judge, 1, "20 patches must pack into one judge batch");
+        assert_eq!(requests.len(), 2, "expected 1 propose + 1 judge request");
+        assert_eq!(outcome.report.patches_applied, 20);
+        let applied_ids: HashSet<String> = outcome
+            .applied_patches
+            .iter()
+            .map(|patch| patch.block_id.clone())
+            .collect();
+        let expected_ids: HashSet<String> = fixture.block_ids.iter().cloned().collect();
+        assert_eq!(applied_ids, expected_ids);
+        assert!(
+            outcome
+                .applied_patches
+                .iter()
+                .all(|patch| patch.text == "Вашти сказала да."),
+            "{:?}",
+            outcome.applied_patches
+        );
+    }
+
+    #[tokio::test]
+    async fn h7_04_daily_quota_on_helium_falls_back_remaining_batches_to_draft() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-h7-04"),
+            &["Vashti said yes.", "Vashti said yes again."],
+            &["Вашти сказал да.", "Вашти сказал да."],
+        );
+        add_book_entity(
+            &store,
+            "book-h7-04",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
+        let helium = BatchedPatchProvider::failing(
+            fixture.block_ids.clone(),
+            "HTTP 429: Quota exceeded for quota metric 'requests per day'",
+        );
+        let deepseek = BatchedPatchProvider::new(fixture.block_ids.clone());
+        let patch_chain =
+            bookforge_llm::QuotaFallbackProvider::new(helium.clone(), deepseek.clone());
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        opts.patch_batch_token_target = Some(1);
+        let outcome = run_review_job_with_provider(
+            &store,
+            &fixture.job_id,
+            &patch_chain,
+            "fallback/test",
+            opts,
+        )
+        .await
+        .expect("review-job must survive Helium daily quota exhaustion");
+
+        assert_eq!(outcome.report.patches_applied, 2);
+        assert!(
+            outcome.report.patch_status.contains("fallback"),
+            "{}",
+            outcome.report.patch_status
+        );
+        let helium_requests = helium.requests.lock().expect("helium requests").clone();
+        let deepseek_requests = deepseek.requests.lock().expect("deepseek requests").clone();
+        assert_eq!(
+            helium_requests.len(),
+            1,
+            "only the first batch should hit Helium before latching fallback"
+        );
+        let deepseek_propose = deepseek_requests
+            .iter()
+            .filter(|request| request.system.contains("Return strict JSON patches only"))
+            .count();
+        assert_eq!(
+            deepseek_propose, 2,
+            "remaining batch proposals must go straight to DeepSeek"
+        );
+        let applied_ids: HashSet<String> = outcome
+            .applied_patches
+            .iter()
+            .map(|patch| patch.block_id.clone())
+            .collect();
+        let expected_ids: HashSet<String> = fixture.block_ids.iter().cloned().collect();
+        assert_eq!(applied_ids, expected_ids);
+    }
+
+    #[tokio::test]
+    async fn h7_06_review_report_tracks_real_rusyntax_state() {
+        let expected = load_ru_syntax(None).is_some();
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["Vashti said hi."],
+            &["Вашти сказала привет."],
+        );
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_patch = false;
+        opts.do_semantic = false;
+        let outcome =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+                .await
+                .expect("review stage succeeds");
+        assert_eq!(outcome.report.rusyntax_on, expected);
+        let line = outcome
+            .report
+            .summary_line(&fixture.job_id, outcome.report.rusyntax_on);
+        if expected {
+            assert!(line.contains("rusyntax=ON"), "{line}");
+        } else {
+            assert!(line.contains("rusyntax=OFF"), "{line}");
         }
     }
 }

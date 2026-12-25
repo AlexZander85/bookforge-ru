@@ -7,6 +7,8 @@
 //! - Each candidate patch is verified independently by a judge against EN source.
 //! - Parse errors or malformed payloads fail closed (reject patch, keep intact prose).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +236,270 @@ pub fn build_judge_patch_prompt_with_context(
     parts.join("\n")
 }
 
+/// One flagged block in a batched `patch_propose` request (H7-02).
+#[derive(Debug, Clone)]
+pub struct PatchProposalBlock<'a> {
+    pub block_id: &'a str,
+    pub source: &'a str,
+    pub draft_ru: &'a str,
+    pub critic_feedback: &'a str,
+    pub style_card: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockPatchProposal {
+    pub block_id: String,
+    pub patch: EditorialPatch,
+}
+
+/// Batched patch proposal prompt: packs many flagged blocks into one request
+/// while keeping each `block_id`, its critic feedback, and its style card.
+pub fn build_propose_patches_batch_prompt(
+    blocks: &[PatchProposalBlock<'_>],
+    glossary_block: &str,
+    max_patches_per_block: usize,
+) -> String {
+    let cap = max_patches_per_block.max(1);
+    let mut parts = vec![
+        "ROLE: Surgical Russian Literary Editor.".to_string(),
+        "TASK: Propose ONLY minimal targeted patches to fix concrete errors in DRAFT_RU against ORIGINAL_EN for EACH flagged block.".to_string(),
+        "RULES:".to_string(),
+        format!("- Return at most {cap} patches per block as STRICT JSON: {{\"patches\": [{{\"block_id\":\"...\",\"src_quote\":\"...\",\"bad_ru\":\"...\",\"fixed_ru\":\"...\",\"reason\":\"...\",\"category\":\"accuracy|terminology|style|grammar|omission\",\"severity\":\"LOW|MEDIUM|HIGH|CRITICAL\"}}]}}."),
+        "- Every patch MUST carry the exact `block_id` of the block it fixes.".to_string(),
+        "- Do NOT rewrite paragraphs that are already natural and accurate.".to_string(),
+        "- `bad_ru` MUST be an exact, unique verbatim substring copied from that block's DRAFT_RU.".to_string(),
+        "- Do NOT alter approved glossary terms.".to_string(),
+        "- If no concrete fixes are needed for a block, emit no patch for it; return {\"patches\": []} if none anywhere.".to_string(),
+    ];
+    if !glossary_block.trim().is_empty() {
+        parts.push(format!("\nGLOSSARY (STRICT):\n{}", glossary_block.trim()));
+    }
+    parts.push("\nFLAGGED_BLOCKS:".to_string());
+    for block in blocks {
+        parts.push(format!("\n<<<BLOCK block_id=\"{}\">>>", block.block_id));
+        if !block.style_card.trim().is_empty() {
+            parts.push(format!("STYLE CARD:\n{}", block.style_card.trim()));
+        }
+        parts.push(format!("ORIGINAL_EN:\n{}", block.source.trim()));
+        parts.push(format!("DRAFT_RU:\n{}", block.draft_ru.trim()));
+        if !block.critic_feedback.trim().is_empty() {
+            parts.push(format!(
+                "CRITIC FEEDBACK:\n{}",
+                block.critic_feedback.trim()
+            ));
+        }
+        parts.push("<<<END BLOCK>>>".to_string());
+    }
+    parts.push("\nReturn JSON only.".to_string());
+    parts.join("\n")
+}
+
+#[derive(Deserialize)]
+struct WireBatchedPatch {
+    #[serde(default)]
+    block_id: String,
+    bad_ru: String,
+    fixed_ru: String,
+    reason: String,
+    #[serde(default)]
+    src_quote: String,
+    #[serde(default = "default_category")]
+    category: String,
+    #[serde(default = "default_severity")]
+    severity: String,
+}
+
+/// Parses batched patch proposals while preserving each `block_id`. A missing
+/// `block_id` is only tolerated for a single-block batch (legacy response
+/// shape); multi-block responses without IDs fail closed.
+pub fn parse_batched_patches(
+    raw: &str,
+    default_block_id: Option<&str>,
+    max_patches_per_block: usize,
+) -> Vec<BlockPatchProposal> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(default)]
+        patches: Vec<WireBatchedPatch>,
+    }
+    let Ok(env) = serde_json::from_str::<Envelope>(strip_json_object(raw)) else {
+        return Vec::new();
+    };
+    let cap = max_patches_per_block.max(1);
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for wire in env.patches {
+        let block_id = if wire.block_id.trim().is_empty() {
+            match default_block_id.map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => id.to_string(),
+                None => continue,
+            }
+        } else {
+            wire.block_id.trim().to_string()
+        };
+        if wire.bad_ru.trim().is_empty()
+            || wire.bad_ru == wire.fixed_ru
+            || wire.reason.trim().is_empty()
+        {
+            continue;
+        }
+        let count = counts.entry(block_id.clone()).or_insert(0);
+        if *count >= cap {
+            continue;
+        }
+        *count += 1;
+        out.push(BlockPatchProposal {
+            block_id,
+            patch: EditorialPatch {
+                bad_ru: wire.bad_ru,
+                fixed_ru: wire.fixed_ru,
+                reason: wire.reason,
+                src_quote: wire.src_quote,
+                category: wire.category,
+                severity: wire.severity,
+            },
+        });
+    }
+    out
+}
+
+/// One patch item in a batched blind-judge request (H7-02).
+#[derive(Debug, Clone)]
+pub struct PatchJudgeBlock<'a> {
+    pub block_id: &'a str,
+    pub src_text: &'a str,
+    pub draft_ru: &'a str,
+    pub patch: &'a EditorialPatch,
+    pub style_card: &'a str,
+}
+
+/// Batched judge prompt with per-patch ±1 sentence context and style card.
+pub fn build_judge_patches_batch_prompt(
+    items: &[PatchJudgeBlock<'_>],
+    glossary_block: &str,
+) -> String {
+    let mut parts = vec![
+        "ROLE: Strict Translation Judge (EN -> RU).".to_string(),
+        "TASK: For EACH patch item decide whether replacing BAD_RU with FIXED_RU genuinely improves faithfulness, terminology, or natural Russian WITHOUT distorting meaning, dropping facts, or breaking grammar.".to_string(),
+        "Approve ONLY if FIXED_RU is clearly better or fixes a real error. Otherwise reject.".to_string(),
+        r#"OUTPUT: Strict JSON {"verdicts": [{"block_id": "...", "bad_ru": "...", "fixed_ru": "...", "approved": true/false, "confidence": 0.0..1.0, "reason": "..."}]}."#.to_string(),
+        "- Every verdict MUST echo the item's block_id, bad_ru, and fixed_ru.".to_string(),
+    ];
+    if !glossary_block.trim().is_empty() {
+        parts.push(format!("\nGLOSSARY:\n{}", glossary_block.trim()));
+    }
+    parts.push("\nPATCH_ITEMS:".to_string());
+    for item in items {
+        parts.push(format!("\n<<<PATCH block_id=\"{}\">>>", item.block_id));
+        if !item.style_card.trim().is_empty() {
+            parts.push(format!("STYLE CARD:\n{}", item.style_card.trim()));
+        }
+        if !item.patch.src_quote.trim().is_empty() {
+            parts.push(format!(
+                "RELEVANT ORIGINAL_EN QUOTE:\n{}",
+                item.patch.src_quote.trim()
+            ));
+        } else {
+            let preview: String = item.src_text.trim().chars().take(4000).collect();
+            parts.push(format!("ORIGINAL_EN:\n{preview}"));
+        }
+        if !item.draft_ru.trim().is_empty() {
+            let window = patch_context_window(item.draft_ru, &item.patch.bad_ru, 1);
+            if !window.trim().is_empty() {
+                parts.push(format!(
+                    "NEIGHBORING_CONTEXT (±1 sentence around BAD_RU):\n{window}"
+                ));
+            }
+        }
+        parts.push(format!("BAD_RU:\n{}", item.patch.bad_ru));
+        parts.push(format!("FIXED_RU:\n{}", item.patch.fixed_ru));
+        parts.push(format!("EDITOR_REASON:\n{}", item.patch.reason));
+        parts.push("<<<END PATCH>>>".to_string());
+    }
+    parts.push("\nReturn JSON only.".to_string());
+    parts.join("\n")
+}
+
+/// Parses batched judge verdicts keyed by `(block_id, bad_ru, fixed_ru)`.
+/// Missing/malformed entries are simply absent so callers fail closed.
+pub fn parse_batched_judge_verdicts(
+    raw: &str,
+    items: &[PatchJudgeBlock<'_>],
+) -> HashMap<(String, String, String), JudgeVerdict> {
+    #[derive(Deserialize)]
+    struct WireVerdict {
+        #[serde(default)]
+        block_id: String,
+        #[serde(default)]
+        bad_ru: String,
+        #[serde(default)]
+        fixed_ru: String,
+        approved: bool,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        confidence: f64,
+    }
+
+    let mut out = HashMap::new();
+    if raw.trim().is_empty() || items.is_empty() {
+        return out;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(strip_json_object(raw)) else {
+        return out;
+    };
+    if let Some(entries) = value.get("verdicts").and_then(|v| v.as_array()) {
+        for entry in entries {
+            let Ok(wire) = serde_json::from_value::<WireVerdict>(entry.clone()) else {
+                continue;
+            };
+            let mut block_id = wire.block_id.trim().to_string();
+            let mut bad_ru = wire.bad_ru;
+            let mut fixed_ru = wire.fixed_ru;
+            if items.len() == 1 {
+                if block_id.is_empty() {
+                    block_id = items[0].block_id.to_string();
+                }
+                if bad_ru.trim().is_empty() {
+                    bad_ru = items[0].patch.bad_ru.clone();
+                }
+                if fixed_ru.trim().is_empty() {
+                    fixed_ru = items[0].patch.fixed_ru.clone();
+                }
+            }
+            if block_id.is_empty() || bad_ru.trim().is_empty() || fixed_ru.trim().is_empty() {
+                continue;
+            }
+            out.insert(
+                (block_id, bad_ru, fixed_ru),
+                JudgeVerdict {
+                    approved: wire.approved,
+                    reason: if wire.reason.trim().is_empty() {
+                        "no_reason".to_string()
+                    } else {
+                        wire.reason
+                    },
+                    confidence: wire.confidence.clamp(0.0, 1.0),
+                },
+            );
+        }
+        return out;
+    }
+    // Legacy single-verdict response shape for a one-patch batch.
+    if items.len() == 1 {
+        let item = &items[0];
+        out.insert(
+            (
+                item.block_id.to_string(),
+                item.patch.bad_ru.clone(),
+                item.patch.fixed_ru.clone(),
+            ),
+            parse_judge_verdict(raw),
+        );
+    }
+    out
+}
+
 /// Fail-closed judge verdict parser: invalid JSON always rejects the patch.
 pub fn parse_judge_verdict(raw: &str) -> JudgeVerdict {
     if raw.trim().is_empty() {
@@ -452,6 +718,100 @@ mod tests {
             category: "grammar".into(),
             severity: "HIGH".into(),
         }
+    }
+
+    #[test]
+    fn batched_patch_prompts_keep_block_ids_context_and_style_card() {
+        let blocks: Vec<PatchProposalBlock<'_>> = (0..20)
+            .map(|_| PatchProposalBlock {
+                block_id: "block_a",
+                source: "Vashti said yes.",
+                draft_ru: "Вашти сказал да.",
+                critic_feedback: "gender_slip",
+                style_card: "Мари говорит отрывисто",
+            })
+            .collect();
+        let prompt = build_propose_patches_batch_prompt(&blocks, "alien → чужой", 6);
+        assert!(prompt.contains("block_id=\"block_a\""));
+        assert!(prompt.contains("Мари говорит отрывисто"));
+        assert!(prompt.contains("gender_slip"));
+        assert!(prompt.contains("alien → чужой"));
+
+        let parsed = parse_batched_patches(
+            r#"{"patches":[
+                {"block_id":"b1","bad_ru":"сказал","fixed_ru":"сказала","reason":"gender"},
+                {"block_id":"b2","bad_ru":"да","fixed_ru":"нет","reason":"wrong"}
+            ]}"#,
+            None,
+            6,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].block_id, "b1");
+        assert_eq!(parsed[1].block_id, "b2");
+        // A multi-block response without block_id fails closed.
+        assert!(
+            parse_batched_patches(
+                r#"{"patches":[{"bad_ru":"a","fixed_ru":"b","reason":"r"}]}"#,
+                None,
+                6
+            )
+            .is_empty()
+        );
+        // Single-block legacy response is still tied to the sole block id.
+        let legacy = parse_batched_patches(
+            r#"{"patches":[{"bad_ru":"сказал","fixed_ru":"сказала","reason":"gender"}]}"#,
+            Some("only_block"),
+            6,
+        );
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].block_id, "only_block");
+    }
+
+    #[test]
+    fn batched_judge_prompt_and_verdicts_preserve_block_identity() {
+        let patch_a = patch("сказал", "сказала");
+        let patch_b = patch("сказал", "ответил");
+        let draft = "Нулевое далеко. Первое фраза. Вашти сказал да. Последняя фраза.";
+        let items = vec![
+            PatchJudgeBlock {
+                block_id: "b1",
+                src_text: "Vashti said yes.",
+                draft_ru: draft,
+                patch: &patch_a,
+                style_card: "речь Мари отрывиста",
+            },
+            PatchJudgeBlock {
+                block_id: "b2",
+                src_text: "Vashti answered yes.",
+                draft_ru: draft,
+                patch: &patch_b,
+                style_card: "речь Мари отрывиста",
+            },
+        ];
+        let prompt = build_judge_patches_batch_prompt(&items, "alien → чужой");
+        assert!(prompt.contains("block_id=\"b1\""));
+        assert!(prompt.contains("block_id=\"b2\""));
+        assert!(prompt.contains("речь Мари отрывиста"));
+        assert!(prompt.contains("NEIGHBORING_CONTEXT"));
+        assert!(!prompt.contains("Нулевое далеко"));
+        assert!(prompt.contains("Первое фраза."));
+        assert!(prompt.contains("Последняя фраза."));
+
+        let verdicts = parse_batched_judge_verdicts(
+            r#"{"verdicts":[
+                {"block_id":"b1","bad_ru":"сказал","fixed_ru":"сказала","approved":true,"confidence":0.9,"reason":"ok"},
+                {"block_id":"b2","bad_ru":"сказал","fixed_ru":"ответил","approved":false,"confidence":0.8,"reason":"bad"}
+            ]}"#,
+            &items,
+        );
+        assert!(verdicts[&("b1".into(), "сказал".into(), "сказала".into())].approved);
+        assert!(!verdicts[&("b2".into(), "сказал".into(), "ответил".into())].approved);
+        // A legacy single verdict maps onto the only item.
+        let single = parse_batched_judge_verdicts(
+            r#"{"approved":true,"confidence":0.95,"reason":"ok"}"#,
+            &items[..1],
+        );
+        assert!(single[&("b1".into(), "сказал".into(), "сказала".into())].approved);
     }
 
     #[test]

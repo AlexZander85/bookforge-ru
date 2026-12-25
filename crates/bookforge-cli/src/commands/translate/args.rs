@@ -114,6 +114,21 @@ pub struct TranslateArgs {
     #[arg(long, default_value_t = false)]
     pub auto_bible: bool,
 
+    /// Optional provider override for the `--auto-bible` Book Bible pass
+    /// (for example Gemini Helium while the draft runs on DeepSeek).
+    #[arg(long)]
+    pub bible_provider: Option<String>,
+
+    /// Optional model override for the `--auto-bible` Book Bible pass.
+    #[arg(long)]
+    pub bible_model: Option<String>,
+
+    #[arg(long)]
+    pub bible_base_url: Option<String>,
+
+    #[arg(long)]
+    pub bible_api_key_env: Option<String>,
+
     /// Explicit book genre for RU prompt routing (`fiction`, `sci_fi`, `drama`,
     /// `ya`, `bio_memoir`, `nonfiction`, `tech`, `science`, `history`,
     /// `health`, `psych`, `business`, `finance`, `journalism`).
