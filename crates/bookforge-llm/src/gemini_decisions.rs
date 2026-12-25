@@ -248,11 +248,21 @@ impl GeminiDecisionClient {
             "questions": questions,
         });
 
+        const MAX_COOLDOWN_WAITS: usize = 6;
         let mut last_err = String::new();
-        for _ in 0..self.max_attempts {
+        let mut wire_attempts = 0usize;
+        let mut cooldown_waits = 0usize;
+        while wire_attempts < self.max_attempts {
             let (key_idx, wait) = match self.manager.acquire_with_tokens(&self.model, est_tokens) {
                 AcquireOutcome::Ready { key_idx, wait } => (key_idx, wait),
                 AcquireOutcome::AllCoolingDown { shortest_wait } => {
+                    if cooldown_waits >= MAX_COOLDOWN_WAITS {
+                        return Err(LlmError::Provider(format!(
+                            "QUOTA_EXHAUSTED: cooldown wait budget exhausted for {} (last: {last_err})",
+                            self.model
+                        )));
+                    }
+                    cooldown_waits += 1;
                     tokio::time::sleep(shortest_wait.min(Duration::from_secs(60))).await;
                     continue;
                 }
@@ -276,6 +286,7 @@ impl GeminiDecisionClient {
                     )));
                 }
             };
+            wire_attempts += 1;
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
@@ -971,5 +982,64 @@ mod tests {
                 .any(|line| line.contains("/v1beta/decisions")),
             "{requests:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn decision_429_retry_after_waits_without_burning_wire_attempts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = std::sync::Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = if idx == 0 {
+                    let body = r#"{"error":{"message":"Rate limit exceeded (limit: 50000 input tokens per minute)"}}"#;
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"answers":{"has_omission":{"type":"noul","noul":0.1},"has_hallucination":{"type":"noul","noul":0.1},"gender_error":{"type":"noul","noul":0.1},"glossary_violation":{"type":"noul","noul":0.1},"style_quality":{"type":"score","score":2.9},"needs_patch":{"type":"noul","noul":0.1}},"usage":{"total_input_tokens":100,"total_output_tokens":0}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let manager = KeyManagerV106::new(
+            1,
+            crate::multi_key::KeyPoolConfig {
+                min_interval: Duration::ZERO,
+                max_attempts_per_call: 2,
+                max_tokens_per_minute: Some(50_000),
+                ..Default::default()
+            },
+        );
+        let client = GeminiDecisionClient::with_manager(
+            vec![KeySecret::new(0, "GEMINI_API_KEY", "dummy-key")],
+            DEFAULT_DECISION_MODEL,
+            None,
+            manager,
+        )
+        .expect("client")
+        .with_endpoint(format!("http://127.0.0.1:{port}/v1beta/decisions"));
+
+        let res = client
+            .decide("EN: test", serde_json::json!({}))
+            .await
+            .expect("retries after 429 cooldown without exhausting wire attempts");
+        assert_eq!(res.usage.total_input_tokens, 100);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.await.expect("server");
     }
 }

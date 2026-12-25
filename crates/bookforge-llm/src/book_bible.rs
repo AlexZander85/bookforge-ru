@@ -178,9 +178,11 @@ impl BookBibleStyle {
             chapter_recap: clean_opt(self.chapter_recap.clone()),
             genre: self.genre,
             yo_policy: clean_opt(self.yo_policy.clone()).map(|p| p.to_lowercase()),
-            narrator_gender: clean_opt(self.narrator_gender.clone()).and_then(|g| {
-                bookforge_core::entity::normalize_gender(&g).map(|g| g.as_short().to_string())
-            }),
+            narrator_gender: clean_opt(self.narrator_gender.clone())
+                .or_else(|| clean_opt(self.gender_of_unspecified_narrator.clone()))
+                .and_then(|g| {
+                    bookforge_core::entity::normalize_gender(&g).map(|g| g.as_short().to_string())
+                }),
         }
     }
 }
@@ -643,6 +645,9 @@ fn normalize_proposal(
         }
     }
 
+    let gender_of_unspecified_narrator = clean_opt(raw.style.gender_of_unspecified_narrator);
+    let narrator_gender =
+        clean_opt(raw.style.narrator_gender).or_else(|| gender_of_unspecified_narrator.clone());
     let style = BookBibleStyle {
         narration: clean_opt(raw.style.narration),
         narration_tense: clean_opt(raw.style.narration_tense),
@@ -651,7 +656,7 @@ fn normalize_proposal(
         narrator_register: clean_opt(raw.style.narrator_register),
         preserve_anglicisms: raw.style.preserve_anglicisms,
         target_audience: clean_opt(raw.style.target_audience),
-        gender_of_unspecified_narrator: clean_opt(raw.style.gender_of_unspecified_narrator),
+        gender_of_unspecified_narrator,
         do_not_translate: clean_vec(&raw.style.do_not_translate),
         preserve_punctuation: clean_vec(&raw.style.preserve_punctuation),
         free_text_instructions: clean_opt(raw.style.free_text_instructions),
@@ -660,7 +665,7 @@ fn normalize_proposal(
         banned_calques: clean_vec(&raw.style.banned_calques),
         chapter_recap: clean_opt(raw.style.chapter_recap),
         yo_policy: clean_opt(raw.style.yo_policy),
-        narrator_gender: clean_opt(raw.style.narrator_gender),
+        narrator_gender,
     };
 
     BookBibleProposal {
@@ -1058,5 +1063,20 @@ mod tests {
         assert_eq!(sheet.yo_policy.as_deref(), Some("keep"));
         assert_eq!(sheet.tu_vy_pairs, vec!["Анна ↔ читатель: вы".to_string()]);
         assert_eq!(sheet.banned_calques, vec!["делать разницу".to_string()]);
+    }
+
+    #[test]
+    fn narrator_gender_falls_back_to_unspecified_and_ignores_none() {
+        let mut s = BookBibleStyle {
+            gender_of_unspecified_narrator: Some("she".to_string()),
+            narrator_gender: None,
+            ..Default::default()
+        };
+        let sheet = s.to_style_sheet(GlossaryScopeKind::Book, Some("b".into()), "Russian");
+        assert_eq!(sheet.narrator_gender.as_deref(), Some("f"));
+
+        s.narrator_gender = Some("none".to_string());
+        let sheet_none = s.to_style_sheet(GlossaryScopeKind::Book, Some("b".into()), "Russian");
+        assert!(sheet_none.narrator_gender.is_none());
     }
 }

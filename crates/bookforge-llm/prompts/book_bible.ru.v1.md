@@ -22,7 +22,7 @@
    - `narrator_register`: регистр рассказчика (например, `"ироничный"`, `"полемический"`, `"тёплый литературный"`).
    - `preserve_anglicisms`: boolean (`true` или `false`).
    - `target_audience`: целевой читатель.
-   - `gender_of_unspecified_narrator` и `narrator_gender`: род рассказчика от первого лица (`"m"`, `"f"`, `"n"`, `"they"` или `null`).
+   - `gender_of_unspecified_narrator` и `narrator_gender`: **ОБЯЗАТЕЛЬНО** заполни для книг от первого лица! Определи пол рассказчика по тексту и укажи `"m"`, `"f"` или `"they"` (НЕ оставляй `null`!); для повествования строго от третьего лица укажи `"none"`.
    - `genre`: явный жанр из списка `fiction | sci_fi | drama | ya | bio_memoir | nonfiction | tech | science | history | health | psych | business | finance | journalism`.
    - `tu_vy_pairs`: массив пар «кто ↔ к кому: ты/вы» для героев и рассказчика.
    - `banned_calques`: массив запрещённых калек для этой книги.
@@ -77,8 +77,8 @@
     "narrator_register": "регистр рассказчика или null",
     "preserve_anglicisms": false,
     "target_audience": "целевой читатель или null",
-    "gender_of_unspecified_narrator": null,
-    "narrator_gender": null,
+    "gender_of_unspecified_narrator": "m|f|they|none",
+    "narrator_gender": "m|f|they|none",
     "genre": "fiction",
     "tu_vy_pairs": ["Мария ↔ читатель: вы"],
     "banned_calques": ["делать разницу"],

@@ -182,9 +182,27 @@ pub fn is_transient_error(msg: &str) -> bool {
         "deadline",
         "timeout",
         "connection",
+        "error sending request",
+        "connection reset",
+        "broken pipe",
         "503",
         "502",
         "504",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+fn is_per_minute_rate_limit(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    [
+        "per minute",
+        "per-minute",
+        "per_minute",
+        "tokens per minute",
+        "requests per minute",
+        "tpm",
+        "rpm",
     ]
     .iter()
     .any(|needle| low.contains(needle))
@@ -547,7 +565,7 @@ struct PoolInner {
     total_keys: usize,
     config: KeyPoolConfig,
     states: HashMap<(String, usize), ModelKeyState>,
-    breaker: CircuitBreaker,
+    breakers: HashMap<String, CircuitBreaker>,
     cursor: usize,
 }
 
@@ -565,13 +583,12 @@ impl std::fmt::Debug for KeyManagerV106 {
 
 impl KeyManagerV106 {
     pub fn new(total_keys: usize, config: KeyPoolConfig) -> Self {
-        let open_dur = config.circuit_open_duration;
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 total_keys,
                 config,
                 states: HashMap::new(),
-                breaker: CircuitBreaker::new(3, open_dur),
+                breakers: HashMap::new(),
                 cursor: 0,
             })),
         }
@@ -602,7 +619,12 @@ impl KeyManagerV106 {
                 total_keys: 0,
             };
         }
-        if !g.breaker.allow(now) {
+        let open_dur = g.config.circuit_open_duration;
+        let breaker = g
+            .breakers
+            .entry(model.to_string())
+            .or_insert_with(|| CircuitBreaker::new(3, open_dur));
+        if !breaker.allow(now) {
             return AcquireOutcome::CircuitOpen;
         }
 
@@ -752,7 +774,9 @@ impl KeyManagerV106 {
 
     pub fn report_success(&self, model: &str, key_idx: usize) {
         let mut g = self.inner.lock().expect("key pool lock");
-        g.breaker.on_success();
+        if let Some(breaker) = g.breakers.get_mut(model) {
+            breaker.on_success();
+        }
         let st = g.states.entry((model.to_string(), key_idx)).or_default();
         st.successes += 1;
         st.cooldown_until = None;
@@ -774,9 +798,18 @@ impl KeyManagerV106 {
         let mut g = self.inner.lock().expect("key pool lock");
         let default_cd = g.config.default_429_cooldown;
         let daily_cd = g.config.daily_quota_cooldown;
+        let open_dur = g.config.circuit_open_duration;
 
-        if classified.class == KeyErrorClass::RateLimited {
-            g.breaker.on_429(now);
+        // Transient per-minute TPM/RPM 429s with `retry-after` use per-key
+        // cooldown instead of slamming the circuit breaker shut.
+        if classified.class == KeyErrorClass::RateLimited
+            && classified.retry_after_secs.is_none()
+            && !is_per_minute_rate_limit(err_msg)
+        {
+            g.breakers
+                .entry(model.to_string())
+                .or_insert_with(|| CircuitBreaker::new(3, open_dur))
+                .on_429(now);
         }
 
         let st = g.states.entry((model.to_string(), key_idx)).or_default();
@@ -1339,6 +1372,54 @@ mod tests {
             resolve_gemini_helium_model(Some(" configured ")),
             Some("configured".to_string())
         );
+    }
+
+    #[test]
+    fn per_minute_429_does_not_open_circuit_and_breakers_are_per_model() {
+        let mgr = KeyManagerV106::new(
+            1,
+            KeyPoolConfig {
+                min_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let t0 = Instant::now();
+        let tpm_msg = "HTTP 429: retry-after: 56 {\"error\":{\"message\":\"Rate limit exceeded for model gemini-decision-2 (limit: 50000 input tokens per minute on Free Tier)\"}}";
+        for _ in 0..5 {
+            let cls = mgr.report_error_at("gemini-decision-2", 0, tpm_msg, t0);
+            assert_eq!(cls.class, KeyErrorClass::RateLimited);
+        }
+        assert!(matches!(
+            mgr.acquire_at("gemini-decision-2", t0 + Duration::from_secs(10)),
+            AcquireOutcome::AllCoolingDown { .. }
+        ));
+        assert!(matches!(
+            mgr.acquire_at("gemini-decision-2", t0 + Duration::from_secs(57)),
+            AcquireOutcome::Ready { .. }
+        ));
+
+        // Unmarked 429s still trip the circuit breaker, scoped to that model only.
+        for _ in 0..3 {
+            mgr.report_error_at(
+                "gemini-decision-2",
+                0,
+                "HTTP 429",
+                t0 + Duration::from_secs(60),
+            );
+        }
+        assert!(matches!(
+            mgr.acquire_at("gemini-decision-2", t0 + Duration::from_secs(90)),
+            AcquireOutcome::CircuitOpen
+        ));
+        assert!(matches!(
+            mgr.acquire_at("gemini-4-helium", t0 + Duration::from_secs(90)),
+            AcquireOutcome::Ready { .. }
+        ));
+
+        let transport =
+            classify_key_error("error sending request for url (https://example.invalid)");
+        assert_eq!(transport.class, KeyErrorClass::TransientUpstream);
+        assert!(transport.is_retryable);
     }
 
     #[test]

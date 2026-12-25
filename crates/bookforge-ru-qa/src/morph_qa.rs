@@ -365,8 +365,10 @@ impl MorphEngine {
                 }
                 term_raw.iter().enumerate().all(|(offset, t_raw)| {
                     let s_raw = &text_tokens[start + offset];
-                    let t_part = t_raw.len() >= 5 && (t_raw.ends_with("ed") || t_raw.ends_with("ing"));
-                    let s_part = s_raw.len() >= 5 && (s_raw.ends_with("ed") || s_raw.ends_with("ing"));
+                    let t_part =
+                        t_raw.len() >= 5 && (t_raw.ends_with("ed") || t_raw.ends_with("ing"));
+                    let s_part =
+                        s_raw.len() >= 5 && (s_raw.ends_with("ed") || s_raw.ends_with("ing"));
                     t_part == s_part
                 })
             })

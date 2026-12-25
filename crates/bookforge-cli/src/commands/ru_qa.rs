@@ -1061,6 +1061,23 @@ fn is_fatal_review_error(err: &bookforge_llm::LlmError) -> bool {
 /// H7-02: ~40-60K token batches of flagged blocks for the patch critic.
 const DEFAULT_PATCH_BATCH_TARGET_TOKENS: usize = 48_000;
 
+const DEFAULT_DECISION_CONCURRENCY: usize = 4;
+const MAX_DECISION_CONCURRENCY: usize = 16;
+
+fn parse_decision_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_DECISION_CONCURRENCY))
+        .unwrap_or(DEFAULT_DECISION_CONCURRENCY)
+}
+
+fn resolve_decision_concurrency() -> usize {
+    parse_decision_concurrency(
+        std::env::var("BOOKFORGE_DECISION_CONCURRENCY")
+            .ok()
+            .as_deref(),
+    )
+}
+
 struct FlaggedBlock {
     block_index: usize,
     issues_summary: Vec<String>,
@@ -1286,7 +1303,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 Some(endpoint) => client.with_endpoint(endpoint),
                 None => client,
             };
-            (Some(client), "ran".to_string())
+            (Some(std::sync::Arc::new(client)), "ran".to_string())
         }
     } else {
         (None, "disabled".to_string())
@@ -1315,6 +1332,95 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         tu_vy_pairs: &bible.tu_vy_pairs,
         do_not_translate: &prep_dnt,
     };
+    // Run `gemini-decision-2` concurrently (default 4, overridable via
+    // `BOOKFORGE_DECISION_CONCURRENCY`, clamped 1..=16) over the shared
+    // KeyManagerV106 while keeping results indexed by `block_index` so
+    // `findings`/`flagged` ordering matches the sequential pass exactly.
+    let decision_concurrency = resolve_decision_concurrency();
+    let mut decision_results: Vec<
+        Option<
+            std::result::Result<bookforge_llm::TranslationDecisionReport, bookforge_llm::LlmError>,
+        >,
+    > = (0..blocks.len()).map(|_| None).collect();
+    if let Some(dc) = decision_client.as_ref() {
+        let mut work: Vec<(usize, String)> = Vec::with_capacity(blocks.len());
+        for (block_index, block) in blocks.iter().enumerate() {
+            if !block.source.trim().is_empty() && !block.target.trim().is_empty() {
+                let style_card = build_style_card(&bible, &block.source, &block.target);
+                work.push((
+                    block_index,
+                    build_judge_context(&glossary_block, &style_card),
+                ));
+            }
+        }
+        let total = work.len();
+        if total > 0 {
+            tracing::info!(
+                target: "bookforge::ru_qa",
+                job_id = %job_id,
+                total,
+                concurrency = decision_concurrency,
+                "gemini-decision-2 started: {total} blocks (concurrency={decision_concurrency})"
+            );
+            if options.human_stdout && total >= 250 {
+                eprintln!(
+                    "gemini-decision-2 started: {total} blocks (concurrency={decision_concurrency})"
+                );
+            }
+        }
+        let mut next = 0usize;
+        let mut completed = 0usize;
+        let mut set = tokio::task::JoinSet::new();
+        let mut aborted_by_contract = false;
+        while next < total || !set.is_empty() {
+            check_review_cancel(&options)?;
+            while !aborted_by_contract && next < total && set.len() < decision_concurrency {
+                let (block_index, judge_context) = work[next].clone();
+                next += 1;
+                let dc_clone = std::sync::Arc::clone(dc);
+                let src = blocks[block_index].source.clone();
+                let tgt = blocks[block_index].target.clone();
+                set.spawn(async move {
+                    let res = dc_clone
+                        .evaluate_translation_pair(&src, &tgt, &judge_context)
+                        .await;
+                    (block_index, res)
+                });
+            }
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            let (block_index, res) =
+                joined.map_err(|e| anyhow::anyhow!("decision task failed: {e}"))?;
+            if let Err(ref err) = res {
+                if is_fatal_review_error(err) {
+                    set.abort_all();
+                    return Err(anyhow::anyhow!("{err}"));
+                }
+                if decision_contract_fallback_reason(err).is_some() {
+                    aborted_by_contract = true;
+                    set.abort_all();
+                }
+            }
+            decision_results[block_index] = Some(res);
+            completed += 1;
+            if completed.is_multiple_of(250) || completed == total {
+                tracing::info!(
+                    target: "bookforge::ru_qa",
+                    job_id = %job_id,
+                    done = completed,
+                    total,
+                    "gemini-decision-2 progress: {completed}/{total}"
+                );
+                if options.human_stdout && total >= 250 {
+                    eprintln!("gemini-decision-2 progress: {completed}/{total}");
+                }
+            }
+            if aborted_by_contract {
+                break;
+            }
+        }
+    }
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let mut issues_summary = Vec::new();
@@ -1407,19 +1513,13 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         }
 
         let style_card = build_style_card(&bible, &block.source, &block.target);
-        let judge_context = build_judge_context(&glossary_block, &style_card);
         let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
 
-        if let Some(dc) = decision_client
-            .as_ref()
-            .filter(|_| decision_fallback.is_none())
+        if let Some(res) = decision_results[block_index].take()
+            && decision_fallback.is_none()
             && has_src_tgt
         {
-            check_review_cancel(&options)?;
-            match dc
-                .evaluate_translation_pair(&block.source, &block.target, &judge_context)
-                .await
-            {
+            match res {
                 Ok(drep) if drep.has_issue(options.min_risk, options.min_style) => {
                     let summary = drep.summary();
                     issues_summary.push(format!("gemini-decision-2: {summary}"));
@@ -3604,5 +3704,15 @@ mod review_job_tests {
             style_card: String::new(),
         };
         assert!(flagged_block_priority(&complex) > flagged_block_priority(&plain));
+    }
+
+    #[test]
+    fn decision_concurrency_env_defaults_and_clamps() {
+        assert_eq!(parse_decision_concurrency(None), 4);
+        assert_eq!(parse_decision_concurrency(Some("")), 4);
+        assert_eq!(parse_decision_concurrency(Some("abc")), 4);
+        assert_eq!(parse_decision_concurrency(Some("0")), 1);
+        assert_eq!(parse_decision_concurrency(Some("6")), 6);
+        assert_eq!(parse_decision_concurrency(Some("99")), 16);
     }
 }
