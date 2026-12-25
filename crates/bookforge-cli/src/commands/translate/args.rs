@@ -311,6 +311,11 @@ pub struct TranslateArgs {
     #[arg(long, default_value_t = false)]
     pub gemini_key_pool: bool,
 
+    /// Explicit HTTP(S) proxy URL for Gemini requests (`--provider gemini`
+    /// and the `gemini-decision-2` judge); overrides `BOOKFORGE_GEMINI_PROXY`.
+    #[arg(long)]
+    pub gemini_proxy: Option<String>,
+
     /// Russian full editorial preset (requires `--target ru`): enables
     /// `--auto-bible`, `--validate-output`, and runs one coherent editorial
     /// pipeline before EPUB publication: pure-Rust RU QA -> screener

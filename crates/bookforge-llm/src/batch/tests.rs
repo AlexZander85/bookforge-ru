@@ -5382,6 +5382,48 @@ fn ru_batch_prompt_injects_contract_and_explicit_genre() {
     }
 }
 
+#[test]
+fn f26_static_style_and_entities_stay_byte_identical_in_system_prefix() {
+    let batch = make_two_item_batch();
+    let mut config = test_run_config();
+    config.target_language = "Russian".to_string();
+    config.style = Some(crate::StyleRunConfig {
+        rendered_block: "=== Active style guide ===\nGenre: fiction.\nСТИЛЬ-МАРКЕР".to_string(),
+        fingerprint: "style-f26".to_string(),
+        genre: Some(crate::ru_prompts::BookGenre::Fiction),
+    });
+    config.entities = Some(crate::EntityRunConfig {
+        rendered_block: "=== Entity grammatical agreement ===\nМари — она (сказала)".to_string(),
+        fingerprint: "ent-f26".to_string(),
+    });
+    for compact in [false, true] {
+        config.compact_prompts = compact;
+        let first = render_batch_prompt(&batch, &config, &PromptLibrary::embedded(), "CTX-ONE", 0)
+            .expect("first prompt renders");
+        let second = render_batch_prompt(&batch, &config, &PromptLibrary::embedded(), "CTX-TWO", 0)
+            .expect("second prompt renders");
+        assert_eq!(
+            first.system, second.system,
+            "system prefix must stay byte-identical across batches"
+        );
+        assert!(
+            first.system.contains("СТИЛЬ-МАРКЕР"),
+            "style block missing from system: {}",
+            first.system
+        );
+        assert!(
+            first.system.contains("Мари — она (сказала)"),
+            "entity block missing from system: {}",
+            first.system
+        );
+        assert!(!first.system.contains("CTX-ONE"));
+        assert!(!first.user.contains("СТИЛЬ-МАРКЕР"));
+        assert!(!first.user.contains("Мари — она (сказала)"));
+        assert!(first.user.contains("CTX-ONE"));
+        assert!(second.user.contains("CTX-TWO"));
+    }
+}
+
 #[tokio::test]
 async fn ru_batch_repair_prompt_carries_contract() {
     struct RepairCaptureProvider {

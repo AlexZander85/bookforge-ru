@@ -19,16 +19,7 @@ Rules:
 - Use natural {{target_language}} typographic quotation marks consistently; escape any straight double quote inside a JSON string as \".
 - Do not include explanations, notes, Markdown, or alternatives.
 
-Return exactly:
-{"items":[{"id":"...","translation":"..."}]}
-
-## User
-
-Translate every item.
-
-Each input item may include `glossary`, `glossary_prose`, or `retry_guidance`;
-honor those constraints for that item. Retry guidance is operator feedback
-about a previous translation and applies only to that item.
+Static book context (identical for every batch of this book, so it sits in the cacheable system prefix):
 
 Active style guide (apply consistently to every item):
 
@@ -42,7 +33,18 @@ Entity grammatical agreement (use for gender, number, and case agreement across 
 {{entity_agreement_block}}
 ```
 
-Already-translated prior segments from the same chapter (use for pronoun, gender, transliteration, and voice consistency only — do not retranslate):
+Return exactly:
+{"items":[{"id":"...","translation":"..."}]}
+
+## User
+
+Translate every item.
+
+Each input item may include `glossary`, `glossary_prose`, or `retry_guidance`;
+honor those constraints for that item. Retry guidance is operator feedback
+about a previous translation and applies only to that item.
+
+Already-translated prior segments from the same chapter (use for pronoun, gender, transliteration, and voice consistency only - do not retranslate):
 
 ```txt
 {{context_translation_pairs}}

@@ -36,15 +36,7 @@ Before returning, verify internally that:
 2. Every marker tag name, count, and closing tag (`</m1>`) matches the input with valid nesting.
 3. The prose reads naturally in {{target_language}} with consistent names and grammar.
 
-Return exactly:
-{"items":[{"id":"...","translation":"..."}]}
-
-## User
-
-Translate every structured item cleanly into {{target_language}}, preserving all markers.
-
-Each input item may include `glossary`, `glossary_prose`, or `retry_guidance`;
-honor those constraints for that item. Retry guidance applies only to that item.
+Static book context (identical for every batch of this book, so it sits in the cacheable system prefix):
 
 Active style guide (apply consistently to every item):
 
@@ -58,7 +50,17 @@ Entity grammatical agreement (use for gender, number, and case agreement across 
 {{entity_agreement_block}}
 ```
 
-Already-translated prior segments from the same chapter (use for pronoun, gender, transliteration, and voice consistency only — do not retranslate):
+Return exactly:
+{"items":[{"id":"...","translation":"..."}]}
+
+## User
+
+Translate every structured item cleanly into {{target_language}}, preserving all markers.
+
+Each input item may include `glossary`, `glossary_prose`, or `retry_guidance`;
+honor those constraints for that item. Retry guidance applies only to that item.
+
+Already-translated prior segments from the same chapter (use for pronoun, gender, transliteration, and voice consistency only - do not retranslate):
 
 ```txt
 {{context_translation_pairs}}

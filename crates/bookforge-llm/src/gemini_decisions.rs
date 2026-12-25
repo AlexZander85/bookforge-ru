@@ -17,11 +17,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::LlmError;
-use crate::multi_key::{AcquireOutcome, KeyManagerV106, KeyPoolConfig, KeySecret};
+use crate::multi_key::{
+    AcquireOutcome, GEMINI_FREE_TIER_TPM_PER_KEY, KeyManagerV106, KeySecret,
+    estimate_request_tokens_pessimistic, gemini_free_tier_pool_config,
+};
 
 pub const DECISIONS_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 pub const DEFAULT_DECISION_MODEL: &str = "gemini-decision-2";
-pub const FREE_TIER_TPM_PER_KEY: u64 = 50_000;
+pub const FREE_TIER_TPM_PER_KEY: u64 = GEMINI_FREE_TIER_TPM_PER_KEY;
+
+/// Contract guard for `gemini-decision-2` (`D2`/`F35`): HTTP 404 on the
+/// Decisions endpoint or an invalid decision-response schema must trigger a
+/// warning + automatic fallback to `semantic_judge`, never fail `review-job`.
+pub fn decision_contract_fallback_reason(err: &LlmError) -> Option<&'static str> {
+    match err {
+        LlmError::InvalidResponse(msg) if msg.contains("decision response") => {
+            Some("invalid decision response schema")
+        }
+        LlmError::Provider(msg) if msg.contains("HTTP 404") => Some("HTTP 404 from decision API"),
+        LlmError::Http(err) if err.status().map(|s| s.as_u16()) == Some(404) => {
+            Some("HTTP 404 from decision API")
+        }
+        _ => None,
+    }
+}
 
 /// Resolve the proxy URL for Gemini requests without hardcoding personal addresses in git.
 pub fn resolve_gemini_proxy(explicit: Option<&str>) -> Option<String> {
@@ -102,13 +121,31 @@ pub struct TranslationDecisionReport {
 }
 
 impl TranslationDecisionReport {
+    /// One calibrated aggregate: `max` over the clamped probability axes plus
+    /// the clamped `style_score` axis. Any non-finite input fails closed.
     pub fn has_issue(&self, min_risk: f64, min_style: f64) -> bool {
-        self.needs_patch >= min_risk
-            || self.has_omission >= min_risk
-            || self.has_hallucination >= min_risk
-            || self.gender_error >= min_risk
-            || self.glossary_violation >= min_risk
-            || self.style_score < min_style
+        let clamps = [
+            self.has_omission,
+            self.has_hallucination,
+            self.gender_error,
+            self.glossary_violation,
+            self.needs_patch,
+        ];
+        if !min_risk.is_finite()
+            || !min_style.is_finite()
+            || !self.style_score.is_finite()
+            || clamps.iter().any(|value| !value.is_finite())
+        {
+            return true;
+        }
+        let risk = clamps
+            .into_iter()
+            .map(|value| value.clamp(0.0, 1.0))
+            .fold(0.0_f64, f64::max);
+        let style = self.style_score.clamp(0.0, 3.0);
+        let min_risk = min_risk.clamp(0.0, 1.0);
+        let min_style = min_style.clamp(0.0, 3.0);
+        risk >= min_risk || (min_style > 0.0 && style < min_style)
     }
 
     pub fn summary(&self) -> String {
@@ -130,6 +167,7 @@ pub struct GeminiDecisionClient {
     manager: KeyManagerV106,
     model: String,
     max_attempts: usize,
+    endpoint: String,
 }
 
 impl GeminiDecisionClient {
@@ -138,22 +176,36 @@ impl GeminiDecisionClient {
         model: impl Into<String>,
         explicit_proxy: Option<&str>,
     ) -> Result<Self, LlmError> {
-        let client = build_gemini_http_client(explicit_proxy, 30)?;
-        let cfg = KeyPoolConfig {
-            min_interval: Duration::from_millis(320), // 200 RPM per key
-            max_tokens_per_minute: Some(FREE_TIER_TPM_PER_KEY),
-            max_attempts_per_call: (keys.len() * 2).max(3),
-            ..Default::default()
-        };
-        let max_attempts = cfg.max_attempts_per_call;
+        let cfg = gemini_free_tier_pool_config(keys.len());
         let manager = KeyManagerV106::new(keys.len(), cfg);
+        Self::with_manager(keys, model, explicit_proxy, manager)
+    }
+
+    /// Build a decision client over a shared key manager (`F27`): translate,
+    /// review-job and decision calls then share one 50K TPM window per key.
+    pub fn with_manager(
+        keys: Vec<KeySecret>,
+        model: impl Into<String>,
+        explicit_proxy: Option<&str>,
+        manager: KeyManagerV106,
+    ) -> Result<Self, LlmError> {
+        let client = build_gemini_http_client(explicit_proxy, 30)?;
+        let max_attempts = manager.max_attempts_per_call();
         Ok(Self {
             client,
             keys,
             manager,
             model: model.into(),
             max_attempts,
+            endpoint: DECISIONS_ENDPOINT.to_string(),
         })
+    }
+
+    /// Test seam: override the Decisions endpoint (production stays on
+    /// [`DECISIONS_ENDPOINT`]).
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = endpoint.into();
+        self
     }
 
     pub fn model(&self) -> &str {
@@ -164,14 +216,18 @@ impl GeminiDecisionClient {
         self.keys.len()
     }
 
+    pub fn manager(&self) -> &KeyManagerV106 {
+        &self.manager
+    }
+
     pub async fn decide(
         &self,
         input_text: &str,
         questions: Value,
     ) -> Result<DecisionResponse, LlmError> {
-        // Rough conservative token estimate (UTF-8 chars / 3 + questions overhead)
-        let est_tokens = (input_text.chars().count() as u64 / 3)
-            .saturating_add(questions.to_string().chars().count() as u64 / 4)
+        let questions_text = questions.to_string();
+        let est_tokens = estimate_request_tokens_pessimistic(input_text)
+            .saturating_add(estimate_request_tokens_pessimistic(&questions_text))
             .max(120);
 
         let body = json!({
@@ -199,27 +255,54 @@ impl GeminiDecisionClient {
                         self.model
                     )));
                 }
+                AcquireOutcome::RequestExceedsTpmCap {
+                    estimated_tokens,
+                    cap,
+                } => {
+                    return Err(LlmError::RequestTooLarge(format!(
+                        "decision request estimate {estimated_tokens} tokens exceeds per-key TPM cap {cap}"
+                    )));
+                }
             };
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
             let resp = self
                 .client
-                .post(DECISIONS_ENDPOINT)
+                .post(&self.endpoint)
                 .header("x-goog-api-key", self.keys[key_idx].expose())
                 .json(&body)
                 .send()
                 .await;
             match resp {
                 Ok(r) if r.status().is_success() => {
-                    let parsed: DecisionResponse = r.json().await.map_err(LlmError::Http)?;
+                    let text = r.text().await.map_err(LlmError::Http)?;
+                    let parsed: DecisionResponse = serde_json::from_str(&text).map_err(|err| {
+                        LlmError::InvalidResponse(format!(
+                            "decision response schema invalid: {err}"
+                        ))
+                    })?;
+                    self.manager.report_token_usage(
+                        &self.model,
+                        key_idx,
+                        est_tokens,
+                        parsed.usage.total_input_tokens,
+                    );
                     self.manager.report_success(&self.model, key_idx);
                     return Ok(parsed);
                 }
                 Ok(r) => {
                     let status = r.status().as_u16();
+                    let retry_after = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
                     let text = r.text().await.unwrap_or_default();
-                    let err_msg = format!("HTTP {status}: {text}");
+                    let err_msg = match retry_after {
+                        Some(value) => format!("HTTP {status}: retry-after: {value} {text}"),
+                        None => format!("HTTP {status}: {text}"),
+                    };
                     let cls = self.manager.report_error(&self.model, key_idx, &err_msg);
                     last_err = err_msg;
                     if !cls.is_retryable && !cls.is_daily_quota {
@@ -285,21 +368,7 @@ impl GeminiDecisionClient {
             }
         });
         let resp = self.decide(&input, questions).await?;
-        let noul = |k: &str| resp.answers.get(k).and_then(|a| a.noul).unwrap_or(0.0);
-        let style_score = resp
-            .answers
-            .get("style_quality")
-            .and_then(|a| a.score)
-            .unwrap_or(3.0);
-        Ok(TranslationDecisionReport {
-            has_omission: noul("has_omission"),
-            has_hallucination: noul("has_hallucination"),
-            gender_error: noul("gender_error"),
-            glossary_violation: noul("glossary_violation"),
-            style_score,
-            needs_patch: noul("needs_patch"),
-            input_tokens: resp.usage.total_input_tokens,
-        })
+        parse_translation_decision(&resp)
     }
 
     /// Blind calibrated patch judge returning a true probability in `[0, 1]`.
@@ -332,13 +401,46 @@ impl GeminiDecisionClient {
             }
         });
         let resp = self.decide(&input, questions).await?;
-        let p = resp
-            .answers
-            .get("approve_patch")
-            .and_then(|a| a.noul)
-            .unwrap_or(0.0);
-        Ok((p >= 0.5, p))
+        parse_patch_judge(&resp)
     }
+}
+
+fn required_noul(resp: &DecisionResponse, key: &str) -> Result<f64, LlmError> {
+    match resp.answers.get(key).and_then(|answer| answer.noul) {
+        Some(value) if value.is_finite() => Ok(value),
+        _ => Err(LlmError::InvalidResponse(format!(
+            "decision response incomplete: missing finite `{key}` noul"
+        ))),
+    }
+}
+
+/// Fail-closed decision report parser: every calibrated axis must be present
+/// and finite; an empty/partial `answers` object is a schema error (`F30`).
+pub(crate) fn parse_translation_decision(
+    resp: &DecisionResponse,
+) -> Result<TranslationDecisionReport, LlmError> {
+    let style_score = match resp.answers.get("style_quality").and_then(|a| a.score) {
+        Some(value) if value.is_finite() => value,
+        _ => {
+            return Err(LlmError::InvalidResponse(
+                "decision response incomplete: missing finite `style_quality` score".to_string(),
+            ));
+        }
+    };
+    Ok(TranslationDecisionReport {
+        has_omission: required_noul(resp, "has_omission")?,
+        has_hallucination: required_noul(resp, "has_hallucination")?,
+        gender_error: required_noul(resp, "gender_error")?,
+        glossary_violation: required_noul(resp, "glossary_violation")?,
+        style_score,
+        needs_patch: required_noul(resp, "needs_patch")?,
+        input_tokens: resp.usage.total_input_tokens,
+    })
+}
+
+pub(crate) fn parse_patch_judge(resp: &DecisionResponse) -> Result<(bool, f64), LlmError> {
+    let p = required_noul(resp, "approve_patch")?;
+    Ok((p >= 0.5, p))
 }
 
 pub fn build_decision_input(src_en: &str, tgt_ru: &str, glossary_hint: &str) -> String {
@@ -369,6 +471,7 @@ pub fn build_patch_judge_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::multi_key::KeyPoolConfig;
 
     #[test]
     fn decision_and_patch_inputs_serialize_style_card_speech() {
@@ -418,5 +521,404 @@ mod tests {
         let parsed: DecisionResponse = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.usage.total_output_tokens, 0);
         assert!(parsed.answers["gender_error"].noul.unwrap() > 0.97);
+    }
+
+    fn decision_report(probabilities: [f64; 5], style_score: f64) -> TranslationDecisionReport {
+        TranslationDecisionReport {
+            has_omission: probabilities[0],
+            has_hallucination: probabilities[1],
+            gender_error: probabilities[2],
+            glossary_violation: probabilities[3],
+            style_score,
+            needs_patch: probabilities[4],
+            input_tokens: 0,
+        }
+    }
+
+    fn complete_answers_json() -> DecisionResponse {
+        serde_json::from_str(
+            r#"{
+                "answers": {
+                    "has_omission": {"type": "noul", "noul": 0.1},
+                    "has_hallucination": {"type": "noul", "noul": 0.1},
+                    "gender_error": {"type": "noul", "noul": 0.1},
+                    "glossary_violation": {"type": "noul", "noul": 0.1},
+                    "style_quality": {"type": "score", "score": 2.9},
+                    "needs_patch": {"type": "noul", "noul": 0.1}
+                },
+                "usage": {"total_input_tokens": 77, "total_output_tokens": 0}
+            }"#,
+        )
+        .expect("fixture valid")
+    }
+
+    #[test]
+    fn f31_has_issue_single_calibrated_aggregate_and_clamps() {
+        let all_half = decision_report([0.50; 5], 3.0);
+        assert!(
+            !all_half.has_issue(0.55, 2.2),
+            "5 axes x 0.50 must be false"
+        );
+
+        let one_axis = decision_report([0.56, 0.0, 0.0, 0.0, 0.0], 3.0);
+        assert!(one_axis.has_issue(0.55, 2.2), "one axis 0.56 >= 0.55");
+
+        let style_border = decision_report([0.0; 5], 2.2);
+        assert!(
+            !style_border.has_issue(0.55, 2.2),
+            "style 2.2 is not below 2.2"
+        );
+        assert!(decision_report([0.0; 5], 2.19).has_issue(0.55, 2.2));
+
+        // Clamp probabilities into [0, 1] and style into [0, 3].
+        assert!(!decision_report([-0.5; 5], 3.0).has_issue(0.55, 2.2));
+        assert!(decision_report([1.5, 0.0, 0.0, 0.0, 0.0], 3.0).has_issue(0.55, 2.2));
+        assert!(!decision_report([0.0; 5], 4.0).has_issue(0.55, 2.2));
+        assert!(decision_report([0.0; 5], -0.5).has_issue(0.55, 2.2));
+
+        // Fail-closed on NaN anywhere.
+        assert!(decision_report([f64::NAN, 0.0, 0.0, 0.0, 0.0], 3.0).has_issue(0.55, 2.2));
+        assert!(decision_report([0.0; 5], f64::NAN).has_issue(0.55, 2.2));
+        assert!(all_half.has_issue(f64::NAN, 2.2));
+        assert!(all_half.has_issue(0.55, f64::NAN));
+    }
+
+    #[test]
+    fn f30_empty_or_incomplete_decision_answers_fail_closed() {
+        let empty: DecisionResponse = serde_json::from_str(r#"{"answers":{}}"#).unwrap();
+        assert!(matches!(
+            parse_translation_decision(&empty),
+            Err(LlmError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            parse_patch_judge(&empty),
+            Err(LlmError::InvalidResponse(_))
+        ));
+
+        let mut partial = complete_answers_json();
+        partial.answers.remove("needs_patch");
+        assert!(parse_translation_decision(&partial).is_err());
+
+        let mut missing_value = complete_answers_json();
+        missing_value.answers.get_mut("gender_error").unwrap().noul = None;
+        assert!(parse_translation_decision(&missing_value).is_err());
+
+        let mut missing_style = complete_answers_json();
+        missing_style
+            .answers
+            .get_mut("style_quality")
+            .unwrap()
+            .score = None;
+        assert!(parse_translation_decision(&missing_style).is_err());
+
+        let parsed = parse_translation_decision(&complete_answers_json()).expect("complete ok");
+        assert_eq!(parsed.input_tokens, 77);
+        assert!(!parsed.has_issue(0.55, 2.2));
+    }
+
+    #[test]
+    fn f27_shared_manager_caps_three_keys_at_150k_tpm_and_second_client_sees_spend() {
+        assert_eq!(
+            crate::multi_key::gemini_free_tier_pool_config(3).max_tokens_per_minute,
+            Some(50_000)
+        );
+        let cfg = KeyPoolConfig {
+            min_interval: Duration::ZERO,
+            ..crate::multi_key::gemini_free_tier_pool_config(3)
+        };
+        let manager = KeyManagerV106::new(3, cfg);
+        let keys: Vec<KeySecret> = (0..3)
+            .map(|idx| KeySecret::new(idx, format!("GEMINI_API_KEY_{}", idx + 1), "dummy"))
+            .collect();
+        let decision =
+            GeminiDecisionClient::with_manager(keys, DEFAULT_DECISION_MODEL, None, manager.clone())
+                .expect("decision client");
+        let pool = crate::multi_key::MultiKeyProvider::new_shared(
+            DEFAULT_DECISION_MODEL,
+            Vec::<crate::MockProvider>::new(),
+            manager.clone(),
+        );
+        let t0 = std::time::Instant::now();
+        for _ in 0..9 {
+            match decision
+                .manager()
+                .acquire_with_tokens_at(DEFAULT_DECISION_MODEL, 16_000, t0)
+            {
+                AcquireOutcome::Ready { wait, .. } => assert_eq!(wait, Duration::ZERO),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let per_key: Vec<u64> = (0..3)
+            .map(|idx| {
+                decision
+                    .manager()
+                    .tokens_used_in_window(DEFAULT_DECISION_MODEL, idx, t0)
+            })
+            .collect();
+        assert!(per_key.iter().all(|used| *used <= 50_000), "{per_key:?}");
+        let total: u64 = per_key.iter().sum();
+        assert!(total <= 150_000, "{total}");
+        assert_eq!(total, 9 * 16_000);
+
+        // The second client (shared pool) observes the first client's usage.
+        match pool
+            .manager()
+            .acquire_with_tokens_at(DEFAULT_DECISION_MODEL, 16_000, t0)
+        {
+            AcquireOutcome::Ready { wait, .. } => {
+                assert!(wait >= Duration::from_secs(59), "{wait:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f33_actual_usage_updates_window_and_oversized_request_is_rejected() {
+        let manager = KeyManagerV106::new(
+            1,
+            KeyPoolConfig {
+                min_interval: Duration::ZERO,
+                max_tokens_per_minute: Some(50_000),
+                ..Default::default()
+            },
+        );
+        let t0 = std::time::Instant::now();
+        match manager.acquire_with_tokens_at(DEFAULT_DECISION_MODEL, 30_000, t0) {
+            AcquireOutcome::Ready { wait, .. } => assert_eq!(wait, Duration::ZERO),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            manager.tokens_used_in_window(DEFAULT_DECISION_MODEL, 0, t0),
+            30_000
+        );
+        manager.report_token_usage_at(DEFAULT_DECISION_MODEL, 0, 30_000, 60_000, t0);
+        assert_eq!(
+            manager.tokens_used_in_window(DEFAULT_DECISION_MODEL, 0, t0),
+            60_000
+        );
+        match manager.acquire_with_tokens_at(DEFAULT_DECISION_MODEL, 1_000, t0) {
+            AcquireOutcome::Ready { wait, .. } => {
+                assert!(wait >= Duration::from_secs(59), "{wait:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match manager.acquire_with_tokens_at(DEFAULT_DECISION_MODEL, 60_000, t0) {
+            AcquireOutcome::RequestExceedsTpmCap {
+                estimated_tokens,
+                cap,
+            } => {
+                assert_eq!(estimated_tokens, 60_000);
+                assert_eq!(cap, 50_000);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Pessimistic RU estimate is denser than ASCII.
+        let ru = "я".repeat(1_000);
+        let ascii = "a".repeat(1_000);
+        assert!(
+            crate::multi_key::estimate_request_tokens_pessimistic(&ru)
+                > crate::multi_key::estimate_request_tokens_pessimistic(&ascii)
+        );
+    }
+
+    struct LoopbackProxy {
+        port: u16,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackProxy {
+        fn start() -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests_bg = requests.clone();
+            let stop_bg = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let mut content_length = 0usize;
+                            let mut headers_end: Option<usize> = None;
+                            loop {
+                                if let Some(pos) = headers_end {
+                                    if buf.len() >= pos + 4 + content_length {
+                                        break;
+                                    }
+                                } else if let Some(pos) =
+                                    buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    headers_end = Some(pos);
+                                    let head = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in head.lines() {
+                                        if let Some((name, value)) = line.split_once(':')
+                                            && name.eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_length = value.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                    if buf.len() >= pos + 4 + content_length {
+                                        break;
+                                    }
+                                }
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                    Err(_) => break,
+                                }
+                            }
+                            let request_line = String::from_utf8_lossy(&buf)
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .to_string();
+                            requests_bg.lock().unwrap().push(request_line.clone());
+                            let body = if request_line.contains("/v1beta/decisions") {
+                                r#"{"answers":{"has_omission":{"type":"noul","noul":0.1},"has_hallucination":{"type":"noul","noul":0.1},"gender_error":{"type":"noul","noul":0.1},"glossary_violation":{"type":"noul","noul":0.1},"style_quality":{"type":"score","score":2.9},"needs_patch":{"type":"noul","noul":0.1}},"usage":{"total_input_tokens":60000,"total_output_tokens":0}}"#
+                            } else {
+                                r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":2}}"#
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for LoopbackProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn f36_explicit_gemini_proxy_routes_provider_and_decision_client() {
+        use crate::provider::{CompletionRequest, RequestMetadata, ResponseFormat};
+        use crate::{LlmProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+
+        let proxy = LoopbackProxy::start();
+        let proxy_url = proxy.url();
+
+        let cfg = OpenAiCompatibleConfig {
+            base_url: "http://generativelanguage.googleapis.com/v1beta".to_string(),
+            api_key_env: "GEMINI_API_KEY".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            timeout_seconds: 10,
+            provider_max_attempts: 1,
+            reasoning_mode: bookforge_core::ReasoningMode::Off,
+            retry_after_policy: bookforge_core::RetryAfterPolicy::None,
+            max_backoff_seconds: 1,
+            max_idle_per_host: 1,
+            json_mode: bookforge_core::JsonMode::PromptOnly,
+        };
+        let provider = OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+            cfg,
+            tokio_util::sync::CancellationToken::new(),
+            Some(&proxy_url),
+        )
+        .expect("provider builds")
+        .with_bearer_credential(Some("dummy-key".to_string()));
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.complete(CompletionRequest {
+                system: "system".to_string(),
+                user: "hello".to_string(),
+                response_format: ResponseFormat::Text,
+                temperature: 0.0,
+                max_output_tokens: Some(16),
+                metadata: RequestMetadata::default(),
+            }),
+        )
+        .await
+        .expect("provider request timed out")
+        .expect("provider request through proxy succeeds");
+        assert_eq!(response.content, "ok");
+
+        let client = GeminiDecisionClient::new(
+            vec![KeySecret::new(0, "GEMINI_API_KEY", "dummy-key")],
+            DEFAULT_DECISION_MODEL,
+            Some(&proxy_url),
+        )
+        .expect("decision client")
+        .with_endpoint("http://generativelanguage.googleapis.com/v1beta/decisions");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.decide("EN: hello", serde_json::json!({})),
+        )
+        .await
+        .expect("decision request timed out")
+        .expect("decision request through proxy succeeds");
+        // F33: the provider-reported usage (60K) was written back into the
+        // shared limiter window rather than keeping the small estimate.
+        assert!(
+            client.manager().tokens_used_in_window(
+                DEFAULT_DECISION_MODEL,
+                0,
+                std::time::Instant::now()
+            ) >= 60_000
+        );
+
+        // F33: an oversized decision request is rejected before any wire send.
+        let oversized = "я".repeat(130_000);
+        let error = client
+            .decide(&oversized, serde_json::json!({}))
+            .await
+            .expect_err("oversized request must not be sent");
+        assert!(matches!(error, LlmError::RequestTooLarge(_)), "{error:?}");
+
+        let requests = proxy.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.contains("generativelanguage.googleapis.com")
+                    && line.contains(":generateContent")),
+            "{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.contains("/v1beta/decisions")),
+            "{requests:?}"
+        );
     }
 }

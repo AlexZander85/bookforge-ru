@@ -129,10 +129,11 @@ flowchart TD
   - `typography.rs`: диалоги `— `, пробелы вокруг ` — `, удаление `[СБОЙ:...]` и висячих дублей, невидимый Unicode, прямые кавычки, `...` → `…`.
 - **Слой 2 — `gemini-decision-2` (`POST /v1beta/decisions`, 0 output tokens):**
   - 1 запрос на пару EN/RU (вход считается 1 раз): `has_omission`, `has_hallucination`, `gender_error`, `glossary_violation`, `style_quality (0..3)`, `needs_patch`.
-  - **Узкое горлышко Free Tier:** `50 000 TPM` на ключ (`KeyManagerV106` держит скользящее 60-секундное окно на каждую пару `(model, key_idx)`). На 3 ключах = `150 000 TPM` / `30 000 RPD`.
+  - **Узкое горлышко Free Tier:** `50 000 TPM` на ключ (`KeyManagerV106` держит скользящее 60-секундное окно на каждую пару `(model, key_idx)`). На 3 ключах = `150 000 TPM` / `30 000 RPD`. Один shared `Arc<KeyManagerV106>` (`KeyManagerV106` клонируется как Arc) обслуживает translate + review-job + decision-судью; фактический `usage.total_input_tokens` возвращается в окно после ответа, а запрос больше per-key TPM-cap отвергается до отправки.
+  - 429 различается по маркеру окна: `per day`/`daily`/`rpd` → дневной cooldown, иначе короткий `RateLimited` по `Retry-After` или JSON `retryDelay`; при 404 или невалидной схеме ответа — warning и автоматический fallback на `semantic_judge` без падения `review-job`.
 - **Слой 3 — `patch_judge` + `semantic_judge`:**
   - Генеративная модель предлагает **только минимальные патчи** (`bad_ru` → `fixed_ru`, обязательная уникальность подстроки).
-  - При `--decision-judge` каждый патч одобряется **калиброванной вероятностью `gemini-decision-2`** (`p >= min_confidence`); при отсутствии `--decision-judge` — слепым LLM-судьёй (`fail-closed` на битом JSON).
+  - При `--decision-judge` каждый патч одобряется **калиброванной вероятностью `gemini-decision-2`** (`p >= min_confidence`); при отсутствии `--decision-judge` — слепым LLM-судьёй (`fail-closed` на битом JSON). `has_issue` — один калиброванный агрегат `max` по clamp-осям (`min_risk`, `min_style` настраиваются в `ru-qa review-job`; NaN → fail-closed).
 
 ---
 
@@ -162,7 +163,9 @@ flowchart TD
 | `HTTPS_PROXY` / `HTTP_PROXY` | Системный прокси (учитывается `reqwest` автоматически) |
 | `BOOKFORGE_DEFAULT_GEMINI_PROXY` | **Build-time** переменная (`option_env!`): зашивает дефолтный прокси в локальный `bookforge.exe` без хардкода в исходниках Git |
 
-Приоритет выбора прокси для Gemini: `--gemini-proxy` → `BOOKFORGE_GEMINI_PROXY` → `BOOKFORGE_DEFAULT_GEMINI_PROXY` → системные `HTTPS_PROXY`/`HTTP_PROXY`.
+Приоритет выбора прокси для Gemini: `--gemini-proxy` (доступен в `translate` и `ru-qa review-job`) → `BOOKFORGE_GEMINI_PROXY` → `BOOKFORGE_DEFAULT_GEMINI_PROXY` → системные `HTTPS_PROXY`/`HTTP_PROXY`. Явный `--gemini-proxy` пробрасывается и в `OpenAiCompatibleProvider` (Gemini dialect), и в `GeminiDecisionClient`.
+
+Пул ключей Gemini: один shared `KeyManagerV106` (`max_tokens_per_minute = Some(50_000)` на ключ) переиспользуется между translate, review-job и `gemini-decision-2`; в `ru-qa review-job --decision-judge` доступны пороги `--min-confidence` (0..1), `--min-risk` (0..1) и `--min-style` (0..3) с отказом на `NaN` и выходом за диапазон.
 
 > **Важно:** В исходном коде и GitHub-репозитории нет ни одного API-ключа или личного адреса прокси.
 

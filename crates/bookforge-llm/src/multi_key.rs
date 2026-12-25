@@ -125,15 +125,43 @@ fn dedupe_keys(raw: Vec<(String, String)>) -> Vec<KeySecret> {
     out
 }
 
+/// Explicit day-window markers that distinguish a daily RPD quota ban from a
+/// transient per-minute RPM/TPM 429. Without one of these, a 429 is treated as
+/// a short `RateLimited` cooldown instead of a 6-hour ban (F28).
+fn has_explicit_day_marker(low: &str) -> bool {
+    [
+        "per day",
+        "per-day",
+        "per_day",
+        "perday",
+        "daily",
+        "rpd",
+        "quota per day",
+        "requests per day",
+        "tokens per day",
+    ]
+    .iter()
+    .any(|marker| low.contains(marker))
+}
+
 pub fn is_daily_quota_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
-    (low.contains("quota")
-        && (low.contains("exceed") || low.contains("exhaust") || low.contains("limit")))
+    let quotaish = low.contains("quota")
         || low.contains("resource_exhausted")
         || low.contains("free_tier")
-        || low.contains("perday")
-        || low.contains("daily limit")
-        || (low.contains("per day") && low.contains("quota"))
+        || low.contains("exhaust")
+        || low.contains("limit");
+    quotaish && (has_explicit_day_marker(&low) || low.contains("daily limit"))
+}
+
+/// Pessimistic input-token estimate used before a response arrives (RU/JSON
+/// text tokenizes denser than 4 chars/token). Reconciled with the provider's
+/// reported usage afterwards (`F33`).
+pub fn estimate_request_tokens_pessimistic(text: &str) -> u64 {
+    let chars = text.chars().count() as u64;
+    let ascii = text.chars().filter(char::is_ascii).count() as u64;
+    let non_ascii = chars.saturating_sub(ascii);
+    (ascii / 3 + non_ascii / 2 + 1).max(1)
 }
 
 pub fn is_transient_error(msg: &str) -> bool {
@@ -359,6 +387,20 @@ impl Default for KeyPoolConfig {
     }
 }
 
+/// Official free-tier Gemini limit per key (`50K TPM`, `200 RPM`).
+pub const GEMINI_FREE_TIER_TPM_PER_KEY: u64 = 50_000;
+
+/// Shared key-pool configuration for free-tier Gemini keys: 50K TPM sliding
+/// window per key, 320 ms spacing (~200 RPM) and bounded rotation attempts.
+pub fn gemini_free_tier_pool_config(total_keys: usize) -> KeyPoolConfig {
+    KeyPoolConfig {
+        min_interval: Duration::from_millis(320),
+        max_tokens_per_minute: Some(GEMINI_FREE_TIER_TPM_PER_KEY),
+        max_attempts_per_call: (total_keys * 2).max(3),
+        ..Default::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyPoolSnapshot {
     pub key_index: usize,
@@ -373,10 +415,24 @@ pub struct KeyPoolSnapshot {
 
 #[derive(Debug)]
 pub enum AcquireOutcome {
-    Ready { key_idx: usize, wait: Duration },
-    AllCoolingDown { shortest_wait: Duration },
-    AllExhausted { model: String, total_keys: usize },
+    Ready {
+        key_idx: usize,
+        wait: Duration,
+    },
+    AllCoolingDown {
+        shortest_wait: Duration,
+    },
+    AllExhausted {
+        model: String,
+        total_keys: usize,
+    },
     CircuitOpen,
+    /// A single request can never fit inside one key's per-minute token cap,
+    /// so it is rejected before any wire send instead of looping forever.
+    RequestExceedsTpmCap {
+        estimated_tokens: u64,
+        cap: u64,
+    },
 }
 
 struct PoolInner {
@@ -391,6 +447,12 @@ struct PoolInner {
 #[derive(Clone)]
 pub struct KeyManagerV106 {
     inner: Arc<Mutex<PoolInner>>,
+}
+
+impl std::fmt::Debug for KeyManagerV106 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyManagerV106").finish_non_exhaustive()
+    }
 }
 
 impl KeyManagerV106 {
@@ -439,6 +501,14 @@ impl KeyManagerV106 {
         let total = g.total_keys;
         let min_interval = g.config.min_interval;
         let tpm_cap = g.config.max_tokens_per_minute;
+        if let Some(cap) = tpm_cap
+            && estimated_tokens > cap
+        {
+            return AcquireOutcome::RequestExceedsTpmCap {
+                estimated_tokens,
+                cap,
+            };
+        }
         let window_len = Duration::from_secs(60);
         let start = g.cursor % total;
 
@@ -502,7 +572,7 @@ impl KeyManagerV106 {
             if let Some(st) = g.states.get_mut(&(model.to_string(), key_idx)) {
                 let ts = now + wait;
                 st.last_used = Some(ts);
-                if estimated_tokens > 0 {
+                if estimated_tokens > 0 && tpm_cap.is_some() {
                     st.token_window.push_back((ts, estimated_tokens));
                 }
             }
@@ -583,6 +653,73 @@ impl KeyManagerV106 {
         classified
     }
 
+    pub fn max_attempts_per_call(&self) -> usize {
+        let g = self.inner.lock().expect("key pool lock");
+        g.config.max_attempts_per_call.max(1)
+    }
+
+    /// Reconciles a previously reserved pessimistic estimate with the
+    /// provider-reported actual input tokens for that same request (`F33`).
+    pub fn report_token_usage(
+        &self,
+        model: &str,
+        key_idx: usize,
+        estimated_tokens: u64,
+        actual_tokens: u64,
+    ) {
+        self.report_token_usage_at(
+            model,
+            key_idx,
+            estimated_tokens,
+            actual_tokens,
+            Instant::now(),
+        );
+    }
+
+    pub fn report_token_usage_at(
+        &self,
+        model: &str,
+        key_idx: usize,
+        estimated_tokens: u64,
+        actual_tokens: u64,
+        now: Instant,
+    ) {
+        if actual_tokens == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().expect("key pool lock");
+        let Some(st) = g.states.get_mut(&(model.to_string(), key_idx)) else {
+            return;
+        };
+        if let Some(entry) = st
+            .token_window
+            .iter_mut()
+            .rev()
+            .find(|(_, tokens)| *tokens == estimated_tokens)
+        {
+            entry.1 = actual_tokens;
+        } else {
+            st.token_window.push_back((now, actual_tokens));
+        }
+    }
+
+    /// Tokens currently counted inside the sliding 60-second window for the
+    /// given `(model, key_idx)` (prunes expired entries).
+    pub fn tokens_used_in_window(&self, model: &str, key_idx: usize, now: Instant) -> u64 {
+        let mut g = self.inner.lock().expect("key pool lock");
+        let Some(st) = g.states.get_mut(&(model.to_string(), key_idx)) else {
+            return 0;
+        };
+        while st
+            .token_window
+            .front()
+            .is_some_and(|(ts, _)| now.duration_since(*ts) >= Duration::from_secs(60))
+        {
+            st.token_window.pop_front();
+        }
+        st.token_window.iter().map(|(_, tokens)| *tokens).sum()
+    }
+
     pub fn snapshot(&self, model: &str) -> Vec<KeyPoolSnapshot> {
         let now = Instant::now();
         let g = self.inner.lock().expect("key pool lock");
@@ -639,6 +776,22 @@ impl<P: LlmProvider> MultiKeyProvider<P> {
         }
     }
 
+    /// Build a rotator over an already-created shared key manager so translate,
+    /// review-job and `gemini-decision-2` spend one 50K TPM window per key (F27).
+    pub fn new_shared(
+        model: impl Into<String>,
+        providers: Vec<P>,
+        manager: KeyManagerV106,
+    ) -> Self {
+        let max_attempts = manager.max_attempts_per_call();
+        Self {
+            model: model.into(),
+            providers: Arc::new(providers),
+            manager,
+            max_attempts,
+        }
+    }
+
     pub fn map_providers<F>(self, f: F) -> Self
     where
         P: Clone,
@@ -667,9 +820,14 @@ impl<P: LlmProvider> LlmProvider for MultiKeyProvider<P> {
         &self,
         request: CompletionRequest,
     ) -> std::result::Result<CompletionResponse, LlmError> {
+        let estimated_tokens = estimate_request_tokens_pessimistic(&request.system)
+            .saturating_add(estimate_request_tokens_pessimistic(&request.user));
         let mut last_err = String::new();
         for _ in 0..self.max_attempts {
-            let (key_idx, wait) = match self.manager.acquire(&self.model) {
+            let (key_idx, wait) = match self
+                .manager
+                .acquire_with_tokens(&self.model, estimated_tokens)
+            {
                 AcquireOutcome::Ready { key_idx, wait } => (key_idx, wait),
                 AcquireOutcome::AllCoolingDown { shortest_wait } => {
                     let capped = shortest_wait.min(Duration::from_secs(60));
@@ -687,13 +845,31 @@ impl<P: LlmProvider> LlmProvider for MultiKeyProvider<P> {
                         self.model
                     )));
                 }
+                AcquireOutcome::RequestExceedsTpmCap {
+                    estimated_tokens,
+                    cap,
+                } => {
+                    return Err(LlmError::RequestTooLarge(format!(
+                        "provider request estimate {estimated_tokens} tokens exceeds per-key TPM cap {cap}"
+                    )));
+                }
             };
 
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
-            match self.providers[key_idx].complete(request.clone()).await {
+            // F29: each rotation attempt makes strictly one wire send; inner
+            // provider retries are disabled so the outer rotation owns retries.
+            let mut inner_request = request.clone();
+            inner_request.metadata.provider_max_attempts = Some(1);
+            match self.providers[key_idx].complete(inner_request).await {
                 Ok(resp) => {
+                    self.manager.report_token_usage(
+                        &self.model,
+                        key_idx,
+                        estimated_tokens,
+                        resp.input_tokens.unwrap_or(0),
+                    );
                     self.manager.report_success(&self.model, key_idx);
                     return Ok(resp);
                 }
@@ -768,7 +944,7 @@ mod tests {
         mgr.report_error_at(
             "gemini-3.5-flash-lite",
             0,
-            "429 free_tier quota exceeded",
+            "429 free_tier quota exceeded per day",
             t0,
         );
 
@@ -777,7 +953,12 @@ mod tests {
             other => panic!("expected Ready key 1, got {other:?}"),
         };
         assert_eq!(k1, 1);
-        mgr.report_error_at("gemini-3.5-flash-lite", 1, "429 resource_exhausted", t0);
+        mgr.report_error_at(
+            "gemini-3.5-flash-lite",
+            1,
+            "429 resource_exhausted per day",
+            t0,
+        );
 
         assert!(matches!(
             mgr.acquire_at("gemini-3.5-flash-lite", t0),
@@ -791,5 +972,155 @@ mod tests {
         let dbg = format!("{ks:?}");
         assert!(!dbg.contains("SUPER_SECRET"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn f28_per_minute_429_uses_retry_after_not_daily_ban() {
+        let mgr = KeyManagerV106::new(
+            1,
+            KeyPoolConfig {
+                min_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let model = "gemini-decision-2";
+        let t0 = Instant::now();
+        assert!(matches!(
+            mgr.acquire_at(model, t0),
+            AcquireOutcome::Ready { .. }
+        ));
+        let msg = "HTTP 429: retry-after: 12 {\"error\":{\"message\":\"Quota exceeded for quota metric 'Generate Content API requests per minute'\"}}";
+        let cls = mgr.report_error_at(model, 0, msg, t0);
+        assert_eq!(cls.class, KeyErrorClass::RateLimited);
+        assert!(!cls.is_daily_quota);
+        assert_eq!(cls.retry_after_secs, Some(12.0));
+        let snap = mgr.snapshot(model);
+        assert!(!snap[0].daily_exhausted);
+
+        match mgr.acquire_at(model, t0 + Duration::from_secs(11)) {
+            AcquireOutcome::AllCoolingDown { shortest_wait } => {
+                assert!(
+                    shortest_wait <= Duration::from_secs(1) && shortest_wait > Duration::ZERO,
+                    "{shortest_wait:?}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            mgr.acquire_at(model, t0 + Duration::from_secs(13)),
+            AcquireOutcome::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn f28_retry_delay_json_and_per_day_daily_cooldown() {
+        let mgr = KeyManagerV106::new(
+            1,
+            KeyPoolConfig {
+                min_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let model = "gemini-decision-2";
+        let t0 = Instant::now();
+        assert!(matches!(
+            mgr.acquire_at(model, t0),
+            AcquireOutcome::Ready { .. }
+        ));
+        let retry_delay = "HTTP 429: {\"error\":{\"details\":[{\"retryDelay\":\"42s\"}]}}";
+        let cls = mgr.report_error_at(model, 0, retry_delay, t0);
+        assert_eq!(cls.class, KeyErrorClass::RateLimited);
+        assert_eq!(cls.retry_after_secs, Some(42.0));
+
+        assert!(matches!(
+            mgr.acquire_at(model, t0 + Duration::from_secs(100)),
+            AcquireOutcome::Ready { .. }
+        ));
+        let day_msg = "HTTP 429: {\"error\":{\"message\":\"Quota exceeded for quota metric 'requests per day'\"}}";
+        let day = mgr.report_error_at(model, 0, day_msg, t0);
+        assert_eq!(day.class, KeyErrorClass::QuotaExhausted);
+        assert!(day.is_daily_quota);
+        assert!(mgr.snapshot(model)[0].daily_exhausted);
+        assert!(matches!(
+            mgr.acquire_at(model, t0 + Duration::from_secs(600)),
+            AcquireOutcome::AllExhausted { .. }
+        ));
+    }
+
+    #[test]
+    fn f29_multi_key_provider_does_not_nest_provider_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RetryingProvider {
+            wire_calls: Arc<AtomicUsize>,
+            config_attempts: usize,
+        }
+        impl LlmProvider for RetryingProvider {
+            async fn complete(
+                &self,
+                request: CompletionRequest,
+            ) -> std::result::Result<CompletionResponse, LlmError> {
+                let attempts = request
+                    .metadata
+                    .provider_max_attempts
+                    .unwrap_or(self.config_attempts)
+                    .max(1);
+                for _ in 0..attempts {
+                    self.wire_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(LlmError::Provider(
+                    "HTTP 429 rate limit exceeded retry-after: 0".to_string(),
+                ))
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    supports_json_response_format: true,
+                    supports_usage_tokens: true,
+                }
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let wire_calls = Arc::new(AtomicUsize::new(0));
+            let providers = vec![
+                RetryingProvider {
+                    wire_calls: wire_calls.clone(),
+                    config_attempts: 4,
+                },
+                RetryingProvider {
+                    wire_calls: wire_calls.clone(),
+                    config_attempts: 4,
+                },
+            ];
+            let pool = MultiKeyProvider::new(
+                "gemini-3.5-flash-lite",
+                providers,
+                KeyPoolConfig {
+                    min_interval: Duration::ZERO,
+                    default_429_cooldown: Duration::from_millis(1),
+                    max_attempts_per_call: 3,
+                    ..Default::default()
+                },
+            );
+            let request = CompletionRequest {
+                system: "system".to_string(),
+                user: "hello".to_string(),
+                response_format: crate::ResponseFormat::Text,
+                temperature: 0.2,
+                max_output_tokens: Some(64),
+                metadata: crate::RequestMetadata::default(),
+            };
+            let result = pool.complete(request).await;
+            assert!(result.is_err());
+            let calls = wire_calls.load(Ordering::SeqCst);
+            assert!(
+                calls <= 3,
+                "inner attempts nested: {calls} wire calls for max_attempts=3"
+            );
+        });
     }
 }

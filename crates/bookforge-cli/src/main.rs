@@ -169,7 +169,7 @@ async fn main() {
         // to print for `async fn main() -> anyhow::Result<()>`.
         Err(err) => {
             eprintln!("Error: {err:?}");
-            exit_code::resolve(true)
+            exit_code::resolve_error(&format!("{err:#}"))
         }
     });
 }
@@ -712,6 +712,26 @@ mod tests {
     /// UI-13: tri-state bool flags accept the bare form (flag alone = true)
     /// and an explicit value (`=false` / ` false`) — the same syntax
     /// `reconfigure` uses, instead of translate-only "value required".
+    #[test]
+    fn f36_translate_accepts_explicit_gemini_proxy_flag() {
+        let cli = Cli::try_parse_from([
+            "bookforge",
+            "translate",
+            "book.epub",
+            "--target",
+            "ru",
+            "--gemini-proxy",
+            "http://127.0.0.1:8080",
+        ])
+        .expect("translate must accept --gemini-proxy");
+        match cli.command {
+            Some(Command::Translate(args)) => {
+                assert_eq!(args.gemini_proxy.as_deref(), Some("http://127.0.0.1:8080"));
+            }
+            _ => panic!("expected translate command"),
+        }
+    }
+
     #[test]
     fn tri_state_flags_accept_bare_and_explicit_forms() {
         let bare = Cli::parse_from([

@@ -6,12 +6,13 @@ use bookforge_core::ir::Block;
 use bookforge_core::providers::provider_defaults;
 use bookforge_epub::read_epub;
 use bookforge_llm::{
-    CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyPoolConfig, LlmProvider,
+    CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyManagerV106, LlmProvider,
     MockMode, MockProvider, MultiKeyProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
     RequestMetadata, ResponseFormat, SemanticVerdict, apply_verified_patches_with_verdicts,
     build_judge_patch_prompt_with_context, build_propose_patches_prompt,
-    discover_gemini_keys_from_env, is_russian_target, judge_pair_semantic, parse_judge_verdict,
-    parse_patches, resolve_gemini_proxy,
+    decision_contract_fallback_reason, discover_gemini_keys_from_env, gemini_free_tier_pool_config,
+    is_russian_target, judge_pair_semantic, parse_judge_verdict, parse_patches,
+    resolve_gemini_proxy,
 };
 use bookforge_ru_qa::{
     LegacyBible, MasterGlossary, MorphEngine, RuSyntaxChecker, Severity, audit_pair,
@@ -117,11 +118,39 @@ pub enum RuQaAction {
         model: Option<String>,
         #[arg(long, default_value_t = false)]
         gemini_key_pool: bool,
-        #[arg(long, default_value_t = 0.65)]
+        #[arg(long, default_value_t = 0.65, value_parser = parse_unit_interval, allow_hyphen_values = true)]
         min_confidence: f64,
+        /// Risk-axis threshold for the calibrated `has_issue` aggregate (0.0..=1.0).
+        #[arg(long, default_value_t = 0.55, value_parser = parse_unit_interval, allow_hyphen_values = true)]
+        min_risk: f64,
+        /// Style-axis threshold on the 0..3 quality score.
+        #[arg(long, default_value_t = 2.2, value_parser = parse_style_threshold, allow_hyphen_values = true)]
+        min_style: f64,
     },
     /// Inspect discovered free-tier Gemini keys and Token Harbor env status (never prints secrets).
     KeysStatus,
+}
+
+fn parse_unit_interval(raw: &str) -> std::result::Result<f64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("expected a number in [0.0, 1.0], got '{raw}'"))?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(format!("expected a number in [0.0, 1.0], got '{raw}'"));
+    }
+    Ok(value)
+}
+
+fn parse_style_threshold(raw: &str) -> std::result::Result<f64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("expected a number in [0.0, 3.0], got '{raw}'"))?;
+    if !value.is_finite() || !(0.0..=3.0).contains(&value) {
+        return Err(format!("expected a number in [0.0, 3.0], got '{raw}'"));
+    }
+    Ok(value)
 }
 
 fn block_text(block: &Block) -> String {
@@ -247,6 +276,8 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             model,
             gemini_key_pool,
             min_confidence,
+            min_risk,
+            min_style,
         } => {
             run_review_job(
                 &job_id,
@@ -261,6 +292,8 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
                 model.as_deref(),
                 gemini_key_pool,
                 min_confidence,
+                min_risk,
+                min_style,
             )
             .await
         }
@@ -624,10 +657,16 @@ pub(crate) struct ReviewJobOptions<'a> {
     pub do_decision: bool,
     pub gemini_proxy: Option<&'a str>,
     pub min_confidence: f64,
+    pub min_risk: f64,
+    pub min_style: f64,
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
     pub human_stdout: bool,
     /// Test seam: bypass real env key discovery without mutating process env.
     pub gemini_keys_override: Option<Vec<bookforge_llm::KeySecret>>,
+    /// Shared 50K TPM key manager (`F27`) when the caller already runs a pool.
+    pub key_manager: Option<KeyManagerV106>,
+    /// Test seam for the `gemini-decision-2` endpoint.
+    pub decision_endpoint_override: Option<&'a str>,
 }
 
 struct ReviewBlock {
@@ -918,6 +957,44 @@ fn is_fatal_review_error(err: &bookforge_llm::LlmError) -> bool {
             .contains("interrupted by user")
 }
 
+async fn judge_patch_with_provider<P: LlmProvider>(
+    provider: &P,
+    block: &ReviewBlock,
+    patch: &bookforge_llm::EditorialPatch,
+    judge_context: &str,
+) -> Result<bookforge_llm::JudgeVerdict> {
+    let jp = build_judge_patch_prompt_with_context(
+        &block.source,
+        Some(&block.target),
+        patch,
+        judge_context,
+    );
+    let jreq = CompletionRequest {
+        system: "Return strict JSON verdict only.".to_string(),
+        user: jp,
+        response_format: ResponseFormat::Json,
+        temperature: 0.0,
+        max_output_tokens: Some(256),
+        metadata: RequestMetadata {
+            prompt_template: Some("patch_judge".to_string()),
+            segment_id: Some(block.segment_id.clone()),
+            segment_ids: vec![block.segment_id.clone()],
+            block_ids: vec![block.block_id.clone()],
+            phase: Some(bookforge_llm::AttemptPhase::Qa),
+            ..RequestMetadata::default()
+        },
+    };
+    match provider.complete(jreq).await {
+        Ok(jr) => Ok(parse_judge_verdict(&jr.content)),
+        Err(err) if is_fatal_review_error(&err) => Err(err.into()),
+        Err(_) => Ok(bookforge_llm::JudgeVerdict {
+            approved: false,
+            reason: "judge_error".into(),
+            confidence: 0.0,
+        }),
+    }
+}
+
 fn check_review_cancel(options: &ReviewJobOptions<'_>) -> Result<()> {
     if options
         .cancel_token
@@ -985,30 +1062,32 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
         .gemini_keys_override
         .clone()
         .unwrap_or_else(discover_gemini_keys_from_env);
-    let (decision_client, decision_status) = if options.do_decision {
+    let (decision_client, mut decision_status) = if options.do_decision {
         if keys.is_empty() {
             (None, "skipped (no Gemini key)".to_string())
         } else {
-            (
-                Some(GeminiDecisionClient::new(
+            let client = match options.key_manager.clone() {
+                Some(manager) => GeminiDecisionClient::with_manager(
                     keys,
                     DEFAULT_DECISION_MODEL,
                     options.gemini_proxy,
-                )?),
-                "ran".to_string(),
-            )
+                    manager,
+                )?,
+                None => {
+                    GeminiDecisionClient::new(keys, DEFAULT_DECISION_MODEL, options.gemini_proxy)?
+                }
+            };
+            let client = match options.decision_endpoint_override {
+                Some(endpoint) => client.with_endpoint(endpoint),
+                None => client,
+            };
+            (Some(client), "ran".to_string())
         }
     } else {
         (None, "disabled".to_string())
     };
-    let semantic_active = options.do_semantic && decision_client.is_none();
-    let semantic_status = if !options.do_semantic {
-        "disabled".to_string()
-    } else if semantic_active {
-        "ran".to_string()
-    } else {
-        "skipped (decision active)".to_string()
-    };
+    let mut decision_fallback: Option<&'static str> = None;
+    let mut semantic_ran = false;
     let patch_status = if options.do_patch {
         "ran".to_string()
     } else {
@@ -1083,42 +1162,65 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
         let judge_context = build_judge_context(&glossary_block, &style_card);
         let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
 
-        if let Some(dc) = decision_client.as_ref() {
-            if has_src_tgt {
-                check_review_cancel(&options)?;
-                match dc
-                    .evaluate_translation_pair(&block.source, &block.target, &judge_context)
-                    .await
-                {
-                    Ok(drep) if drep.has_issue(0.55, 2.2) => {
-                        let summary = drep.summary();
-                        issues_summary.push(format!("gemini-decision-2: {summary}"));
-                        let sev = if drep.style_score < 1.5
-                            || drep.has_omission >= 0.75
-                            || drep.gender_error >= 0.75
-                        {
-                            "high"
-                        } else {
-                            "medium"
-                        };
-                        findings.push(ReviewFinding {
-                            segment_id: block.segment_id.clone(),
-                            block_id: block.block_id.clone(),
-                            kind: "decision_review".to_string(),
-                            severity: sev.to_string(),
-                            message: format!("gemini-decision-2 calibrated flag: {summary}"),
-                            snippet: String::new(),
-                            suggested_translation: None,
-                            reviewer_model: DEFAULT_DECISION_MODEL.to_string(),
-                        });
+        if let Some(dc) = decision_client
+            .as_ref()
+            .filter(|_| decision_fallback.is_none())
+            && has_src_tgt
+        {
+            check_review_cancel(&options)?;
+            match dc
+                .evaluate_translation_pair(&block.source, &block.target, &judge_context)
+                .await
+            {
+                Ok(drep) if drep.has_issue(options.min_risk, options.min_style) => {
+                    let summary = drep.summary();
+                    issues_summary.push(format!("gemini-decision-2: {summary}"));
+                    let sev = if drep.style_score < 1.5
+                        || drep.has_omission >= 0.75
+                        || drep.gender_error >= 0.75
+                    {
+                        "high"
+                    } else {
+                        "medium"
+                    };
+                    findings.push(ReviewFinding {
+                        segment_id: block.segment_id.clone(),
+                        block_id: block.block_id.clone(),
+                        kind: "decision_review".to_string(),
+                        severity: sev.to_string(),
+                        message: format!("gemini-decision-2 calibrated flag: {summary}"),
+                        snippet: String::new(),
+                        suggested_translation: None,
+                        reviewer_model: DEFAULT_DECISION_MODEL.to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+                Err(err) => {
+                    if let Some(reason) = decision_contract_fallback_reason(&err) {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            reason,
+                            error = %err,
+                            "gemini-decision-2 unavailable; falling back to semantic_judge"
+                        );
+                        decision_fallback = Some(reason);
+                    } else {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            error = %err,
+                            "gemini-decision-2 call failed"
+                        );
                     }
-                    Ok(_) => {}
-                    Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
-                    Err(_) => {}
                 }
             }
-        } else if semantic_active && has_src_tgt {
+        }
+        let run_semantic = options.do_semantic
+            && has_src_tgt
+            && (decision_client.is_none() || decision_fallback.is_some());
+        if run_semantic {
             check_review_cancel(&options)?;
+            semantic_ran = true;
             match judge_pair_semantic(provider, &morph, &block.source, &block.target).await {
                 Ok(SemanticVerdict::No) => {
                     let message = "Count-guided semantic judge answered 'no'".to_string();
@@ -1172,7 +1274,10 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
                             HashMap::new();
                         for p in &patches {
                             check_review_cancel(&options)?;
-                            let verdict = if let Some(dc) = decision_client.as_ref() {
+                            let verdict = if let Some(dc) = decision_client
+                                .as_ref()
+                                .filter(|_| decision_fallback.is_none())
+                            {
                                 match dc
                                     .judge_patch_calibrated_with_context(
                                         &block.source,
@@ -1191,45 +1296,36 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
                                     Err(err) if is_fatal_review_error(&err) => {
                                         return Err(err.into());
                                     }
-                                    Err(_) => bookforge_llm::JudgeVerdict {
-                                        approved: false,
-                                        reason: "decision_error".into(),
-                                        confidence: 0.0,
-                                    },
+                                    Err(err) => {
+                                        if let Some(reason) =
+                                            decision_contract_fallback_reason(&err)
+                                        {
+                                            tracing::warn!(
+                                                job_id = %job_id,
+                                                reason,
+                                                error = %err,
+                                                "gemini-decision-2 patch judge unavailable; falling back to patch_judge"
+                                            );
+                                            decision_fallback = Some(reason);
+                                            judge_patch_with_provider(
+                                                provider,
+                                                block,
+                                                p,
+                                                &judge_context,
+                                            )
+                                            .await?
+                                        } else {
+                                            bookforge_llm::JudgeVerdict {
+                                                approved: false,
+                                                reason: "decision_error".into(),
+                                                confidence: 0.0,
+                                            }
+                                        }
+                                    }
                                 }
                             } else {
-                                let jp = build_judge_patch_prompt_with_context(
-                                    &block.source,
-                                    Some(&block.target),
-                                    p,
-                                    &judge_context,
-                                );
-                                let jreq = CompletionRequest {
-                                    system: "Return strict JSON verdict only.".to_string(),
-                                    user: jp,
-                                    response_format: ResponseFormat::Json,
-                                    temperature: 0.0,
-                                    max_output_tokens: Some(256),
-                                    metadata: RequestMetadata {
-                                        prompt_template: Some("patch_judge".to_string()),
-                                        segment_id: Some(block.segment_id.clone()),
-                                        segment_ids: vec![block.segment_id.clone()],
-                                        block_ids: vec![block.block_id.clone()],
-                                        phase: Some(bookforge_llm::AttemptPhase::Qa),
-                                        ..RequestMetadata::default()
-                                    },
-                                };
-                                match provider.complete(jreq).await {
-                                    Ok(jr) => parse_judge_verdict(&jr.content),
-                                    Err(err) if is_fatal_review_error(&err) => {
-                                        return Err(err.into());
-                                    }
-                                    Err(_) => bookforge_llm::JudgeVerdict {
-                                        approved: false,
-                                        reason: "judge_error".into(),
-                                        confidence: 0.0,
-                                    },
-                                }
+                                judge_patch_with_provider(provider, block, p, &judge_context)
+                                    .await?
                             };
                             verdicts.insert((p.bad_ru.clone(), p.fixed_ru.clone()), verdict);
                         }
@@ -1286,6 +1382,16 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
         })
         .collect();
     let saved = store.replace_editorial_findings_in_namespace(job_id, "editorial_ruqa", &inputs)?;
+    if let Some(reason) = decision_fallback {
+        decision_status = format!("fallback to semantic_judge ({reason})");
+    }
+    let semantic_status = if !options.do_semantic {
+        "disabled".to_string()
+    } else if semantic_ran || decision_client.is_none() {
+        "ran".to_string()
+    } else {
+        "skipped (decision active)".to_string()
+    };
     let report = ReviewJobReport {
         blocks_audited: blocks.len(),
         findings_saved: saved,
@@ -1331,6 +1437,8 @@ pub(crate) async fn run_review_job(
     model_override: Option<&str>,
     gemini_key_pool: bool,
     min_confidence: f64,
+    min_risk: f64,
+    min_style: f64,
 ) -> Result<()> {
     let store = open_store(db)?;
     let job = store
@@ -1350,9 +1458,13 @@ pub(crate) async fn run_review_job(
         do_decision,
         gemini_proxy,
         min_confidence,
+        min_risk,
+        min_style,
         cancel_token: None,
         human_stdout: true,
         gemini_keys_override: None,
+        key_manager: None,
+        decision_endpoint_override: None,
     };
     if !(do_semantic || do_patch) {
         let dummy = MockProvider::new(MockMode::Identity, "Russian");
@@ -1385,17 +1497,28 @@ pub(crate) async fn run_review_job(
         if keys.is_empty() {
             anyhow::bail!("--gemini-key-pool set but no GEMINI_API_KEY* env vars found");
         }
+        let manager = KeyManagerV106::new(keys.len(), gemini_free_tier_pool_config(keys.len()));
         let mut ps = Vec::with_capacity(keys.len());
         for k in &keys {
             ps.push(
-                OpenAiCompatibleProvider::new(cfg.clone())?
-                    .with_bearer_credential(Some(k.expose().to_string())),
+                OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+                    cfg.clone(),
+                    tokio_util::sync::CancellationToken::new(),
+                    gemini_proxy,
+                )?
+                .with_bearer_credential(Some(k.expose().to_string())),
             );
         }
-        let pool = MultiKeyProvider::new(cfg.model.clone(), ps, KeyPoolConfig::default());
+        let pool = MultiKeyProvider::new_shared(cfg.model.clone(), ps, manager.clone());
+        let mut options = options;
+        options.key_manager = Some(manager);
         run_review_job_with_provider(&store, job_id, &pool, &label, options).await?;
     } else {
-        let prov = OpenAiCompatibleProvider::new(cfg)?;
+        let prov = OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+            cfg,
+            tokio_util::sync::CancellationToken::new(),
+            gemini_proxy,
+        )?;
         run_review_job_with_provider(&store, job_id, &prov, &label, options).await?;
     }
     Ok(())
@@ -1976,9 +2099,13 @@ mod review_job_tests {
             do_decision: false,
             gemini_proxy: None,
             min_confidence: 0.65,
+            min_risk: 0.55,
+            min_style: 2.2,
             cancel_token: None,
             human_stdout: false,
             gemini_keys_override: Some(Vec::new()),
+            key_manager: None,
+            decision_endpoint_override: None,
         }
     }
 
@@ -2404,6 +2531,8 @@ mod review_job_tests {
                 None,
                 false,
                 0.65,
+                0.55,
+                2.2,
             ))
             .expect_err("non-Russian job must be rejected");
         let message = error.to_string();
@@ -2412,5 +2541,190 @@ mod review_job_tests {
             "{message}"
         );
         assert!(message.contains("French"), "{message}");
+    }
+
+    #[test]
+    fn f32_min_confidence_and_thresholds_reject_invalid_values() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            action: RuQaAction,
+        }
+
+        for bad in ["1.5", "-0.1", "nan", "inf"] {
+            let err =
+                Wrapper::try_parse_from(["prog", "review-job", "job1", "--min-confidence", bad])
+                    .expect_err("must reject invalid --min-confidence");
+            assert_ne!(err.exit_code(), 0, "{bad}");
+        }
+        assert!(
+            Wrapper::try_parse_from(["prog", "review-job", "job1", "--min-risk", "1.5"]).is_err()
+        );
+        assert!(
+            Wrapper::try_parse_from(["prog", "review-job", "job1", "--min-style", "3.5"]).is_err()
+        );
+        let parsed = Wrapper::try_parse_from([
+            "prog",
+            "review-job",
+            "job1",
+            "--min-confidence",
+            "0.5",
+            "--min-risk",
+            "0.6",
+            "--min-style",
+            "2.0",
+        ])
+        .expect("valid thresholds parse");
+        match parsed.action {
+            RuQaAction::ReviewJob {
+                min_confidence,
+                min_risk,
+                min_style,
+                ..
+            } => {
+                assert_eq!(min_confidence, 0.5);
+                assert_eq!(min_risk, 0.6);
+                assert_eq!(min_style, 2.0);
+            }
+            _ => panic!("expected review-job"),
+        }
+    }
+
+    struct DecisionStub {
+        port: u16,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DecisionStub {
+        fn start(status: &'static str, body: &'static str) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().expect("addr").port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_bg = hits.clone();
+            let stop_bg = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut buf = [0u8; 4096];
+                            let _ = stream.read(&mut buf);
+                            hits_bg.fetch_add(1, Ordering::SeqCst);
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn endpoint(&self) -> String {
+            format!("http://127.0.0.1:{}/v1beta/decisions", self.port)
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for DecisionStub {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn f35_decision_404_or_invalid_schema_falls_back_to_semantic_judge() {
+        let cases = [
+            (
+                "404 Not Found",
+                r#"{"error":{"code":404,"message":"not found"}}"#,
+                "HTTP 404",
+            ),
+            (
+                "200 OK",
+                r#"{"answers":{}}"#,
+                "invalid decision response schema",
+            ),
+        ];
+        for (status, body, needle) in cases {
+            let stub = DecisionStub::start(status, body);
+            let endpoint = stub.endpoint();
+            let (fixture, store) = setup_job(
+                "Russian",
+                None,
+                &["Vashti said hello.", "Vashti said goodbye."],
+                &["Вашти сказала привет.", "Вашти сказала пока."],
+            );
+            let provider = ScriptedReviewProvider::new("yes");
+            let mut opts = options();
+            opts.do_patch = false;
+            opts.do_semantic = true;
+            opts.do_decision = true;
+            opts.gemini_keys_override = Some(vec![bookforge_llm::KeySecret::new(
+                0,
+                "GEMINI_API_KEY_TEST",
+                "dummy-key",
+            )]);
+            opts.decision_endpoint_override = Some(&endpoint);
+            let outcome = run_review_job_with_provider(
+                &store,
+                &fixture.job_id,
+                &provider,
+                "scripted/test",
+                opts,
+            )
+            .await
+            .expect("review-job must survive decision contract failure");
+            assert!(
+                outcome
+                    .report
+                    .decision_status
+                    .starts_with("fallback to semantic_judge"),
+                "{}",
+                outcome.report.decision_status
+            );
+            assert!(
+                outcome.report.decision_status.contains(needle),
+                "{}",
+                outcome.report.decision_status
+            );
+            assert_eq!(outcome.report.semantic_status, "ran");
+            assert_eq!(stub.hits(), 1, "decision API called once before fallback");
+            let requests = provider.requests.lock().expect("requests mutex").clone();
+            let semantic_calls = requests
+                .iter()
+                .filter(|request| request.system.contains("compare an English passage"))
+                .count();
+            assert_eq!(semantic_calls, 2, "semantic judge covers every block");
+        }
     }
 }

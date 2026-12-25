@@ -17,11 +17,14 @@ Rules:
 Return exactly:
 {"items":[{"id":"...","runs":[{"id":"...","text":"..."}]}]}
 
+Static book context (cacheable system prefix):
+Style: {{style_guide_block}}
+Entities: {{entity_agreement_block}}
+
 ## User
 
 Translate every item.
-Honor item `glossary`/`glossary_prose`/`retry_guidance` constraints. Style: {{style_guide_block}}
-Entities: {{entity_agreement_block}}
+Honor item `glossary`/`glossary_prose`/`retry_guidance` constraints.
 Prior context (consistency only; do not include in output): {{context_translation_pairs}}
 Extra: {{prompt_extra}}
 {{items_json}}

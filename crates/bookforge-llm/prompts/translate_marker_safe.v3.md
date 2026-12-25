@@ -14,6 +14,20 @@ Translation craft:
 - Use natural {{target_language}} typographic quotation marks consistently rather than raw ASCII double quotes.
 - When an inline footnote or reference marker interrupts a clause, keep the surrounding sentence grammatical without duplicating words before and after the interruption.
 
+Static book context (identical for every segment of this book, so it sits in the cacheable system prefix):
+
+Active style guide (apply consistently throughout):
+
+```txt
+{{style_guide_block}}
+```
+
+Entity grammatical agreement (use for gender, number, and case agreement):
+
+```txt
+{{entity_agreement_block}}
+```
+
 Marker preservation:
 
 Structural markers represent EPUB inline formatting, links, footnotes, emphasis, anchors, or spans. They are not prose, and every marker in the input must appear unchanged in tag name and count in your output or the EPUB will be rejected.
@@ -80,22 +94,10 @@ Context after this segment:
 {{context_after}}
 ```
 
-Already-translated prior segments (use for pronoun, gender, transliteration, and voice consistency only — do not retranslate):
+Already-translated prior segments (use for pronoun, gender, transliteration, and voice consistency only - do not retranslate):
 
 ```txt
 {{context_translation_pairs}}
-```
-
-Active style guide (apply consistently throughout):
-
-```txt
-{{style_guide_block}}
-```
-
-Entity grammatical agreement (use for gender, number, and case agreement):
-
-```txt
-{{entity_agreement_block}}
 ```
 
 Glossary and fixed terminology:

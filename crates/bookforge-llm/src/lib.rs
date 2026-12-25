@@ -44,7 +44,7 @@ pub use editorial_review::{
 pub use gemini_decisions::{
     DECISIONS_ENDPOINT, DEFAULT_DECISION_MODEL, DecisionAnswer, DecisionResponse, DecisionUsage,
     FREE_TIER_TPM_PER_KEY, GeminiDecisionClient, TranslationDecisionReport,
-    build_gemini_http_client, resolve_gemini_proxy,
+    build_gemini_http_client, decision_contract_fallback_reason, resolve_gemini_proxy,
 };
 pub use glossary_proposal::{
     GLOSSARY_PROPOSAL_PROMPT_NAME, GLOSSARY_PROPOSAL_PROMPT_VERSION, GlossaryProposal,
@@ -52,10 +52,10 @@ pub use glossary_proposal::{
     propose_glossary_renderings,
 };
 pub use multi_key::{
-    AcquireOutcome, CircuitState, ClassifiedError, DiscoveredKeyMeta, KeyErrorClass,
-    KeyManagerV106, KeyPoolConfig, KeyPoolSnapshot, KeySecret, MultiKeyProvider,
-    classify_key_error, discover_gemini_keys_from_env, is_daily_quota_error,
-    parse_retry_after_seconds,
+    AcquireOutcome, CircuitState, ClassifiedError, DiscoveredKeyMeta, GEMINI_FREE_TIER_TPM_PER_KEY,
+    KeyErrorClass, KeyManagerV106, KeyPoolConfig, KeyPoolSnapshot, KeySecret, MultiKeyProvider,
+    classify_key_error, discover_gemini_keys_from_env, estimate_request_tokens_pessimistic,
+    gemini_free_tier_pool_config, is_daily_quota_error, parse_retry_after_seconds,
 };
 pub use patch_judge::{
     EditorialPatch, JudgeVerdict, PatchApplyResult, PatchOutcome, PatchStatus,

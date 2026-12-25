@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::Instant;
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use bookforge_core::{RetryAfterPolicy, marker::is_marker_token};
 
@@ -1129,6 +1129,20 @@ fn estimate_tokens(text: &str) -> u64 {
 }
 
 fn cached_input_tokens(raw: &Value) -> Option<u64> {
+    // DeepSeek reports the official cache fields directly on `usage`.
+    if let Some(hit) = raw
+        .pointer("/usage/prompt_cache_hit_tokens")
+        .and_then(Value::as_u64)
+    {
+        return Some(hit);
+    }
+    if let (Some(prompt), Some(miss)) = (
+        raw.pointer("/usage/prompt_tokens").and_then(Value::as_u64),
+        raw.pointer("/usage/prompt_cache_miss_tokens")
+            .and_then(Value::as_u64),
+    ) {
+        return Some(prompt.saturating_sub(miss));
+    }
     raw.pointer("/usage/prompt_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
         .or_else(|| {
@@ -1143,7 +1157,14 @@ fn cached_input_tokens(raw: &Value) -> Option<u64> {
             raw.pointer("/usage/cache_read_input_tokens")
                 .and_then(Value::as_u64)
         })
-        .or(Some(0))
+}
+
+/// Prompt-cache hit ratio for one provider response (`None` when the provider
+/// did not report cache usage or input tokens).
+pub(crate) fn prompt_cache_hit_ratio(input: Option<u64>, cached: Option<u64>) -> Option<f64> {
+    let input = input.filter(|tokens| *tokens > 0)?;
+    let cached = cached?;
+    Some(cached as f64 / input as f64)
 }
 
 fn reasoning_tokens(raw: &Value) -> Option<u64> {
@@ -1279,6 +1300,16 @@ impl OpenAiCompatibleProvider {
         config: OpenAiCompatibleConfig,
         cancel_token: CancellationToken,
     ) -> Result<Self> {
+        Self::new_with_cancel_and_proxy(config, cancel_token, None)
+    }
+
+    /// Same as [`Self::new_with_cancel`] but honors an explicit `--gemini-proxy`
+    /// URL for `WireDialect::Gemini` requests (precedence over env/build-time).
+    pub fn new_with_cancel_and_proxy(
+        config: OpenAiCompatibleConfig,
+        cancel_token: CancellationToken,
+        gemini_proxy: Option<&str>,
+    ) -> Result<Self> {
         // Names alone are not the whole story (see `model_ships_with_thinking`):
         // a request that explicitly disables thinking never spends its output
         // budget on hidden chain-of-thought, so it needs neither the x3
@@ -1300,7 +1331,7 @@ impl OpenAiCompatibleProvider {
             .pool_max_idle_per_host(config.max_idle_per_host)
             .tcp_keepalive(Duration::from_secs(60));
         if dialect == crate::provider_dialects::WireDialect::Gemini
-            && let Some(proxy_url) = crate::gemini_decisions::resolve_gemini_proxy(None)
+            && let Some(proxy_url) = crate::gemini_decisions::resolve_gemini_proxy(gemini_proxy)
         {
             let proxy = reqwest::Proxy::all(&proxy_url)
                 .map_err(|e| LlmError::Provider(format!("invalid Gemini proxy URL: {e}")))?;
@@ -1853,6 +1884,18 @@ impl LlmProvider for OpenAiCompatibleProvider {
                                 )
                             }
                         };
+
+                        if let Some(ratio) =
+                            prompt_cache_hit_ratio(input_tokens, input_cached_tokens)
+                        {
+                            debug!(
+                                model = %self.config.model,
+                                input_tokens = input_tokens.unwrap_or(0),
+                                prompt_cache_hit_tokens = input_cached_tokens.unwrap_or(0),
+                                cache_hit_ratio = ratio,
+                                "provider: prompt cache hit ratio"
+                            );
+                        }
 
                         // A reasoning model can spend its entire output budget before emitting
                         // any text. Keep that a length-finished response, with its usage, so
@@ -2584,6 +2627,54 @@ mod tests {
         assert_eq!(estimate_tokens("矛盾是普遍存在的"), 8);
         assert_eq!(estimate_tokens("The quick brown fox."), 5);
         assert_eq!(estimate_tokens(""), 1);
+    }
+
+    #[test]
+    fn f25_deepseek_prompt_cache_hit_tokens_maps_to_cached_and_absent_is_none() {
+        let raw = json!({
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 900,
+                "prompt_cache_miss_tokens": 100,
+                "completion_tokens": 10,
+                "total_tokens": 1010
+            }
+        });
+        assert_eq!(cached_input_tokens(&raw), Some(900));
+
+        let cost = bookforge_core::providers::estimate_cost_usd_with_cached(
+            "tokenharbor",
+            "deepseek-v4.1-flash-1214",
+            1000,
+            900,
+            0,
+        )
+        .expect("tokenharbor pricing is bundled");
+        // 100 uncached * $0.15/1M + 900 cached * $0.003/1M
+        let expected = 100.0 * 0.15 / 1_000_000.0 + 900.0 * 0.003 / 1_000_000.0;
+        assert!((cost - expected).abs() < 1e-12, "{cost} vs {expected}");
+
+        let without_cache = json!({
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 10}
+        });
+        assert_eq!(cached_input_tokens(&without_cache), None);
+
+        let miss_only = json!({
+            "usage": {"prompt_tokens": 1000, "prompt_cache_miss_tokens": 250}
+        });
+        assert_eq!(cached_input_tokens(&miss_only), Some(750));
+
+        let present_zero = json!({"usage": {"prompt_cache_hit_tokens": 0}});
+        assert_eq!(cached_input_tokens(&present_zero), Some(0));
+    }
+
+    #[test]
+    fn f26_prompt_cache_hit_ratio_is_reported_only_with_usage() {
+        assert_eq!(prompt_cache_hit_ratio(Some(1000), Some(900)), Some(0.9));
+        assert_eq!(prompt_cache_hit_ratio(Some(0), Some(0)), None);
+        assert_eq!(prompt_cache_hit_ratio(None, Some(5)), None);
+        assert_eq!(prompt_cache_hit_ratio(Some(1000), None), None);
     }
 
     fn offline_provider(base_url: &str, model: &str) -> OpenAiCompatibleProvider {

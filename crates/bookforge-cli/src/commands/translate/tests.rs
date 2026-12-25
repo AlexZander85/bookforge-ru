@@ -1419,6 +1419,7 @@ fn translate_args_with_preset(
         progress_jsonl: None,
         provider_preset,
         gemini_key_pool: false,
+        gemini_proxy: None,
         ru_full: false,
     }
 }

@@ -234,6 +234,7 @@ pub(super) async fn run_mock_translation_with_store(
             batch_max_output_tokens: settings.provider.batch_max_output_tokens,
             compact_prompts: settings.compact_prompts,
             cancel_token: cancel_token.clone(),
+            gemini_manager: None,
         },
         progress,
         store,
@@ -301,9 +302,10 @@ pub(super) async fn run_openai_compatible_translation_with_store(
         }
         let mut pool_providers = Vec::with_capacity(keys.len());
         for ks in &keys {
-            let p = OpenAiCompatibleProvider::new_with_cancel(
+            let p = OpenAiCompatibleProvider::new_with_cancel_and_proxy(
                 provider_config.clone(),
                 cancel_token.clone(),
+                cli_args.gemini_proxy.as_deref(),
             )?
             .with_bearer_credential(Some(ks.expose().to_string()));
             pool_providers.push(p);
@@ -314,10 +316,14 @@ pub(super) async fn run_openai_compatible_translation_with_store(
             model = %model,
             "using opt-in Gemini multi-key rotator pool"
         );
-        let pool_provider = bookforge_llm::MultiKeyProvider::new(
+        let shared_manager = bookforge_llm::KeyManagerV106::new(
+            keys.len(),
+            bookforge_llm::gemini_free_tier_pool_config(keys.len()),
+        );
+        let pool_provider = bookforge_llm::MultiKeyProvider::new_shared(
             model.clone(),
             pool_providers,
-            bookforge_llm::KeyPoolConfig::default(),
+            shared_manager.clone(),
         );
         progress.emit(bookforge_core::ProgressEvent::RuntimeConfigResolved {
             profile: format!("{:?}", settings.profile),
@@ -367,6 +373,7 @@ pub(super) async fn run_openai_compatible_translation_with_store(
                 batch_max_output_tokens: settings.provider.batch_max_output_tokens,
                 compact_prompts: settings.compact_prompts,
                 cancel_token: cancel_token.clone(),
+                gemini_manager: Some(shared_manager),
             },
             progress,
             store,
@@ -374,8 +381,11 @@ pub(super) async fn run_openai_compatible_translation_with_store(
         .await;
     }
 
-    let provider =
-        OpenAiCompatibleProvider::new_with_cancel(provider_config.clone(), cancel_token.clone())?;
+    let provider = OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+        provider_config.clone(),
+        cancel_token.clone(),
+        cli_args.gemini_proxy.as_deref(),
+    )?;
     let model = provider.model().to_string();
     progress.emit(bookforge_core::ProgressEvent::RuntimeConfigResolved {
         profile: format!("{:?}", settings.profile),
@@ -426,6 +436,7 @@ pub(super) async fn run_openai_compatible_translation_with_store(
             batch_max_output_tokens: settings.provider.batch_max_output_tokens,
             compact_prompts: settings.compact_prompts,
             cancel_token: cancel_token.clone(),
+            gemini_manager: None,
         },
         progress,
         store,
@@ -444,6 +455,7 @@ struct ProviderRun<P> {
     batch_max_output_tokens: Option<u32>,
     compact_prompts: bool,
     cancel_token: tokio_util::sync::CancellationToken,
+    gemini_manager: Option<bookforge_llm::KeyManagerV106>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,6 +473,7 @@ async fn run_translation_with_store<P>(
 where
     P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
 {
+    let shared_gemini_manager = provider_run.gemini_manager.clone();
     let started = std::time::Instant::now();
     progress.emit(bookforge_core::ProgressEvent::StageStarted {
         stage: "read_epub".to_string(),
@@ -796,6 +809,7 @@ where
         &job_runtime_settings,
         telemetry.as_ref(),
         &glossary_rules,
+        shared_gemini_manager.as_ref(),
     )
     .await
     .inspect_err(|error| {

@@ -27,6 +27,7 @@ pub(super) async fn finish_translation_pipeline<P>(
         String,
         Vec<bookforge_core::glossary::GlossarySelectionRule>,
     >,
+    gemini_manager: Option<&bookforge_llm::KeyManagerV106>,
 ) -> Result<()>
 where
     P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
@@ -199,6 +200,7 @@ where
             store,
             job,
             run_config,
+            gemini_manager,
         )
         .await
         {
@@ -326,6 +328,7 @@ pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
     store: &JobStore,
     job: &JobRecord,
     run_config: &TranslationRunConfig,
+    gemini_manager: Option<&bookforge_llm::KeyManagerV106>,
 ) -> Result<crate::commands::ru_qa::ReviewJobReport> {
     let options = crate::commands::ru_qa::ReviewJobOptions {
         bible_path: None,
@@ -333,11 +336,15 @@ pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
         do_semantic: true,
         do_patch: true,
         do_decision: run_config.provider != "mock",
-        gemini_proxy: None,
+        gemini_proxy: cli_args.gemini_proxy.as_deref(),
         min_confidence: 0.65,
+        min_risk: 0.55,
+        min_style: 2.2,
         cancel_token: Some(cancel_token.clone()),
         human_stdout: false,
         gemini_keys_override: None,
+        key_manager: gemini_manager.cloned(),
+        decision_endpoint_override: None,
     };
     let label = format!("{}/{}", run_config.provider, run_config.model);
     let outcome = crate::commands::ru_qa::run_review_job_with_provider(

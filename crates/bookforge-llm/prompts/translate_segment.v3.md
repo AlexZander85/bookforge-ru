@@ -10,6 +10,20 @@ Write fluent, idiomatic {{target_language}} that preserves meaning, tone, regist
 
 Use one consistent form for personal names, places, and periodical titles across the book: follow the active style guide, glossary, and Book Bible; where none is given, use the target language's standard practical transcription and case declension (for Russian, per D. I. Ermolovich), and honor every `do_not_translate` entry. For Russian, write names in Cyrillic transcription, never leaving them in Latin source spelling unless `do_not_translate` requires it. Use natural {{target_language}} typographic quotation marks consistently rather than raw ASCII double quotes.
 
+Static book context (identical for every segment of this book, so it sits in the cacheable system prefix):
+
+Active style guide (apply consistently throughout):
+
+```txt
+{{style_guide_block}}
+```
+
+Entity grammatical agreement (use for gender, number, and case agreement):
+
+```txt
+{{entity_agreement_block}}
+```
+
 Hard rules:
 
 1. Return only valid JSON.
@@ -63,22 +77,10 @@ Context after this segment:
 {{context_after}}
 ```
 
-Already-translated prior segments (use for pronoun, gender, transliteration, and voice consistency only — do not retranslate):
+Already-translated prior segments (use for pronoun, gender, transliteration, and voice consistency only - do not retranslate):
 
 ```txt
 {{context_translation_pairs}}
-```
-
-Active style guide (apply consistently throughout):
-
-```txt
-{{style_guide_block}}
-```
-
-Entity grammatical agreement (use for gender, number, and case agreement):
-
-```txt
-{{entity_agreement_block}}
 ```
 
 Glossary and fixed terminology:

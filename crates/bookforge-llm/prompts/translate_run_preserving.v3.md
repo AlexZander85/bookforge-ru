@@ -20,6 +20,20 @@ Hard rules:
 10. Read the runs of a block together so the joined prose reads naturally in {{target_language}}.
 11. If a run is a URL, filename, code token, equation, citation key, or internal reference, copy it exactly.
 
+Static book context (identical for every segment of this book, so it sits in the cacheable system prefix):
+
+Active style guide (apply consistently throughout):
+
+```txt
+{{style_guide_block}}
+```
+
+Entity grammatical agreement (use for gender, number, and case agreement):
+
+```txt
+{{entity_agreement_block}}
+```
+
 The output must match this JSON shape exactly:
 
 ```json
@@ -67,22 +81,10 @@ Context after this segment:
 {{context_after}}
 ```
 
-Already-translated prior segments (use for pronoun, gender, transliteration, and voice consistency only — do not retranslate):
+Already-translated prior segments (use for pronoun, gender, transliteration, and voice consistency only - do not retranslate):
 
 ```txt
 {{context_translation_pairs}}
-```
-
-Active style guide (apply consistently throughout):
-
-```txt
-{{style_guide_block}}
-```
-
-Entity grammatical agreement (use for gender, number, and case agreement):
-
-```txt
-{{entity_agreement_block}}
 ```
 
 Glossary and fixed terminology:
