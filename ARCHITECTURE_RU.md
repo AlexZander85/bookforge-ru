@@ -13,7 +13,7 @@
 
 - **Ноль Python / spaCy / Natasha / pymorphy / Poppler / libpdfium / Docker в рантайме.**
 - **Один автономный бинарник (all-in-one):** `target\release\bookforge.exe` (**`97.81 МБ`**, Rust Edition 2024, сборка с `--features "embed-models,embed-glossary"`):
-  - **Вшиты внутрь (0 внешних файлов):** 4 локальные модели (`18.62 МБ`) + очищенный и сжатый мастер-глоссарий `master_glossary.tsv.gz` (`3.33 МБ`, `201 175` строк).
+  - **Вшиты внутрь (0 внешних файлов):** 4 локальные модели (`18.62 МБ`) + очищенный и сжатый мастер-глоссарий `master_glossary.tsv.gz` (`2.54 МБ`, `2662284` Б, `161163` строки).
   - Pure Rust стек: PDF `hayro 0.10` (`<b>`/`<i>`) + OCR `ocrs 0.14 / rten 0.28` + сжатие JPEG + NLP/BiLSTM.
 - **Два режима оплаты API:**
   1. **Платный одноключевой:** Token Harbor (`deepseek-v4.1-flash-1214`, `https://tokenharbor.ai/v1`).
@@ -31,7 +31,7 @@ d:\translator\bookforge-ru\
 │   ├── en-syntax.bin                    # 2.84 МБ (2 978 394 Б) — SergeyShk/enSyntax 0.1.0 (CC BY-SA 4.0)
 │   ├── text-detection.onnx              # 2.38 МБ (2 499 479 Б) — robertknight/ocrs (CC BY-SA 4.0)
 │   ├── text-recognition.onnx            # 9.26 МБ (9 713 177 Б) — robertknight/ocrs (CC BY-SA 4.0)
-│   └── master_glossary.tsv.gz           # 3.33 МБ (3 489 702 Б) — 201 175 чистых строк (из 23.94 МБ CSV)
+│   └── master_glossary.tsv.gz           # 2.54 МБ (2662284 Б) — 161163 чистых строки (из 23.94 МБ CSV)
 ├── docs/RU_MIGRATION_LEDGER.md          # Реестр сохранения 1-в-1 (Dropped == 0)
 └── crates/
     ├── bookforge-core/                  # IR (Book/Section/Block), маркеры <...>, провайдеры и цены
@@ -90,7 +90,7 @@ d:\translator\bookforge-ru\
 ```
 
 Связанные внешние активы вне этого репозитория (`d:\translator\new\`):
-- `d:\translator\new\glossary\ULTIMATE_GLOSSARY.csv` — исходный файл `23.94 МБ` (`315 766` строк EN→RU с тегами `::lit / ::sci / ::biz / ::pub / ::gen`). После поэлементной чистки `rumorph` + фильтров числительных/префиксов/`NOUN+NOUN` упакован в `models/master_glossary.tsv.gz` (**`3.33 МБ`**, **`201 175` строк**, `13.9%`): `biz=71 433`, `sci=68 104`, `pub=34 338`, `gen=34 142`, `lit=18 592`.
+- `d:\translator\new\glossary\ULTIMATE_GLOSSARY.csv` — исходный файл `23.94 МБ` (`315 766` строк EN→RU с тегами `::lit / ::sci / ::biz / ::pub / ::gen`). После поэлементной чистки `rumorph` + фильтров числительных/префиксов/`NOUN+NOUN`/3+ слов/лидирующих `! " # <` упакован в `models/master_glossary.tsv.gz` (**`2.54 МБ`**, **`2662284` Б**, **`161163` строки**, `10.6%`): `biz=54 730`, `sci=54 492`, `pub=28 596`, `gen=28 905`, `lit=17 179`.
 - 8 готовых Библий `*_bible.json`: `Shroud`, `01_alien_clay`, `02_death_of_the_author`, `04_nova_scotia_house`, `05_some_desperate_glory`, `07_captives_war_1_5_livesuit`, `10_the_optimist_sam_altman`, `11_the_scaling_curve`.
 - Очередь книг: `d:\translator\book\` (12 книг; `01_alien_clay` готова 100%, `02` частично переведена старым Python-раннером).
 

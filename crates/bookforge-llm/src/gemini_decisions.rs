@@ -116,6 +116,10 @@ pub struct TranslationDecisionReport {
     pub gender_error: f64,
     pub glossary_violation: f64,
     pub style_score: f64, // 0..3
+    /// Authorial voice / anti-generalization axis (`F21`); falls back to
+    /// `style_score` when the endpoint does not return it.
+    #[serde(default)]
+    pub voice_score: f64, // 0..3
     pub needs_patch: f64,
     pub input_tokens: u64,
 }
@@ -134,6 +138,7 @@ impl TranslationDecisionReport {
         if !min_risk.is_finite()
             || !min_style.is_finite()
             || !self.style_score.is_finite()
+            || !self.voice_score.is_finite()
             || clamps.iter().any(|value| !value.is_finite())
         {
             return true;
@@ -143,15 +148,17 @@ impl TranslationDecisionReport {
             .map(|value| value.clamp(0.0, 1.0))
             .fold(0.0_f64, f64::max);
         let style = self.style_score.clamp(0.0, 3.0);
+        let voice = self.voice_score.clamp(0.0, 3.0);
         let min_risk = min_risk.clamp(0.0, 1.0);
         let min_style = min_style.clamp(0.0, 3.0);
-        risk >= min_risk || (min_style > 0.0 && style < min_style)
+        risk >= min_risk || (min_style > 0.0 && (style < min_style || voice < min_style))
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "style={:.2}/3 omission={:.2} halluc={:.2} gender={:.2} glossary={:.2} needs_patch={:.2}",
+            "style={:.2}/3 voice={:.2}/3 omission={:.2} halluc={:.2} gender={:.2} glossary={:.2} needs_patch={:.2}",
             self.style_score,
+            self.voice_score,
             self.has_omission,
             self.has_hallucination,
             self.gender_error,
@@ -354,12 +361,22 @@ impl GeminiDecisionClient {
             },
             "style_quality": {
                 "type": "score",
-                "instructions": "Rate the natural literary Russian translation quality.",
+                "instructions": "Rate the natural literary Russian translation quality, rewarding authorial voice, rhythm, and concrete imagery and penalizing sterile generalization or bureaucratese.",
                 "criteria": [
                     "Broken or mistranslated",
                     "Major error or heavy translationese",
                     "Minor flaw or slightly stiff phrasing",
-                    "Natural publishable Russian"
+                    "Natural publishable Russian with the author's voice"
+                ]
+            },
+            "voice_score": {
+                "type": "score",
+                "instructions": "Rate how well the Russian preserves the author's voice, idiolect, irony, and specificity instead of flattening it into generic smooth prose.",
+                "criteria": [
+                    "Flattened into generic AI prose",
+                    "Mostly generic with some voice",
+                    "Voice mostly preserved",
+                    "Distinct, living authorial voice"
                 ]
             },
             "needs_patch": {
@@ -427,12 +444,22 @@ pub(crate) fn parse_translation_decision(
             ));
         }
     };
+    let voice_score = match resp.answers.get("voice_score").and_then(|a| a.score) {
+        Some(value) if value.is_finite() => value,
+        Some(_) => {
+            return Err(LlmError::InvalidResponse(
+                "decision response has non-finite `voice_score`".to_string(),
+            ));
+        }
+        None => style_score,
+    };
     Ok(TranslationDecisionReport {
         has_omission: required_noul(resp, "has_omission")?,
         has_hallucination: required_noul(resp, "has_hallucination")?,
         gender_error: required_noul(resp, "gender_error")?,
         glossary_violation: required_noul(resp, "glossary_violation")?,
         style_score,
+        voice_score,
         needs_patch: required_noul(resp, "needs_patch")?,
         input_tokens: resp.usage.total_input_tokens,
     })
@@ -530,6 +557,7 @@ mod tests {
             gender_error: probabilities[2],
             glossary_violation: probabilities[3],
             style_score,
+            voice_score: style_score,
             needs_patch: probabilities[4],
             input_tokens: 0,
         }

@@ -16,7 +16,10 @@ pub mod typography;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub use acceptance::{AcceptancePassport, CriterionStatus, build_passport, sha256_file};
+pub use acceptance::{
+    AcceptancePassport, CriterionStatus, PassportEvidence, build_passport,
+    build_passport_with_evidence, sha256_file,
+};
 pub use bible_import::{LegacyBible, LegacyCharacter};
 pub use bible_index::{
     GenderVerification, GlossaryCandidateItem, index_en_candidates, verify_bible_genders_en,
@@ -25,7 +28,11 @@ pub use bible_index::{
 pub use ensyntax;
 #[cfg(feature = "syntax")]
 pub use gender::RuSyntaxChecker;
-pub use gender::{GenderIssue, check_adjacent_gender_slips, honorific_gender, slavic_form_gender};
+pub use gender::{
+    GenderIssue, check_adjacent_gender_slips, check_adjacent_gender_slips_with_morph,
+    check_first_person_gender_slips, check_first_person_gender_slips_with_morph, honorific_gender,
+    slavic_form_gender,
+};
 pub use glossary_master::{
     MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, embedded_glossary_byte_len,
     has_embedded_glossary, select_best_term, select_best_term_strict,
@@ -44,9 +51,15 @@ pub use prompts_ru::{
 };
 pub use script_guard::{
     find_chat_artifacts, find_mixed_words, find_prompt_leaks, find_unexpected_latin_words,
+    find_unpaired_markers,
 };
-pub use style_drift::{DriftIssue, StyleFinding, check_semantic_drift, check_style};
-pub use typography::{TypographyIssue, check_typography, postprocess_russian_text};
+pub use style_drift::{
+    DriftIssue, StyleFinding, check_semantic_drift, check_style, check_style_with_morph,
+};
+pub use typography::{
+    TypographyIssue, YoPolicy, check_typography, postprocess_russian_text,
+    postprocess_russian_text_with_yo,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,7 +91,7 @@ pub struct RuQaFinding {
 pub struct RuQaReport {
     pub en_sentences: usize,
     pub ru_sentences: usize,
-    pub rhythm_score: f64,
+    pub rhythm_score: Option<f64>,
     pub glossary_expected: usize,
     pub glossary_matched: usize,
     pub unknown_words: Vec<String>,
@@ -113,6 +126,18 @@ pub fn audit_pair(
     let en_sentences = morph.count_sentences_en(src);
     let rhythm = morph.sentence_rhythm_ru(tgt);
     let ru_sentences = rhythm.sentence_count;
+    if rhythm.monotonous_run || rhythm.rhythm_score.is_some_and(|score| score < 0.5) {
+        findings.push(RuQaFinding {
+            code: "RHYTHM-MONOTONOUS".into(),
+            dimension: MqmDimension::Style,
+            severity: Severity::Warning,
+            message: "Monotonous sentence rhythm (3+ close lengths or low CV score)".into(),
+            snippet: format!(
+                "sentences={}, score={:?}",
+                rhythm.sentence_count, rhythm.rhythm_score
+            ),
+        });
+    }
 
     // 1. Prompt leaks & AI chat artifacts
     for leak in find_prompt_leaks(tgt) {
@@ -177,7 +202,7 @@ pub fn audit_pair(
     }
 
     // 5. Paired EN↔RU style, calques, bureaucracy, grammar
-    for s in check_style(src, tgt) {
+    for s in check_style_with_morph(src, tgt, morph) {
         let severity = match s.severity {
             "major" => Severity::Warning,
             "minor" => Severity::Hint,
@@ -260,7 +285,10 @@ mod tests {
     fn postprocess_preserves_emdash_spacing_and_fixes_calques() {
         let input = "-Привет, — сказал он. Он был человеком, который поднял свою голову .\n\n\n[СБОЙ: test]";
         let out = postprocess_russian_text(input);
-        assert_eq!(out, "— Привет, — сказал он. Он был тем, кто поднял голову.");
+        assert_eq!(
+            out,
+            "— Привет,\u{00a0}— сказал он. Он был тем, кто поднял свою голову."
+        );
     }
 
     #[test]

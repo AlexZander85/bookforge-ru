@@ -2,6 +2,7 @@
 //! Combines `Crabbb/book-translate` (`style.yaml` + `qa.py`) with our own
 //! `d:\translator\new` (`NEGATIVE_RULES_BLOCK`, `foundation.py` calque rules).
 
+use crate::morph_qa::MorphEngine;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -71,13 +72,13 @@ static RULES: LazyLock<Vec<PairedRule>> = LazyLock::new(|| {
             "CALQUE-PASSIVE-PARTICIPLE",
             "calque",
             "minor",
-            r"(?i)\bбыл[аио]?\s+(?:принят|сделан|создан|проведен|проведён|выполнен|реализован|осуществлён|осуществлен)\b"
+            r"(?i)\bбыл[аио]?\s+(?:принят|сделан|создан|проведен|проведён|выполнен|реализован|осуществлён|осуществлен|написан|построен|обнаружен|обучен|обучена|нормализован|нормализована|проверен|проверена|разработан|разработана|определён|определен)\w*\b"
         ),
         rule!(
-            "CALQUE-LONG-NOUN-CHAIN",
+            "CALQUE-PASSIVE-REFL",
             "calque",
-            "hint",
-            r"(?:\b[А-Яа-яЁё]{4,}\b\s+){5,}\b[А-Яа-яЁё]{4,}\b"
+            "minor",
+            r"(?i)\b(?:выполня|проводя|осуществля|производя|создава|использу|применя|рассматрива|обсужда|исследу)\w*(?:ется|ются)\b"
         ),
         // AI slop / Russian stamps (Crabbb STAMP-01..08)
         rule!(
@@ -160,21 +161,125 @@ static RULES: LazyLock<Vec<PairedRule>> = LazyLock::new(|| {
 });
 
 pub fn check_style(src: &str, tgt: &str) -> Vec<StyleFinding> {
+    check_style_inner(src, tgt, None)
+}
+
+/// Morphology-aware style check: `CALQUE-LONG-NOUN-CHAIN` requires 4+
+/// consecutive `NOUN + Gen` tokens via `rumorph` (`LIT-20`).
+pub fn check_style_with_morph(src: &str, tgt: &str, morph: &MorphEngine) -> Vec<StyleFinding> {
+    check_style_inner(src, tgt, Some(morph))
+}
+
+fn check_style_inner(src: &str, tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFinding> {
     let mut out = Vec::new();
     for r in RULES.iter() {
-        if let Some(m) = r.ru.find(tgt) {
+        for m in r.ru.find_iter(tgt) {
             let mirrored = r.en.as_ref().is_some_and(|en_re| en_re.is_match(src));
+            // `LIT-07`: mirrored CALQ-*/STAMP-* findings must stay visible
+            // (Warning), never be downgraded to a discarded Hint.
+            let keep_major = r.code.starts_with("CALQ") || r.code.starts_with("STAMP");
+            let severity = if mirrored && r.severity == "major" && !keep_major {
+                "hint"
+            } else {
+                r.severity
+            };
             out.push(StyleFinding {
                 code: r.code,
                 category: r.category,
-                severity: if mirrored && r.severity == "major" {
-                    "hint"
-                } else {
-                    r.severity
-                },
+                severity,
                 snippet: m.as_str().to_string(),
                 mirrored_from_source: mirrored,
             });
+        }
+    }
+    if let Some(morph) = morph {
+        for snippet in long_noun_chains(tgt, morph) {
+            out.push(StyleFinding {
+                code: "CALQUE-LONG-NOUN-CHAIN",
+                category: "calque",
+                severity: "hint",
+                snippet,
+                mirrored_from_source: false,
+            });
+        }
+    }
+    out.extend(check_cognate_repeats(tgt));
+    out
+}
+
+fn long_noun_chains(tgt: &str, morph: &MorphEngine) -> Vec<String> {
+    let words: Vec<&str> = tgt
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let is_gen_noun = |word: &str| -> bool {
+        let lower = word.to_lowercase();
+        morph.ru_dict().analyze(&lower).iter().any(|p| {
+            morph
+                .ru_dict()
+                .ud_tag(p.ud)
+                .is_some_and(|tag| tag.pos() == "NOUN" && tag.feat("Case") == Some("Gen"))
+        })
+    };
+    let flags: Vec<bool> = words.iter().map(|w| is_gen_noun(w)).collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < words.len() {
+        if !flags[start] {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < words.len() && flags[end] {
+            end += 1;
+        }
+        if end - start >= 4 {
+            out.push(words[start..end].join(" "));
+        }
+        start = end;
+    }
+    out
+}
+
+static CYR_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?u)[А-Яа-яЁё]{3,}").expect("valid regex"));
+
+fn check_cognate_repeats(tgt: &str) -> Vec<StyleFinding> {
+    let mut tokens: Vec<(String, bool)> = Vec::new();
+    for (idx, m) in CYR_WORD_RE.find_iter(tgt).enumerate() {
+        let before = &tgt[..m.start()];
+        let sentence_start = before
+            .trim_end()
+            .chars()
+            .next_back()
+            .is_none_or(|c| matches!(c, '.' | '!' | '?' | '…' | '\n'));
+        tokens.push((m.as_str().to_lowercase().replace('ё', "е"), sentence_start));
+        let _ = idx;
+    }
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        for j in (i + 1)..tokens.len().min(i + 16) {
+            let (a, a_start) = &tokens[i];
+            let (b, b_start) = &tokens[j];
+            if a == b {
+                continue;
+            }
+            let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+            if common < 4 {
+                continue;
+            }
+            // Intentional anaphora: repeated stem at sentence starts is allowed.
+            if *a_start && *b_start {
+                continue;
+            }
+            out.push(StyleFinding {
+                code: "COGNATE-REPEAT",
+                category: "style",
+                severity: "minor",
+                snippet: format!("{a} … {b}"),
+                mirrored_from_source: false,
+            });
+            break;
         }
     }
     out
@@ -183,10 +288,10 @@ pub fn check_style(src: &str, tgt: &str) -> Vec<StyleFinding> {
 // --- Semantic-drift heuristics (`Crabbb/book-translate` qa.py) ---
 
 static NEG_EN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:not|no|never|none|neither|nor|cannot)\b|n['\u{2019}]t\b").expect("regex")
+    Regex::new(r"(?i)\b(?:not|no|never|none|neither|nor|cannot|hardly|barely|lack(?:s|ed|ing)?|fail(?:s|ed)?\s+to)\b|n['\u{2019}]t\b").expect("regex")
 });
 static NEG_RU: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:не|нет|ни|никогда|без|нельзя|невозможно|отсутств\w+|вместо|не[а-яё]*(?:возможн|достат|полн|эффектив|удоб|ясн|нужн|верн|точн|извест|доступ)\w*)\b")
+    Regex::new(r"(?i)\b(?:не|нет|ни|никогда|без|нельзя|невозможно|отсутств\w+|вместо|едва\s+ли|вряд\s+ли|лиш(?:ён|ен|ена|ено|ены)|недо[а-яё]+|не[а-яё]*(?:возможн|достат|полн|эффектив|удоб|ясн|нужн|верн|точн|извест|доступ)\w*)\b")
         .expect("regex")
 });
 static OBLIG_EN: LazyLock<Regex> =
@@ -245,4 +350,76 @@ pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
         });
     }
     issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lit07_mirrored_calque_stays_visible() {
+        let findings = check_style("It will make a difference.", "Это сделает разницу.");
+        let calq = findings
+            .iter()
+            .find(|f| f.code == "CALQ-01")
+            .expect("CALQ-01");
+        assert!(calq.mirrored_from_source);
+        assert_eq!(calq.severity, "major");
+    }
+
+    #[test]
+    fn lit20_passives_count_all_and_long_chain_uses_morph() {
+        let findings = check_style(
+            "The decision was made and the plan was fulfilled.",
+            "Решение было принято, а план был выполнен.",
+        );
+        let passive = findings
+            .iter()
+            .filter(|f| f.code == "CALQUE-PASSIVE-PARTICIPLE")
+            .count();
+        assert_eq!(passive, 2, "both passives must be reported");
+
+        let morph = MorphEngine::bundled().expect("morph");
+        let clean = check_style_with_morph(
+            "The old master slowly put down the heavy hammer.",
+            "Старый мастер медленно отложил тяжёлый молоток.",
+            &morph,
+        );
+        assert!(
+            !clean.iter().any(|f| f.code == "CALQUE-LONG-NOUN-CHAIN"),
+            "no false long noun chain: {clean:?}"
+        );
+        let chain = check_style_with_morph(
+            "evaluation of quality of effectiveness of assessment of problem",
+            "проблема повышения качества оценки эффективности системы",
+            &morph,
+        );
+        assert!(
+            chain.iter().any(|f| f.code == "CALQUE-LONG-NOUN-CHAIN"),
+            "4+ NOUN+Gen must be flagged: {chain:?}"
+        );
+    }
+
+    #[test]
+    fn lit20_cognate_repeat_detected_but_anaphora_allowed() {
+        let rep = check_style("He translated the translation.", "Он перевёл перевод.");
+        assert!(rep.iter().any(|f| f.code == "COGNATE-REPEAT"), "{rep:?}");
+        let anaphora = check_style(
+            "He wanted a quiet life. He wanted quiet walls. He wanted a quiet death.",
+            "Ему хотелось тихой жизни. Тихих стен. Тихой смерти.",
+        );
+        assert!(
+            !anaphora.iter().any(|f| f.code == "COGNATE-REPEAT"),
+            "anaphora must be allowed: {anaphora:?}"
+        );
+    }
+
+    #[test]
+    fn lit20_negation_vocabulary_extended() {
+        let drift = check_semantic_drift(
+            "He hardly moved and barely spoke.",
+            "Он едва ли двинулся и вряд ли говорил.",
+        );
+        assert!(drift.is_empty(), "extended negations must match: {drift:?}");
+    }
 }

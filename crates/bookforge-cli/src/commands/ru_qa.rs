@@ -15,8 +15,9 @@ use bookforge_llm::{
     resolve_gemini_proxy,
 };
 use bookforge_ru_qa::{
-    LegacyBible, MasterGlossary, MorphEngine, RuSyntaxChecker, Severity, audit_pair,
-    build_passport, check_adjacent_gender_slips, index_en_candidates, select_best_term_strict,
+    LegacyBible, MasterGlossary, MorphEngine, PassportEvidence, RuSyntaxChecker, Severity,
+    audit_pair, build_passport_with_evidence, check_adjacent_gender_slips_with_morph,
+    check_first_person_gender_slips_with_morph, index_en_candidates, select_best_term_strict,
     verify_bible_genders_en,
 };
 use bookforge_store::{EditorialQaFindingInput, JobStore};
@@ -508,6 +509,26 @@ fn run_index_bible(
     Ok(())
 }
 
+const AMBIGUOUS_SOFT_HINT_WORDS: &[&str] = &[
+    "bond", "order", "light", "case", "land", "point", "line", "run", "set", "state", "right",
+    "left", "head", "hand", "back", "side", "way", "time", "work", "life", "world", "house",
+    "room", "door", "water", "fire", "earth", "air", "sound", "voice", "face", "eye", "name",
+    "word", "book", "story", "part", "place", "kind", "form", "type", "level", "power", "force",
+    "change", "move", "turn", "start", "end", "open", "close", "hold", "keep", "give", "take",
+    "make", "go", "come", "see", "look", "feel", "find", "tell", "ask", "call", "try", "need",
+    "want", "like", "love", "hate", "know", "think", "mean", "show", "lead", "follow", "bring",
+    "carry", "break", "build", "grow", "live", "die", "play", "read", "write", "speak", "hear",
+    "watch", "wait", "help", "use",
+];
+
+fn is_ambiguous_soft_hint(en_term: &str) -> bool {
+    let trimmed = en_term.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    AMBIGUOUS_SOFT_HINT_WORDS.contains(&trimmed.to_lowercase().as_str())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal CLI subcommand forwarding flat clap flags directly"
@@ -552,23 +573,36 @@ fn run_import_master_glossary(
                 .iter()
                 .map(block_text)
                 .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase(),
+                .join(" "),
         )
     } else {
         None
     };
 
+    // F65: one Aho-Corasick pass with word boundaries (`plan` != `planet`).
+    let matched_terms: Option<HashSet<String>> = book_text_lower
+        .as_deref()
+        .map(|text| mg.matched_terms_in_text(text));
+
     let mut ranked: Vec<_> = mg
         .iter()
         .filter(|e| {
-            if let Some(ref text) = book_text_lower {
-                let needle = e.en_term.to_lowercase();
-                needle.len() >= 4 && text.contains(&needle)
+            if let Some(ref matched) = matched_terms {
+                matched.contains(&e.en_term.to_lowercase())
             } else {
                 true
             }
         })
+        // F12: strict-domain filter BEFORE sort/truncate.
+        .filter(|e| {
+            if strict_domain {
+                !select_best_term_strict(&e.ru_options, tag, true).is_empty()
+            } else {
+                true
+            }
+        })
+        // LIT-13: skip ambiguous base single-word vocabulary from soft hints.
+        .filter(|e| !is_ambiguous_soft_hint(&e.en_term))
         .collect();
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
     ranked.truncate(limit);
@@ -588,12 +622,13 @@ fn run_import_master_glossary(
                 target_text: ru,
                 category: GlossaryCategory::Phrase,
                 notes: Some(format!(
-                    "ULTIMATE_GLOSSARY::{tag} strict={strict_domain} score={:.3}",
+                    "ULTIMATE_GLOSSARY soft hint::{tag} strict={strict_domain} score={:.3}",
                     e.score
                 )),
                 case_sensitive: false,
                 always_active: false,
-                status: GlossaryStatus::Accepted,
+                // LIT-13: master glossary is a soft hint, never a hard Accepted rule.
+                status: GlossaryStatus::AutoCandidate,
                 source_language: "en".to_string(),
                 target_language: "ru".to_string(),
                 source_count: 1,
@@ -691,9 +726,12 @@ struct ReviewFinding {
 struct BibleContext {
     glossary: Vec<(String, String)>,
     characters: Vec<(String, String)>,
+    characters_block: String,
     speech: Vec<(String, String, String)>,
     narrative_voice: String,
     style_note: String,
+    narrator_gender: Option<String>,
+    raw_rules: Vec<String>,
     style_sheet_block: String,
     entity_notes: Vec<String>,
 }
@@ -772,6 +810,10 @@ fn load_bible_context(
         let bible = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
         ctx.narrative_voice = bible.narrative_voice.clone();
         ctx.style_note = bible.style_note.clone();
+        ctx.narrator_gender = bible.narrator_gender.clone();
+        ctx.characters_block = bible.characters_prompt_block();
+        ctx.raw_rules.extend(bible.raw_name_rules.iter().cloned());
+        ctx.raw_rules.extend(bible.raw_term_rules.iter().cloned());
         for (en, ru) in bible.glossary_pairs() {
             push_unique_pair(&mut ctx.glossary, &mut seen_glossary, en, ru);
         }
@@ -882,6 +924,11 @@ fn load_bible_context(
         }
     }
     if let Some(merged) = bookforge_core::style::merge_style_sheets(&parsed) {
+        if let Some(gender) = merged.narrator_gender.as_deref()
+            && ctx.narrator_gender.is_none()
+        {
+            ctx.narrator_gender = Some(gender.to_string());
+        }
         ctx.style_sheet_block = bookforge_core::style::render_style_block(Some(&merged));
     }
     Ok(ctx)
@@ -902,6 +949,12 @@ fn build_style_card(ctx: &BibleContext, source: &str, target: &str) -> String {
     }
     if !ctx.style_note.trim().is_empty() {
         lines.push(format!("Style note: {}", ctx.style_note.trim()));
+    }
+    if !ctx.characters_block.trim().is_empty() {
+        lines.push(format!("Characters:\n{}", ctx.characters_block.trim()));
+    }
+    if !ctx.raw_rules.is_empty() {
+        lines.push(format!("Bible rules:\n{}", ctx.raw_rules.join("\n")));
     }
     if !ctx.style_sheet_block.trim().is_empty() {
         lines.push(format!("Style sheet:\n{}", ctx.style_sheet_block.trim()));
@@ -1133,7 +1186,7 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
             let slips = if let Some(checker) = ru_syntax.as_ref() {
                 checker.check_text(&block.target, &bible.characters, &morph)
             } else {
-                check_adjacent_gender_slips(&block.target, &bible.characters)
+                check_adjacent_gender_slips_with_morph(&block.target, &bible.characters, &morph)
             };
             for s in slips {
                 let msg = format!(
@@ -1154,6 +1207,27 @@ pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
                     } else {
                         "bookforge-ru-qa".to_string()
                     },
+                });
+            }
+        }
+        if let Some(narrator_gender) = bible.narrator_gender.as_deref() {
+            for s in
+                check_first_person_gender_slips_with_morph(&block.target, narrator_gender, &morph)
+            {
+                let msg = format!(
+                    "First-person gender mismatch (expected {}, verb '{}')",
+                    s.expected_gender, s.verb
+                );
+                issues_summary.push(msg.clone());
+                findings.push(ReviewFinding {
+                    segment_id: block.segment_id.clone(),
+                    block_id: block.block_id.clone(),
+                    kind: "gender_slip".to_string(),
+                    severity: "high".to_string(),
+                    message: msg,
+                    snippet: s.verb,
+                    suggested_translation: None,
+                    reviewer_model: "bookforge-ru-qa".to_string(),
                 });
             }
         }
@@ -1536,16 +1610,16 @@ fn run_epub_audit(
     let src_book = read_epub(source).with_context(|| format!("reading {}", source.display()))?;
     let tgt_book = read_epub(target).with_context(|| format!("reading {}", target.display()))?;
 
-    let (glossary, characters) = if let Some(bp) = bible_path {
+    let (glossary, characters, narrator_gender) = if let Some(bp) = bible_path {
         let b = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
         let chars: Vec<(String, String)> = b
             .characters
             .iter()
             .filter_map(|c| Some((c.name_ru.clone(), c.gender.clone()?)))
             .collect();
-        (b.glossary_pairs(), chars)
+        (b.glossary_pairs(), chars, b.narrator_gender)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), None)
     };
 
     let protected_latin = build_protected_latin(&glossary);
@@ -1606,7 +1680,7 @@ fn run_epub_audit(
             let slips = if let Some(checker) = ru_syntax.as_ref() {
                 checker.check_text(&tgt, &characters, &morph)
             } else {
-                check_adjacent_gender_slips(&tgt, &characters)
+                check_adjacent_gender_slips_with_morph(&tgt, &characters, &morph)
             };
             for slip in slips {
                 gender_slips += 1;
@@ -1616,6 +1690,19 @@ fn run_epub_audit(
                     samples.push(format!(
                         "block#{idx} [GENDER-SLIP] {} ({}) -> {}",
                         slip.character_ru, slip.expected_gender, slip.verb
+                    ));
+                }
+            }
+        }
+        if let Some(ng) = narrator_gender.as_deref() {
+            for slip in check_first_person_gender_slips_with_morph(&tgt, ng, &morph) {
+                gender_slips += 1;
+                warnings += 1;
+                *by_code.entry("GENDER-SLIP".into()).or_insert(0) += 1;
+                if samples.len() < max_samples {
+                    samples.push(format!(
+                        "block#{idx} [GENDER-SLIP-1P] я ({}) -> {}",
+                        slip.expected_gender, slip.verb
                     ));
                 }
             }
@@ -1631,7 +1718,7 @@ fn run_epub_audit(
         );
     }
 
-    let passport = build_passport(
+    let passport = build_passport_with_evidence(
         source,
         target,
         pairs,
@@ -1639,6 +1726,11 @@ fn run_epub_audit(
         warnings,
         glossary_expected,
         glossary_matched,
+        PassportEvidence {
+            decision_active: false,
+            rusyntax_active: ru_syntax.is_some(),
+            bible_active: !characters.is_empty() || !glossary.is_empty(),
+        },
     )?;
 
     println!(
@@ -1720,7 +1812,7 @@ pub(crate) fn write_epub_passport(
             }
         }
     }
-    let passport = build_passport(
+    let passport = build_passport_with_evidence(
         source,
         artifact,
         tgt_book.blocks.len(),
@@ -1728,6 +1820,7 @@ pub(crate) fn write_epub_passport(
         warnings,
         glossary_expected,
         glossary_matched,
+        PassportEvidence::default(),
     )?;
     let payload = serde_json::to_string_pretty(&passport)?;
     fs::write(out_path, payload)?;

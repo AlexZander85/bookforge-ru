@@ -18,11 +18,17 @@ static WORD_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[^\W\d_]+").expect("valid regex"));
 static ORDINAL_PAIR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?iu)^\s*\d+-?(й|ый|ий|ой|ая|яя|ое|ее|ые|ие|летний|летняя|летнее|летние)\s+([а-яё]+)\s*$",
+        r"(?iu)^\s*\d+\s*-?\s*(й|ый|ий|ой|ая|яя|ое|ее|ые|ие|го|ого|его|му|ому|ему|м|ом|ем|ым|им|ую|юю|ей|ых|их|ыми|ими|летний|летняя|летнее|летние|летнего|летней|летних)\s+([а-яё]+)\s*$",
     )
     .expect("valid regex")
 });
 const GENITIVE_HEAD_NOUNS: &[&str] = &[
+    "сотня",
+    "дюжина",
+    "десяток",
+    "половина",
+    "рост",
+    "база",
     "тысяча",
     "миллион",
     "миллиард",
@@ -139,7 +145,10 @@ pub struct RhythmStats {
     pub sentence_count: usize,
     pub avg_words: f64,
     pub std_words: f64,
-    pub rhythm_score: f64,
+    /// `None` when fewer than 4 sentences are available (`LIT-10`/`F45`).
+    pub rhythm_score: Option<f64>,
+    /// True when 3+ consecutive sentences are within ±2 words (`LIT-10`).
+    pub monotonous_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,12 +254,12 @@ impl MorphEngine {
         WORD_TOKEN_RE
             .find_iter(text)
             .map(|m| {
-                let w = m.as_str().to_lowercase();
+                let w = normalize_yo(&m.as_str().to_lowercase());
                 self.ru_dict
                     .analyze(&w)
                     .into_iter()
                     .next()
-                    .map(|p| p.lemma.to_lowercase())
+                    .map(|p| normalize_yo(&p.lemma.to_lowercase()))
                     .unwrap_or(w)
             })
             .collect()
@@ -265,53 +274,142 @@ impl MorphEngine {
         if let Some(caps) = ORDINAL_PAIR_RE.captures(phrase) {
             let suffix = caps[1].to_lowercase();
             let noun = caps[2].to_lowercase();
-            let expected_gender = match suffix.as_str() {
-                "й" | "ый" | "ий" | "ой" | "летний" => Some("Masc"),
-                "ая" | "яя" | "летняя" => Some("Fem"),
-                "ое" | "ее" | "летнее" => Some("Neut"),
-                _ => None,
-            };
-            let is_plur_suffix = matches!(suffix.as_str(), "ые" | "ие" | "летние");
-            let parses = self.ru_dict.analyze(&noun);
-            let nouns: Vec<_> = parses
+            let noun_parses: Vec<_> = self
+                .ru_dict
+                .analyze(&noun)
                 .iter()
                 .filter_map(|p| self.ru_dict.ud_tag(p.ud))
                 .filter(|t| t.pos() == "NOUN")
                 .collect();
-            if !nouns.is_empty() {
-                if is_plur_suffix {
-                    if !nouns.iter().any(|n| n.feat("Number") == Some("Plur")) {
-                        return false;
-                    }
-                } else if let Some(eg) = expected_gender {
-                    let ok = nouns.iter().any(|n| {
-                        let ng = n.feat("Gender");
-                        n.feat("Number") != Some("Plur")
-                            && (ng.is_none() || ng == Some(eg))
-                            && matches!(n.feat("Case"), None | Some("Nom") | Some("Acc"))
-                    });
-                    if !ok {
-                        return false;
-                    }
-                }
+            if noun_parses.is_empty() {
+                return true;
             }
-            return true;
+            let ok = noun_parses.iter().any(|n| {
+                let number = n.feat("Number");
+                let case = n.feat("Case");
+                let gender = n.feat("Gender");
+                match suffix.as_str() {
+                    "й" | "ый" | "ий" | "летний" => {
+                        let masc_nom = gender == Some("Masc")
+                            && matches!(case, None | Some("Nom") | Some("Acc"));
+                        let gen_form = matches!(case, Some("Gen"));
+                        (masc_nom && number != Some("Plur")) || gen_form
+                    }
+                    "го" | "ого" | "его" | "летнего" => {
+                        case == Some("Gen") && matches!(gender, Some("Masc" | "Neut"))
+                    }
+                    "му" | "ому" | "ему" => {
+                        case == Some("Dat") && matches!(gender, Some("Masc" | "Neut"))
+                    }
+                    "м" | "ом" | "ем" => {
+                        case == Some("Loc") && matches!(gender, Some("Masc" | "Neut"))
+                    }
+                    "ым" | "им" => {
+                        case == Some("Ins") && matches!(gender, Some("Masc" | "Neut"))
+                    }
+                    "ая" | "яя" | "летняя" => {
+                        gender == Some("Fem")
+                            && number != Some("Plur")
+                            && matches!(case, None | Some("Nom"))
+                    }
+                    "ой" | "ей" | "летней" => {
+                        matches!(case, Some("Gen" | "Dat" | "Ins" | "Loc"))
+                            && matches!(gender, Some("Fem") | None)
+                    }
+                    "ую" | "юю" => {
+                        case == Some("Acc") && gender == Some("Fem") && number != Some("Plur")
+                    }
+                    "ое" | "ее" | "летнее" => {
+                        gender == Some("Neut")
+                            && number != Some("Plur")
+                            && matches!(case, None | Some("Nom") | Some("Acc"))
+                    }
+                    "ые" | "ие" | "летние" => {
+                        number == Some("Plur") && matches!(case, None | Some("Nom") | Some("Acc"))
+                    }
+                    "ых" | "их" | "летних" => {
+                        number == Some("Plur") && matches!(case, Some("Gen" | "Loc"))
+                    }
+                    "ыми" | "ими" => number == Some("Plur") && case == Some("Ins"),
+                    _ => true,
+                }
+            });
+            return ok;
         }
         let words: Vec<&str> = WORD_TOKEN_RE
             .find_iter(phrase)
             .map(|m| m.as_str())
             .collect();
+        if words.len() < 2 {
+            return true;
+        }
+        let last_lower = words[words.len() - 1].to_lowercase();
+        let last_parses = self.ru_dict.analyze(&last_lower);
+        let last_nouns: Vec<_> = last_parses
+            .iter()
+            .filter_map(|p| self.ru_dict.ud_tag(p.ud))
+            .filter(|t| t.pos() == "NOUN")
+            .collect();
+        if !last_nouns.is_empty() {
+            for prev in words[..words.len() - 1].iter().rev().take(2) {
+                let prev_lower = prev.to_lowercase();
+                let prev_parses = self.ru_dict.analyze(&prev_lower);
+                let adjs: Vec<_> = prev_parses
+                    .iter()
+                    .filter_map(|p| self.ru_dict.ud_tag(p.ud))
+                    .filter(|t| {
+                        matches!(t.pos(), "ADJ" | "DET")
+                            && (t.feat("Number").is_some()
+                                || t.feat("Case").is_some()
+                                || t.feat("Gender").is_some())
+                    })
+                    .collect();
+                if adjs.is_empty() {
+                    continue;
+                }
+                let adj_f: Vec<_> = adjs
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.feat("Number"),
+                            t.feat("Case"),
+                            t.feat("Gender"),
+                            t.feat("Animacy"),
+                        )
+                    })
+                    .collect();
+                let noun_f: Vec<_> = last_nouns
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.feat("Number"),
+                            t.feat("Case"),
+                            t.feat("Gender"),
+                            t.feat("Animacy"),
+                        )
+                    })
+                    .collect();
+                if !adjectives_agree_with_nouns(&adj_f, &noun_f) {
+                    return false;
+                }
+                return true;
+            }
+        }
         if words.len() != 2 || phrase.contains('-') {
             return true;
         }
         let w0_lower = words[0].to_lowercase();
-        let w1_lower = words[1].to_lowercase();
         let a_parses = self.ru_dict.analyze(&w0_lower);
-        let n_parses = self.ru_dict.analyze(&w1_lower);
+        let n_parses = last_parses;
         let adjs: Vec<_> = a_parses
             .iter()
             .filter_map(|p| self.ru_dict.ud_tag(p.ud))
-            .filter(|t| matches!(t.pos(), "ADJ" | "DET"))
+            .filter(|t| {
+                matches!(t.pos(), "ADJ" | "DET")
+                    && (t.feat("Number").is_some()
+                        || t.feat("Case").is_some()
+                        || t.feat("Gender").is_some())
+            })
             .collect();
         let nouns: Vec<_> = n_parses
             .iter()
@@ -319,31 +417,33 @@ impl MorphEngine {
             .filter(|t| t.pos() == "NOUN")
             .collect();
         if !adjs.is_empty() && !nouns.is_empty() {
-            let mut adj_noun_ok = false;
-            for a in &adjs {
-                for n in &nouns {
-                    let (an, nn) = (a.feat("Number"), n.feat("Number"));
-                    let (ac, nc) = (a.feat("Case"), n.feat("Case"));
-                    let (ag, ng) = (a.feat("Gender"), n.feat("Gender"));
-                    let (aa, na) = (a.feat("Animacy"), n.feat("Animacy"));
-                    let num_ok = an.is_none() || nn.is_none() || an == nn;
-                    let case_ok = ac.is_none() || nc.is_none() || ac == nc;
-                    let is_plur = nn == Some("Plur");
-                    let gen_ok = is_plur || ag.is_none() || ng.is_none() || ag == ng;
-                    let anim_ok = ac != Some("Acc") || aa.is_none() || na.is_none() || aa == na;
-                    if num_ok && case_ok && gen_ok && anim_ok {
-                        adj_noun_ok = true;
-                        break;
-                    }
-                }
-                if adj_noun_ok {
-                    break;
-                }
-            }
-            return adj_noun_ok;
+            let adj_f: Vec<_> = adjs
+                .iter()
+                .map(|t| {
+                    (
+                        t.feat("Number"),
+                        t.feat("Case"),
+                        t.feat("Gender"),
+                        t.feat("Animacy"),
+                    )
+                })
+                .collect();
+            let noun_f: Vec<_> = nouns
+                .iter()
+                .map(|t| {
+                    (
+                        t.feat("Number"),
+                        t.feat("Case"),
+                        t.feat("Gender"),
+                        t.feat("Animacy"),
+                    )
+                })
+                .collect();
+            return adjectives_agree_with_nouns(&adj_f, &noun_f);
         }
         // Catch uninflected `NOUN(nom) + NOUN(nom)` lemmatization stubs like
-        // `миллиард доллар`, `миллион доллар`, `номер телефон`.
+        // `миллиард доллар`, `миллион доллар`, `номер телефон`, `сотня женщина`,
+        // `часть вода`, `рост продажа`, `база данные`.
         let w1_starts_upper = words[1].chars().next().is_some_and(|c| c.is_uppercase());
         if !w1_starts_upper
             && adjs.is_empty()
@@ -361,10 +461,15 @@ impl MorphEngine {
                     t.pos() == "NOUN"
                         && matches!(t.feat("Case"), Some("Gen" | "Dat" | "Ins" | "Loc"))
                 });
-            let w1_has_nom_sg = nouns
-                .iter()
-                .any(|t| t.feat("Case") == Some("Nom") && t.feat("Number") == Some("Sing"));
-            if w0_is_nom && w1_has_nom_sg && !w1_has_oblique {
+            let w1_has_nom = nouns.iter().any(|t| t.feat("Case") == Some("Nom"));
+            let w1_nom_primary = n_parses.iter().any(|p| {
+                p.lemma.to_lowercase() == last_lower
+                    && self
+                        .ru_dict
+                        .ud_tag(p.ud)
+                        .is_some_and(|t| t.pos() == "NOUN" && t.feat("Case") == Some("Nom"))
+            });
+            if w0_is_nom && w1_has_nom && (w1_nom_primary || !w1_has_oblique) {
                 return false;
             }
         }
@@ -372,6 +477,8 @@ impl MorphEngine {
     }
 
     /// Port of our `RussianLinguisticAnalyzer` sentence rhythm metric (`foundation.py`).
+    /// Target corridor: `CV = std / avg ∈ [0.45, 0.85]` scores `1.0`;
+    /// `None` when `n < 4`; monotony flag for 3+ consecutive close lengths.
     pub fn sentence_rhythm_ru(&self, text: &str) -> RhythmStats {
         let sents = self.split_sentences_ru(text);
         let lengths: Vec<f64> = sents
@@ -384,18 +491,30 @@ impl MorphEngine {
                 sentence_count: 0,
                 avg_words: 0.0,
                 std_words: 0.0,
-                rhythm_score: 0.0,
+                rhythm_score: None,
+                monotonous_run: false,
             };
         }
         let avg = lengths.iter().sum::<f64>() / lengths.len() as f64;
         let var = lengths.iter().map(|x| (x - avg).powi(2)).sum::<f64>() / lengths.len() as f64;
         let std = var.sqrt();
-        let rhythm_score = (1.0 - (std / avg.max(1.0)).min(1.0)).max(0.0);
+        let rhythm_score = if lengths.len() < 4 {
+            None
+        } else {
+            let cv = std / avg.max(1.0);
+            Some(rhythm_score_from_cv(cv))
+        };
+        let monotonous_run = lengths.windows(3).any(|w| {
+            let min = w.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            max - min <= 2.0
+        });
         RhythmStats {
             sentence_count: lengths.len(),
             avg_words: avg,
             std_words: std,
             rhythm_score,
+            monotonous_run,
         }
     }
 
@@ -418,7 +537,7 @@ impl MorphEngine {
         let en_keys: Vec<&str> = entries.iter().map(|(e, _)| e.as_str()).collect();
         let ac = match AhoCorasickBuilder::new()
             .ascii_case_insensitive(true)
-            .match_kind(MatchKind::LeftmostLongest)
+            .match_kind(MatchKind::Standard)
             .build(&en_keys)
         {
             Ok(a) => a,
@@ -433,7 +552,7 @@ impl MorphEngine {
         };
 
         let mut expected_pairs: HashMap<usize, (&str, &str)> = HashMap::new();
-        for m in ac.find_iter(src) {
+        for m in ac.find_overlapping_iter(src) {
             let start = m.start();
             let end = m.end();
             let prev_alnum = src[..start]
@@ -460,23 +579,51 @@ impl MorphEngine {
             };
         }
 
-        let tgt_lower = tgt.to_lowercase();
-        let tgt_lemmas = self.ru_lemmas(tgt);
+        let sentence_chunks: Vec<&str> = SENTENCE_SPLIT_RE
+            .split(tgt)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let sentence_tokens: Vec<Vec<String>> = sentence_chunks
+            .iter()
+            .map(|s| {
+                WORD_TOKEN_RE
+                    .find_iter(s)
+                    .map(|m| normalize_yo(&m.as_str().to_lowercase()))
+                    .collect()
+            })
+            .collect();
+        let sentence_lemmas: Vec<Vec<String>> = sentence_chunks
+            .iter()
+            .map(|s| self.ru_lemmas(s))
+            .filter(|l| !l.is_empty())
+            .collect();
         let mut matched = 0usize;
         let mut missing = Vec::new();
         let mut rescued = Vec::new();
 
         for (en, ru) in expected_pairs.values() {
-            let ru_l = ru.trim().to_lowercase();
+            let ru_l = normalize_yo(&ru.trim().to_lowercase());
             if ru_l.is_empty() {
                 continue;
             }
-            if tgt_lower.contains(&ru_l) {
+            let ru_tokens: Vec<String> = WORD_TOKEN_RE
+                .find_iter(&ru_l)
+                .map(|m| normalize_yo(&m.as_str().to_lowercase()))
+                .collect();
+            if !ru_tokens.is_empty()
+                && sentence_tokens
+                    .iter()
+                    .any(|tokens| contains_token_phrase(tokens, &ru_tokens))
+            {
                 matched += 1;
                 continue;
             }
             let req_lemmas = self.ru_lemmas(&ru_l);
-            if phrase_lemmas_present(&req_lemmas, &tgt_lemmas, 2) {
+            if sentence_lemmas
+                .iter()
+                .any(|lemmas| phrase_lemmas_present(&req_lemmas, lemmas, 2))
+            {
                 matched += 1;
                 rescued.push(format!("{en} → {ru}"));
             } else {
@@ -494,34 +641,171 @@ impl MorphEngine {
     }
 }
 
+static SENTENCE_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[.!?…\n]+").expect("valid regex"));
+
+fn normalize_yo(s: &str) -> String {
+    s.replace('ё', "е").replace('Ё', "Е")
+}
+
+fn contains_token_phrase(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+type FeatTuple<'a> = (
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+fn adjectives_agree_with_nouns(adjs: &[FeatTuple<'_>], nouns: &[FeatTuple<'_>]) -> bool {
+    for a in adjs {
+        for n in nouns {
+            let (an, nn) = (a.0, n.0);
+            let (ac, nc) = (a.1, n.1);
+            let (ag, ng) = (a.2, n.2);
+            let (aa, na) = (a.3, n.3);
+            let num_ok = an.is_none() || nn.is_none() || an == nn;
+            let case_ok = ac.is_none() || nc.is_none() || ac == nc;
+            let is_plur = nn == Some("Plur");
+            let gen_ok = is_plur || ag.is_none() || ng.is_none() || ag == ng;
+            let anim_ok = ac != Some("Acc") || aa.is_none() || na.is_none() || aa == na;
+            if num_ok && case_ok && gen_ok && anim_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rhythm_score_from_cv(cv: f64) -> f64 {
+    if !cv.is_finite() {
+        return 0.0;
+    }
+    if (0.45..=0.85).contains(&cv) {
+        1.0
+    } else if cv < 0.45 {
+        (cv / 0.45).clamp(0.0, 1.0)
+    } else if cv <= 1.20 {
+        1.0 - 0.5 * ((cv - 0.85) / (1.20 - 0.85))
+    } else {
+        (0.5 - 0.5 * ((cv - 1.20) / 1.0)).max(0.0)
+    }
+}
+
+/// Order-free lemma presence within a strict sliding window of
+/// `req.len() + max_gap` tokens inside one sentence (`LIT-16`/`F44`).
 fn phrase_lemmas_present(req: &[String], tgt: &[String], max_gap: usize) -> bool {
     if req.is_empty() {
         return false;
     }
-    let mut start = 0usize;
-    while let Some(pos) = tgt[start..].iter().position(|t| t == &req[0]) {
-        let mut cur = start + pos;
-        let mut ok = true;
-        for need in &req[1..] {
-            let hi = (cur + 1 + max_gap + 1).min(tgt.len());
-            if cur + 1 >= hi {
-                ok = false;
-                break;
-            }
-            if let Some(next_off) = tgt[cur + 1..hi].iter().position(|t| t == need) {
-                cur = cur + 1 + next_off;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
+    let window = req.len() + max_gap;
+    if window == 0 || tgt.len() < req.len() {
+        return false;
+    }
+    for start in 0..tgt.len() {
+        let end = (start + window).min(tgt.len());
+        let slice = &tgt[start..end];
+        if req.iter().all(|need| slice.iter().any(|t| t == need)) {
             return true;
-        }
-        start = start + pos + 1;
-        if start >= tgt.len() {
-            break;
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn morph() -> MorphEngine {
+        MorphEngine::bundled().expect("bundled NLP")
+    }
+
+    fn rhythm_from_lengths(m: &MorphEngine, lengths: &[usize]) -> RhythmStats {
+        let text = lengths
+            .iter()
+            .map(|&n| vec!["слово"; n].join(" ") + ".")
+            .collect::<Vec<_>>()
+            .join(" ");
+        m.sentence_rhythm_ru(&text)
+    }
+
+    #[test]
+    fn lit10_f45_sentence_rhythm_contract() {
+        let m = morph();
+        for n in 0..=3usize {
+            let st = rhythm_from_lengths(&m, &vec![8; n]);
+            assert_eq!(st.sentence_count, n);
+            assert!(st.rhythm_score.is_none(), "n={n} must be None");
+        }
+        let metronome = rhythm_from_lengths(&m, &[12, 12, 12, 12, 12]);
+        let live = rhythm_from_lengths(&m, &[3, 24, 5, 19, 2]);
+        let corridor = rhythm_from_lengths(&m, &[4, 16, 6, 14, 10]);
+        assert!(metronome.monotonous_run);
+        assert!(!live.monotonous_run);
+        let metronome_score = metronome.rhythm_score.expect("n=5 score");
+        let live_score = live.rhythm_score.expect("n=5 score");
+        assert!(
+            live_score > metronome_score,
+            "{live_score} > {metronome_score}"
+        );
+        assert_eq!(corridor.rhythm_score, Some(1.0));
+        assert!(metronome_score < 0.05);
+    }
+
+    #[test]
+    fn f13_f40_f43_agreement_and_ordinal_contract() {
+        let m = morph();
+        assert!(!m.ru_phrase_has_valid_agreement("сотня женщина"));
+        assert!(!m.ru_phrase_has_valid_agreement("самый первый женщина"));
+        assert!(!m.ru_phrase_has_valid_agreement("часть вода"));
+        assert!(!m.ru_phrase_has_valid_agreement("рост продажа"));
+        assert!(!m.ru_phrase_has_valid_agreement("база данные"));
+        assert!(m.ru_phrase_has_valid_agreement("5-ой главы"));
+        assert!(m.ru_phrase_has_valid_agreement("25-м заседании"));
+        assert!(m.ru_phrase_has_valid_agreement("5-й главы"));
+        assert!(!m.ru_phrase_has_valid_agreement("25-й заседание"));
+    }
+
+    #[test]
+    fn lit16_f43_f44_glossary_boundaries_yo_and_overlap() {
+        let m = morph();
+        let gl = vec![("peace".to_string(), "мир".to_string())];
+        let bad = m.check_glossary_compliance("Peace be with you.", "Мирный вечер.", &gl);
+        assert_eq!(bad.expected, 1);
+        assert_eq!(bad.matched, 0, "мирный must not satisfy мир");
+        let ok = m.check_glossary_compliance("Peace be with you.", "Он ушёл с миром.", &gl);
+        assert_eq!(ok.matched, 1);
+
+        let yo = vec![("black".to_string(), "чёрный".to_string())];
+        let yo_rep = m.check_glossary_compliance("Black clay.", "Черная глина.", &yo);
+        assert_eq!(yo_rep.matched, 1, "ё/е must match for comparison");
+
+        let clay = vec![("alien clay".to_string(), "чужая глина".to_string())];
+        let inv = m.check_glossary_compliance(
+            "Alien clay was everywhere.",
+            "Глина, чужая и липкая, лежала всюду.",
+            &clay,
+        );
+        assert_eq!(inv.matched, 1, "free word order must be accepted: {inv:?}");
+
+        let overlap = vec![
+            ("alien".to_string(), "чужой".to_string()),
+            ("alien clay".to_string(), "чужая глина".to_string()),
+        ];
+        let rep = m.check_glossary_compliance(
+            "He stepped onto the alien clay.",
+            "Он ступил на чужую глину.",
+            &overlap,
+        );
+        assert_eq!(rep.expected, 2);
+        assert_eq!(rep.matched, 2);
+
+        let far = m.check_glossary_compliance("Alien clay.", "Чужая.\n\nГлина.", &clay);
+        assert_eq!(far.matched, 0, "paragraph split must not rescue phrase");
+    }
 }

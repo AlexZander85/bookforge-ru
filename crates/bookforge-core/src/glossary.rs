@@ -2289,3 +2289,333 @@ mod tests {
         }
     }
 }
+
+/// Shared EN candidate indexer (`F11`): capitalized proper names, multi-word
+/// entities, acronyms, and lowercase 2-word domain terms. Used by
+/// `bookforge-ru-qa::bible_index::index_en_candidates` and exposed here so the
+/// EN candidate extraction has a single source of truth in `bookforge-core`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextCandidate {
+    pub text: String,
+    pub count: usize,
+    pub kind: String,
+    pub sample_context: String,
+}
+
+const EN_EXTRA_STOPWORDS: &[&str] = &[
+    "i'd",
+    "i'm",
+    "i'll",
+    "i've",
+    "it's",
+    "it'd",
+    "it'll",
+    "he's",
+    "he'd",
+    "he'll",
+    "she's",
+    "she'd",
+    "she'll",
+    "we're",
+    "we'd",
+    "we'll",
+    "we've",
+    "they're",
+    "they'd",
+    "they'll",
+    "they've",
+    "you're",
+    "you'd",
+    "you'll",
+    "you've",
+    "that's",
+    "there's",
+    "here's",
+    "what's",
+    "who's",
+    "let's",
+    "don't",
+    "doesn't",
+    "didn't",
+    "can't",
+    "couldn't",
+    "won't",
+    "wouldn't",
+    "shouldn't",
+    "isn't",
+    "aren't",
+    "wasn't",
+    "weren't",
+    "haven't",
+    "hasn't",
+    "hadn't",
+    "ain't",
+    "mr",
+    "mrs",
+    "ms",
+    "dr",
+    "prof",
+    "sir",
+    "madam",
+    "miss",
+    "lord",
+    "lady",
+    "chapter",
+    "part",
+    "book",
+    "okay",
+    "ok",
+    "yes",
+    "oh",
+    "ah",
+    "yet",
+    "still",
+    "perhaps",
+    "maybe",
+    "however",
+    "although",
+    "though",
+    "until",
+    "unless",
+    "since",
+    "once",
+    "almost",
+    "sometimes",
+    "instead",
+    "meanwhile",
+    "suddenly",
+    "finally",
+    "actually",
+    "really",
+    "quite",
+    "rather",
+    "either",
+    "neither",
+    "both",
+    "few",
+    "several",
+    "enough",
+    "again",
+    "something",
+    "someone",
+    "somebody",
+    "nothing",
+    "nobody",
+    "everyone",
+    "everybody",
+    "everything",
+    "anything",
+    "anyone",
+    "anybody",
+    "somewhere",
+    "nowhere",
+    "everywhere",
+    "anywhere",
+    "his",
+    "her",
+    "their",
+    "my",
+    "your",
+    "our",
+    "its",
+    "him",
+    "them",
+    "us",
+    "me",
+    "this",
+    "that",
+    "these",
+    "those",
+    "have",
+    "has",
+    "had",
+    "do",
+    "does",
+    "did",
+    "can",
+    "could",
+    "will",
+    "would",
+    "shall",
+    "should",
+    "may",
+    "might",
+    "must",
+    "one",
+    "two",
+    "three",
+    "said",
+    "say",
+    "says",
+    "knew",
+    "know",
+    "think",
+    "thought",
+    "made",
+    "make",
+    "came",
+    "come",
+    "went",
+    "going",
+    "got",
+    "get",
+    "looked",
+    "look",
+    "saw",
+    "see",
+    "told",
+    "tell",
+    "asked",
+    "ask",
+    "let",
+    "like",
+    "take",
+    "give",
+    "go",
+    "back",
+    "right",
+    "please",
+    "thank",
+    "thanks",
+    "good",
+    "great",
+    "true",
+    "false",
+    "wait",
+    "stop",
+    "hold",
+];
+
+pub fn index_en_text_candidates(
+    text: &str,
+    min_count: usize,
+    lowercase_min_count: usize,
+    max_items: usize,
+) -> Vec<TextCandidate> {
+    use regex::Regex;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    static PHRASE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b[A-Z][A-Za-z’'\-]*(?:[ \t]+(?:of|the|de|da|di|du|van|von|la|le)[ \t]+[A-Z][A-Za-z’'\-]*|[ \t]+[A-Z][A-Za-z’'\-]*)+").expect("valid regex")
+    });
+    static CAP_WORD_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[A-Z][A-Za-z’'\-]*").expect("valid regex"));
+    static LOWER_WORD_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[a-z][a-z’'\-]{2,}\b").expect("valid regex"));
+    static SENTENCE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^.!?]+[.!?]+|[^.!?]+$").expect("valid regex"));
+    let is_stopword = |s: &str| -> bool {
+        let low = s.to_lowercase().replace('’', "'");
+        if ENGLISH_COMMON_WORDS.contains(&low.as_str())
+            || EN_EXTRA_STOPWORDS.contains(&low.as_str())
+        {
+            return true;
+        }
+        low.split_whitespace()
+            .all(|w| ENGLISH_COMMON_WORDS.contains(&w) || EN_EXTRA_STOPWORDS.contains(&w))
+    };
+    let strip_possessive = |raw: &str| -> String {
+        raw.trim_end_matches("’s")
+            .trim_end_matches("'s")
+            .trim_end_matches(['’', '\'', '-', '.'])
+            .to_string()
+    };
+    let snippet = |s: &str| -> String {
+        let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = flat.chars();
+        let head: String = chars.by_ref().take(200).collect();
+        if chars.next().is_some() {
+            format!("{head}…")
+        } else {
+            head
+        }
+    };
+
+    let mut lower_counts: HashMap<String, usize> = HashMap::new();
+    for m in LOWER_WORD_RE.find_iter(text) {
+        *lower_counts.entry(m.as_str().to_string()).or_insert(0) += 1;
+    }
+    let mut counts: HashMap<String, (String, usize, &'static str, String)> = HashMap::new();
+    let mut bigram_counts: HashMap<String, (usize, String)> = HashMap::new();
+    for sent in SENTENCE_RE.find_iter(text).map(|m| m.as_str()) {
+        let mut phrase_spans = Vec::new();
+        for m in PHRASE_RE.find_iter(sent) {
+            let cleaned = strip_possessive(m.as_str());
+            let cleaned = cleaned.trim();
+            if cleaned.split_whitespace().count() < 2 || is_stopword(cleaned) {
+                continue;
+            }
+            let key = cleaned.to_lowercase();
+            let entry = counts
+                .entry(key)
+                .or_insert_with(|| (cleaned.to_string(), 0, "multiword", snippet(sent)));
+            entry.1 += 1;
+            phrase_spans.push((m.start(), m.end()));
+        }
+        for m in CAP_WORD_RE.find_iter(sent) {
+            if phrase_spans
+                .iter()
+                .any(|(s, e)| m.start() >= *s && m.end() <= *e)
+            {
+                continue;
+            }
+            let cleaned = strip_possessive(m.as_str());
+            let cleaned = cleaned.trim();
+            if cleaned.len() < 2 || is_stopword(cleaned) {
+                continue;
+            }
+            let is_sent_start = !sent[..m.start()].chars().any(|c| c.is_ascii_alphabetic());
+            if is_sent_start && lower_counts.contains_key(&cleaned.to_lowercase()) {
+                continue;
+            }
+            let kind = if cleaned.chars().all(|c| c.is_ascii_uppercase()) {
+                "acronym"
+            } else {
+                "word"
+            };
+            let key = cleaned.to_lowercase();
+            let entry = counts
+                .entry(key)
+                .or_insert_with(|| (cleaned.to_string(), 0, kind, snippet(sent)));
+            entry.1 += 1;
+        }
+        if lowercase_min_count > 0 {
+            let lower_toks: Vec<&str> = LOWER_WORD_RE.find_iter(sent).map(|m| m.as_str()).collect();
+            for win in lower_toks.windows(2) {
+                if is_stopword(win[0]) || is_stopword(win[1]) {
+                    continue;
+                }
+                let bg = format!("{} {}", win[0], win[1]);
+                let entry = bigram_counts
+                    .entry(bg)
+                    .or_insert_with(|| (0, snippet(sent)));
+                entry.0 += 1;
+            }
+        }
+    }
+    let mut out: Vec<TextCandidate> = counts
+        .into_values()
+        .filter(|(_, c, _, _)| *c >= min_count.max(1))
+        .map(|(text, count, kind, sample_context)| TextCandidate {
+            text,
+            count,
+            kind: kind.to_string(),
+            sample_context,
+        })
+        .collect();
+    if lowercase_min_count > 0 {
+        for (bg, (count, sample_context)) in bigram_counts {
+            if count >= lowercase_min_count {
+                out.push(TextCandidate {
+                    text: bg,
+                    count,
+                    kind: "lowercase_term".to_string(),
+                    sample_context,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.text.cmp(&b.text)));
+    out.truncate(max_items);
+    out
+}

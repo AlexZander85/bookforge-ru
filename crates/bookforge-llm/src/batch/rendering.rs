@@ -1257,7 +1257,7 @@ pub(super) fn render_batch_glossary(
         GlossaryFormat::Json => {
             let rendered = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
             format!(
-                "Active batch glossary constraints (must be honored throughout this batch wherever applicable):\n{rendered}"
+                "Active batch glossary constraints (prefer these approved terms whenever they fit the context; never distort the author's meaning to force one):\n{rendered}"
             )
         }
         GlossaryFormat::Prose => {

@@ -5,7 +5,9 @@
 
 pub use bookforge_core::style::BookGenre;
 use bookforge_ru_qa::{
-    INSTRUCT_FICTION_FULL, INSTRUCT_NONFICTION_FULL, NEGATIVE_RULES_BLOCK, few_shot_for_genre,
+    COMMON_RULES_FULL, CRITIC_PROMPT_TEMPLATE, EDITOR_PROMPT_TEMPLATE, INSTRUCT_FICTION_FULL,
+    INSTRUCT_NONFICTION_FULL, NEGATIVE_RULES_BLOCK, PROOFREADER_PROMPT_TEMPLATE,
+    few_shot_for_genre,
 };
 
 pub fn is_russian_target(target_language: &str) -> bool {
@@ -52,6 +54,7 @@ pub fn russian_system_addendum_for_genre(style_hint: &str, genre: Option<BookGen
     let few_shot = few_shot_for_genre(genre);
     format!(
         "\n\n[RU LITERARY & EDITORIAL CONTRACT]\n\
+{COMMON_RULES_FULL}\n\n\
 {genre_block}\n\n\
 {NEGATIVE_RULES_BLOCK}\n\n\
 GENDER, NAMES & TYPOGRAPHY (STRICT):\n\
@@ -61,6 +64,37 @@ GENDER, NAMES & TYPOGRAPHY (STRICT):\n\
 - Сохраняй точные имена, количество и вложенность инлайн-маркеров; порядок маркеров переноси свободно по грамматике русского языка.\n\
 - Не смешивай алфавиты внутри слова (никаких «dошло»).\n\n{few_shot}"
     )
+}
+
+/// Russian editorial stage role (critic/editor/proofreader) wired into the
+/// double-check prompts (`LIT-09`/`F10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuEditorialStage {
+    Critic,
+    Editor,
+    Proofreader,
+}
+
+pub fn russian_stage_prompt(stage: RuEditorialStage) -> &'static str {
+    match stage {
+        RuEditorialStage::Critic => CRITIC_PROMPT_TEMPLATE,
+        RuEditorialStage::Editor => EDITOR_PROMPT_TEMPLATE,
+        RuEditorialStage::Proofreader => PROOFREADER_PROMPT_TEMPLATE,
+    }
+}
+
+pub fn inject_ru_stage_prompt(system: &mut String, target_language: &str, stage: RuEditorialStage) {
+    if !is_russian_target(target_language) {
+        return;
+    }
+    let marker = format!("[RU STAGE: {stage:?}]");
+    if system.contains(&marker) {
+        return;
+    }
+    system.push_str("\n\n");
+    system.push_str(&marker);
+    system.push('\n');
+    system.push_str(russian_stage_prompt(stage));
 }
 
 pub fn inject_ru_system_addendum(system: &mut String, target_language: &str, style_hint: &str) {

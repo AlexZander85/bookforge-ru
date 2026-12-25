@@ -1533,7 +1533,9 @@ pub(crate) fn render_glossary_prose(entries: &[GlossaryPromptTerm]) -> String {
     if entries.is_empty() {
         return String::new();
     }
-    let mut out = String::from("Active glossary constraints (must be honored):\n");
+    let mut out = String::from(
+        "Active glossary constraints (prefer these approved terms; keep the author's meaning and natural Russian):\n",
+    );
     for entry in entries {
         out.push_str("- \"");
         out.push_str(&entry.source);

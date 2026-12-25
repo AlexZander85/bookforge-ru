@@ -734,6 +734,11 @@ where
             .unwrap_or(""),
         config.style.as_ref().and_then(|s| s.genre),
     );
+    crate::ru_prompts::inject_ru_stage_prompt(
+        &mut rendered.system,
+        &config.target_language,
+        crate::ru_prompts::RuEditorialStage::Proofreader,
+    );
     let (runtime_config_revision, provider_max_attempts) = config.request_runtime_metadata();
     let response = provider
         .complete(CompletionRequest {
@@ -867,6 +872,11 @@ where
             .map(|s| s.rendered_block.as_str())
             .unwrap_or(""),
         config.style.as_ref().and_then(|s| s.genre),
+    );
+    crate::ru_prompts::inject_ru_stage_prompt(
+        &mut rendered.system,
+        &config.target_language,
+        crate::ru_prompts::RuEditorialStage::Critic,
     );
 
     wait_for_double_check_pause(config, "double-check audit").await?;
@@ -1036,6 +1046,11 @@ where
             .map(|s| s.rendered_block.as_str())
             .unwrap_or(""),
         config.style.as_ref().and_then(|s| s.genre),
+    );
+    crate::ru_prompts::inject_ru_stage_prompt(
+        &mut rendered.system,
+        &config.target_language,
+        crate::ru_prompts::RuEditorialStage::Editor,
     );
 
     wait_for_double_check_pause(config, "double-check correction").await?;

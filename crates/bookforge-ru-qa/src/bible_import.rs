@@ -3,7 +3,7 @@
 //! Preserves `narrative_voice`, `name_rules`, `term_rules`, character genders,
 //! speech patterns, and series continuity across all 8 verified Bibles.
 
-use crate::prompts_ru::{format_character_gender_ru, normalize_gender};
+use crate::prompts_ru::{format_characters_block_ru, normalize_gender};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -23,6 +23,8 @@ pub struct LegacyBible {
     pub subgenres: Vec<String>,
     pub narrative_voice: String,
     pub style_note: String,
+    #[serde(default)]
+    pub narrator_gender: Option<String>,
     pub name_rules: Vec<(String, String)>,
     pub term_rules: Vec<(String, String)>,
     /// Unstructured prose guidelines (kept so nothing from legacy Bibles is dropped).
@@ -40,19 +42,10 @@ impl LegacyBible {
     }
 
     pub fn characters_prompt_block(&self) -> String {
-        let lines: Vec<String> = self
-            .characters
-            .iter()
-            .filter_map(|c| {
-                let g = c.gender.as_deref()?;
-                format_character_gender_ru(&c.name_ru, g)
-            })
-            .collect();
-        if lines.is_empty() {
-            String::new()
-        } else {
-            format!("<characters>\n{}\n</characters>", lines.join("\n"))
-        }
+        format_characters_block_ru(self.characters.iter().filter_map(|c| {
+            let g = c.gender.as_deref()?;
+            Some((c.name_ru.as_str(), g))
+        }))
     }
 
     pub fn glossary_pairs(&self) -> Vec<(String, String)> {
@@ -188,11 +181,18 @@ pub fn from_value(val: &Value) -> LegacyBible {
     let (name_rules, raw_name_rules) = parse_rules_field(obj.get("name_rules"));
     let (term_rules, raw_term_rules) = parse_rules_field(obj.get("term_rules"));
 
+    let raw_narrator = get_str("narrator_gender");
+    let narrator_gender = if raw_narrator.is_empty() {
+        None
+    } else {
+        Some(raw_narrator)
+    };
     LegacyBible {
         genre: get_str("genre"),
         subgenres,
         narrative_voice: get_str("narrative_voice"),
         style_note: get_str("style_note"),
+        narrator_gender,
         name_rules,
         term_rules,
         raw_name_rules,

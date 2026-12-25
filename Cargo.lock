@@ -327,6 +327,7 @@ version = "3.0.0"
 dependencies = [
  "clap",
  "quick-xml",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

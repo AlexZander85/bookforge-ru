@@ -43,7 +43,7 @@ static DATE_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("regex")
 });
 static EN_FRAGMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^('s\b|['\-/+$€£%&:;,\.\(\)\[\]]|\s)").expect("regex"));
+    LazyLock::new(|| Regex::new(r##"^('s\b|['\-/+$€£%&:;,\.\(\)\[\]!"#<>]|\s)"##).expect("regex"));
 static RU_OPTION_JUNK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/|(?i)[a-z]{2,}").expect("regex"));
 
@@ -171,6 +171,44 @@ impl MasterGlossary {
         self.entries.values()
     }
 
+    /// Match glossary EN terms in `text` using one Aho-Corasick pass with
+    /// strict word boundaries (`land` never matches `island`, `plan` never
+    /// matches `planet`). Returns lowercase matched EN terms (`F65`).
+    pub fn matched_terms_in_text(&self, text: &str) -> std::collections::HashSet<String> {
+        use aho_corasick::{AhoCorasickBuilder, MatchKind};
+        let mut keys: Vec<&str> = self.entries.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        if keys.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        let ac = match AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build(&keys)
+        {
+            Ok(a) => a,
+            Err(_) => return std::collections::HashSet::new(),
+        };
+        let mut matched = std::collections::HashSet::new();
+        for m in ac.find_iter(text) {
+            let start = m.start();
+            let end = m.end();
+            let prev_alnum = text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+            let next_alnum = text[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
+            if prev_alnum || next_alnum {
+                continue;
+            }
+            matched.insert(keys[m.pattern().as_usize()].to_string());
+        }
+        matched
+    }
+
     /// Write a pre-cleaned glossary as sorted, compact, gzip-compressed TSV
     /// (`en_term\tru_options\tscore`), keeping all genre tags intact.
     pub fn write_tsv_gz(&self, out_path: &Path) -> Result<usize, std::io::Error> {
@@ -191,7 +229,7 @@ impl MasterGlossary {
     pub fn load_tsv_gz_bytes(
         bytes: &[u8],
         min_score: f64,
-        genre_tag: &str,
+        _genre_tag: &str,
         morph: Option<&MorphEngine>,
     ) -> Result<Self, std::io::Error> {
         let reader = BufReader::new(GzDecoder::new(bytes));
@@ -214,11 +252,36 @@ impl MasterGlossary {
                 continue;
             }
             if let Some(m) = morph {
-                let best = select_best_term(ru_opts, genre_tag);
-                if !best.is_empty() && !m.ru_phrase_has_valid_agreement(&best) {
+                let mut kept = Vec::new();
+                for raw in ru_opts.split(" || ") {
+                    let v = raw.trim();
+                    if v.is_empty() {
+                        continue;
+                    }
+                    let (term, _tag) = v.split_once("::").unwrap_or((v, "gen"));
+                    let t = term.trim();
+                    if t.is_empty() || RU_OPTION_JUNK_RE.is_match(t) {
+                        continue;
+                    }
+                    if !m.ru_phrase_has_valid_agreement(t) {
+                        continue;
+                    }
+                    kept.push(v);
+                }
+                if kept.is_empty() {
                     stats.dropped_bad_agreement += 1;
                     continue;
                 }
+                entries.insert(
+                    en.to_lowercase(),
+                    MasterGlossaryEntry {
+                        en_term: en.to_string(),
+                        ru_options: kept.join(" || "),
+                        score,
+                    },
+                );
+                stats.kept_rows += 1;
+                continue;
             }
             entries.insert(
                 en.to_lowercase(),
@@ -379,5 +442,50 @@ mod tests {
         assert!(morph.ru_phrase_has_valid_agreement("миллиард долларов"));
         assert!(morph.ru_phrase_has_valid_agreement("номер телефона"));
         assert!(morph.ru_phrase_has_valid_agreement("планета Земля"));
+    }
+}
+
+#[cfg(test)]
+mod wave4_tests {
+    use super::*;
+
+    #[test]
+    fn f13_rejects_leading_punctuation_and_bad_three_word_rows() {
+        let tmp = std::env::temp_dir().join("bookforge_glossary_f13_test.csv");
+        let csv = "en,ru,score\n# american day,#американский день,0.95\n100 woman,сотня женщина::lit,0.95\nfirst woman,самый первый женщина::lit,0.95\npart water,часть вода::lit,0.95\nclean term,чистый термин::lit,0.95\n";
+        std::fs::write(&tmp, csv).expect("write csv");
+        let morph = MorphEngine::bundled().expect("morph");
+        let mg = MasterGlossary::load_csv(&tmp, 0.70, "lit", Some(&morph)).expect("load csv");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(mg.lookup("clean term", "lit").is_some());
+        assert!(mg.lookup("# american day", "lit").is_none());
+        assert!(mg.lookup("100 woman", "lit").is_none());
+        assert!(mg.lookup("first woman", "lit").is_none());
+        assert!(mg.lookup("part water", "lit").is_none());
+        assert_eq!(mg.stats.kept_rows, 1);
+    }
+
+    #[test]
+    fn f65_matched_terms_in_text_respects_word_boundaries() {
+        let mut entries = HashMap::new();
+        for (en, ru) in [("plan", "план"), ("land", "земля")] {
+            entries.insert(
+                en.to_string(),
+                MasterGlossaryEntry {
+                    en_term: en.to_string(),
+                    ru_options: format!("{ru}::lit"),
+                    score: 0.9,
+                },
+            );
+        }
+        let mg = MasterGlossary {
+            entries,
+            stats: MasterGlossaryStats::default(),
+        };
+        let matched = mg.matched_terms_in_text("The planet and the island were far away.");
+        assert!(matched.is_empty(), "substrings must not match: {matched:?}");
+        let matched = mg.matched_terms_in_text("The plan for the land.");
+        assert!(matched.contains("plan"));
+        assert!(matched.contains("land"));
     }
 }

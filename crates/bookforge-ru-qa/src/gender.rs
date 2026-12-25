@@ -95,29 +95,26 @@ pub fn honorific_gender(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Fast heuristic check for immediate `<Subject> <past-tense verb>` slips
+/// Fast heuristic check for `<Subject> ... <past-tense verb>` slips
 /// respecting quote/colon barriers (`«Привет», — спросил он` won't attribute
-/// across quotes). For full dependency-parsed checking across long clauses,
-/// supply `ru-syntax.bin` with `--features syntax`.
+/// across quotes). Uses `rumorph` UPOS (`VERB`/`AUX`/`ADJ`) so nouns ending
+/// in `-л` (`Вашти стол.`) are never mistaken for verbs (`F42`).
 pub fn check_adjacent_gender_slips(
     text: &str,
     characters: &[(String, String)],
 ) -> Vec<GenderIssue> {
-    let mut char_map: HashMap<String, &'static str> = HashMap::new();
-    for (name, raw_g) in characters {
-        if let Some(g) = normalize_gender(raw_g)
-            && matches!(g, "he" | "she")
-            && let Some(head) = name.split_whitespace().last()
-        {
-            let key = head.to_lowercase();
-            // Drop ambiguous surname shared by characters of different genders.
-            if char_map.get(&key).is_some_and(|&prev| prev != g) {
-                char_map.remove(&key);
-            } else {
-                char_map.insert(key, g);
-            }
-        }
+    match crate::morph_qa::MorphEngine::bundled() {
+        Ok(morph) => check_adjacent_gender_slips_with_morph(text, characters, &morph),
+        Err(_) => Vec::new(),
     }
+}
+
+pub fn check_adjacent_gender_slips_with_morph(
+    text: &str,
+    characters: &[(String, String)],
+    morph: &crate::morph_qa::MorphEngine,
+) -> Vec<GenderIssue> {
+    let char_map = build_character_map(characters);
     if char_map.is_empty() {
         return Vec::new();
     }
@@ -127,9 +124,7 @@ pub fn check_adjacent_gender_slips(
         .split(|c: char| BARRIER_CHARS.contains(&c) || matches!(c, '.' | '!' | '?' | '…' | '\n'))
     {
         let tokens: Vec<&str> = WORD_RE.find_iter(clause).map(|m| m.as_str()).collect();
-        for pair in tokens.windows(2) {
-            let subj = pair[0];
-            let verb = pair[1];
+        for (i, subj) in tokens.iter().enumerate() {
             // Only treat capitalized subjects as proper names.
             if !subj.chars().next().is_some_and(char::is_uppercase) {
                 continue;
@@ -137,31 +132,148 @@ pub fn check_adjacent_gender_slips(
             let Some(&expected) = char_map.get(&subj.to_lowercase()) else {
                 continue;
             };
-            // Only inspect Russian past-tense verbs ending in `-л`, `-ла`, `-лся`, `-лась`.
-            let v_low = verb.to_lowercase();
-            let looks_past = v_low.ends_with('л')
-                || v_low.ends_with("ла")
-                || v_low.ends_with("лся")
-                || v_low.ends_with("лась");
-            if !looks_past {
-                continue;
-            }
-            let Some(found) = slavic_form_gender(&v_low) else {
-                continue;
-            };
-            let wrong =
-                (expected == "she" && found == "Masc") || (expected == "he" && found == "Fem");
-            if wrong {
-                issues.push(GenderIssue {
-                    character_ru: subj.to_string(),
-                    expected_gender: expected.to_string(),
-                    verb: verb.to_string(),
-                    found_gender: found.to_string(),
-                });
+            for verb in tokens.iter().skip(i + 1).take(4) {
+                let v_low = verb.to_lowercase();
+                if !is_ru_verb_or_adj(&v_low, morph) {
+                    continue;
+                }
+                let Some(found) = slavic_form_gender(&v_low) else {
+                    continue;
+                };
+                let wrong = match expected {
+                    "she" => found == "Masc",
+                    "he" => found == "Fem",
+                    "they" => true,
+                    _ => false,
+                };
+                if wrong {
+                    issues.push(GenderIssue {
+                        character_ru: subj.to_string(),
+                        expected_gender: expected.to_string(),
+                        verb: verb.to_string(),
+                        found_gender: found.to_string(),
+                    });
+                }
+                break;
             }
         }
     }
     issues
+}
+
+/// `LIT-14`: first-person past-tense agreement (`я подошёл` vs narrator `f`).
+pub fn check_first_person_gender_slips(text: &str, narrator_gender: &str) -> Vec<GenderIssue> {
+    match crate::morph_qa::MorphEngine::bundled() {
+        Ok(morph) => check_first_person_gender_slips_with_morph(text, narrator_gender, &morph),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn check_first_person_gender_slips_with_morph(
+    text: &str,
+    narrator_gender: &str,
+    morph: &crate::morph_qa::MorphEngine,
+) -> Vec<GenderIssue> {
+    let Some(expected) = normalize_gender(narrator_gender) else {
+        return Vec::new();
+    };
+    if !matches!(expected, "he" | "she" | "they") {
+        return Vec::new();
+    }
+    let mut issues = Vec::new();
+    for clause in text
+        .split(|c: char| BARRIER_CHARS.contains(&c) || matches!(c, '.' | '!' | '?' | '…' | '\n'))
+    {
+        let tokens: Vec<&str> = WORD_RE.find_iter(clause).map(|m| m.as_str()).collect();
+        for (i, token) in tokens.iter().enumerate() {
+            if token.to_lowercase() != "я" {
+                continue;
+            }
+            for verb in tokens.iter().skip(i + 1).take(4) {
+                let v_low = verb.to_lowercase();
+                if !is_ru_verb_or_adj(&v_low, morph) {
+                    continue;
+                }
+                let Some(found) = slavic_form_gender(&v_low) else {
+                    continue;
+                };
+                let wrong = match expected {
+                    "she" => found == "Masc",
+                    "he" => found == "Fem",
+                    "they" => true,
+                    _ => false,
+                };
+                if wrong {
+                    issues.push(GenderIssue {
+                        character_ru: "я".to_string(),
+                        expected_gender: expected.to_string(),
+                        verb: verb.to_string(),
+                        found_gender: found.to_string(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    issues
+}
+
+fn is_ru_verb_or_adj(word: &str, morph: &crate::morph_qa::MorphEngine) -> bool {
+    morph.ru_dict().analyze(word).iter().any(|p| {
+        morph
+            .ru_dict()
+            .ud_tag(p.ud)
+            .is_some_and(|tag| matches!(tag.pos(), "VERB" | "AUX" | "ADJ"))
+    })
+}
+
+fn build_character_map(characters: &[(String, String)]) -> HashMap<String, &'static str> {
+    const HONORIFICS: &[&str] = &[
+        "mr",
+        "mrs",
+        "ms",
+        "miss",
+        "dr",
+        "sir",
+        "madam",
+        "lord",
+        "lady",
+        "prof",
+        "господин",
+        "госпожа",
+        "мистер",
+        "миссис",
+        "мисс",
+        "доктор",
+        "сэр",
+        "лорд",
+        "леди",
+        "мадам",
+    ];
+    let mut char_map: HashMap<String, &'static str> = HashMap::new();
+    for (name, raw_g) in characters {
+        let Some(g) = normalize_gender(raw_g) else {
+            continue;
+        };
+        if !matches!(g, "he" | "she" | "they") {
+            continue;
+        }
+        for token in name.split_whitespace() {
+            let key = token
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if key.chars().count() < 2 || HONORIFICS.contains(&key.as_str()) {
+                continue;
+            }
+            // Drop ambiguous tokens shared by characters of different genders.
+            if char_map.get(&key).is_some_and(|&prev| prev != g) {
+                char_map.remove(&key);
+            } else {
+                char_map.insert(key, g);
+            }
+        }
+    }
+    char_map
 }
 
 /// Full neural BiLSTM Russian dependency-parsed gender agreement checker
@@ -193,20 +305,7 @@ impl RuSyntaxChecker {
         characters: &[(String, String)],
         morph: &crate::morph_qa::MorphEngine,
     ) -> Vec<GenderIssue> {
-        let mut char_map: HashMap<String, &'static str> = HashMap::new();
-        for (name, raw_g) in characters {
-            if let Some(g) = normalize_gender(raw_g)
-                && matches!(g, "he" | "she")
-                && let Some(head) = name.split_whitespace().last()
-            {
-                let key = head.to_lowercase();
-                if char_map.get(&key).is_some_and(|&prev| prev != g) {
-                    char_map.remove(&key);
-                } else {
-                    char_map.insert(key, g);
-                }
-            }
-        }
+        let char_map = build_character_map(characters);
         if char_map.is_empty() {
             return Vec::new();
         }
@@ -295,8 +394,12 @@ impl RuSyntaxChecker {
                     let Some(found) = slavic_form_gender(&v_low) else {
                         continue;
                     };
-                    let wrong = (expected == "she" && found == "Masc")
-                        || (expected == "he" && found == "Fem");
+                    let wrong = match expected {
+                        "she" => found == "Masc",
+                        "he" => found == "Fem",
+                        "they" => true,
+                        _ => false,
+                    };
                     if wrong {
                         issues.push(GenderIssue {
                             character_ru: subj,
@@ -338,5 +441,31 @@ mod syntax_tests {
                 .any(|i| i.verb == "сказал" && i.expected_gender == "she"),
             "expected slip on `сказал`, got {issues:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod gender_tests {
+    use super::*;
+
+    #[test]
+    fn f42_upos_prevents_noun_false_positive_and_catches_verb() {
+        let chars = vec![("Вашти".to_string(), "she".to_string())];
+        let noun = check_adjacent_gender_slips("Вашти стол.", &chars);
+        assert!(noun.is_empty(), "стол is NOUN: {noun:?}");
+        let verb = check_adjacent_gender_slips("Вашти тихо сказал.", &chars);
+        assert_eq!(verb.len(), 1);
+        assert_eq!(verb[0].verb, "сказал");
+    }
+
+    #[test]
+    fn lit14_first_person_narrator_gender_and_full_name_index() {
+        let slip = check_first_person_gender_slips("Я подошёл к двери.", "f");
+        assert_eq!(slip.len(), 1);
+        assert_eq!(slip[0].verb, "подошёл");
+        assert!(check_first_person_gender_slips("Я подошла к двери.", "f").is_empty());
+        let chars = vec![("Мария Иванова".to_string(), "she".to_string())];
+        let by_first = check_adjacent_gender_slips("Мария сказал тихо.", &chars);
+        assert_eq!(by_first.len(), 1);
     }
 }

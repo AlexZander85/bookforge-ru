@@ -16,9 +16,15 @@ static PROMPT_LEAK_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid regex")
 });
+static MARKER_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<m(\d+)>").expect("valid regex"));
+static MARKER_CLOSE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"</m(\d+)>").expect("valid regex"));
+static QUOTED_SPAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r##"«[^»]*»|"[^"]*"|„[^“]*“|“[^”]*”"##).expect("valid regex"));
 static CHAT_ARTIFACT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\bконечно!|\bотличный вопрос|\bрад помочь|\bнадеюсь,?\s+(?:это|что это)\b[^.!?\n]{0,20}полезн|\bдавайте разбер[её]мся|\bхотите,?\s+чтобы я\b|\bесли нужно,?\s+(?:я )?могу\b|:contentReference|oai_citation|oaicite|utm_source=(?:chatgpt|openai)|turn\d+(?:search|fetch|file)\d+|citeturn|【\d+|</?think>|\[citation:\d+\]|вот (?:мой |ваш )?перевод|here is the translation|как ии|as an ai",
+        r"(?i)\bотличный вопрос|\bнадеюсь,?\s+(?:это|что это)\b[^.!?\n]{0,20}полезн|\bхотите,?\s+чтобы я\b|\bесли нужно,?\s+(?:я )?могу\b|:contentReference|oai_citation|oaicite|utm_source=(?:chatgpt|openai)|turn\d+(?:search|fetch|file)\d+|citeturn|【\d+|</?think>|\[citation:\d+\]|вот (?:мой |ваш )?перевод|here is the translation|как ии|as an ai",
     )
     .expect("valid regex")
 });
@@ -33,11 +39,51 @@ fn is_ascii_latin(c: char) -> bool {
 
 fn is_whitelisted_latin(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
-    if matches!(lower.as_str(), "magnum" | "opus" | "vs" | "ok") {
+    // Explicit Latin phrases, biological taxa, and common abbreviations.
+    const LATIN_WORDS: &[&str] = &[
+        "magnum",
+        "opus",
+        "vs",
+        "ok",
+        "ad",
+        "hoc",
+        "de",
+        "facto",
+        "jure",
+        "vice",
+        "versa",
+        "et",
+        "al",
+        "status",
+        "quo",
+        "homo",
+        "sapiens",
+        "in",
+        "vitro",
+        "vivo",
+        "a",
+        "priori",
+        "posteriori",
+        "per",
+        "se",
+        "sui",
+        "generis",
+        "nota",
+        "bene",
+        "circa",
+        "pro",
+        "tempore",
+    ];
+    if LATIN_WORDS.contains(&lower.as_str()) {
         return true;
     }
-    let len = word.chars().count();
-    (2..=5).contains(&len) && word.chars().all(|c| c.is_ascii_uppercase())
+    const ABBREVIATIONS: &[&str] = &[
+        "NASA", "USA", "US", "UK", "EU", "UN", "FBI", "CIA", "CEO", "CFO", "CTO", "AI", "ML",
+        "DNA", "RNA", "MRI", "HIV", "HTML", "HTTP", "HTTPS", "JSON", "API", "LLM", "ISBN", "URL",
+        "PDF", "EPUB", "OCR", "GPS", "TV", "DVD", "PC", "OS", "CPU", "GPU", "RAM", "USB", "VIP",
+        "FAQ", "DIY", "CEO", "NASA", "NATO", "WHO", "IMF", "GDP", "IPO", "MVP", "SOS", "AKA",
+    ];
+    ABBREVIATIONS.contains(&word)
 }
 
 fn mask_markup(text: &str) -> String {
@@ -80,15 +126,83 @@ pub fn find_unexpected_latin_words(text: &str, protected: &HashSet<String>) -> V
 }
 
 pub fn find_prompt_leaks(text: &str) -> Vec<String> {
-    PROMPT_LEAK_RE
+    let mut out: Vec<String> = PROMPT_LEAK_RE
         .find_iter(text)
         .map(|m| m.as_str().to_string())
-        .collect()
+        .collect();
+    out.extend(find_unpaired_markers(text));
+    out
 }
 
+/// Detects leaked BookForge inline markers that are not properly paired
+/// (`<m1>` without `</m1>`), while allowing valid paired markup (`F22`).
+pub fn find_unpaired_markers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let closes: HashSet<String> = MARKER_CLOSE_RE
+        .captures_iter(text)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .collect();
+    for cap in MARKER_OPEN_RE.captures_iter(text) {
+        let id = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+        if !closes.contains(id) {
+            out.push(
+                cap.get(0)
+                    .map(|m| m.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+    }
+    out
+}
+
+/// CHAT artifacts are scanned outside dialogue lines (`^— `, `- `, quotes)
+/// so ordinary Russian direct speech never raises a false `CHAT-ARTIFACT`.
 pub fn find_chat_artifacts(text: &str) -> Vec<String> {
-    CHAT_ARTIFACT_RE
-        .find_iter(text)
-        .map(|m| m.as_str().to_string())
-        .collect()
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('—')
+            || trimmed.starts_with('–')
+            || trimmed.starts_with('-')
+            || trimmed.starts_with('«')
+            || trimmed.starts_with('"')
+        {
+            continue;
+        }
+        let masked = QUOTED_SPAN_RE.replace_all(line, " ");
+        for m in CHAT_ARTIFACT_RE.find_iter(&masked) {
+            out.push(m.as_str().to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lit08_f20_dialogue_replies_are_not_chat_artifacts() {
+        assert!(find_chat_artifacts("— Конечно! — сказал он.").is_empty());
+        assert!(find_chat_artifacts("— Рад помочь, — ответил он.").is_empty());
+        assert!(!find_chat_artifacts("Вот перевод:").is_empty());
+        assert!(!find_chat_artifacts("oai_citation").is_empty());
+    }
+
+    #[test]
+    fn lit21_f22_explicit_latin_whitelist_and_marker_leaks() {
+        let protected = HashSet::new();
+        assert!(find_unexpected_latin_words("Это de facto правило.", &protected).is_empty());
+        assert_eq!(
+            find_unexpected_latin_words("Он сказал WTF.", &protected),
+            vec!["WTF"]
+        );
+        assert!(find_prompt_leaks("Текст с <m1>маркером").contains(&"<m1>".to_string()));
+        assert!(
+            !find_prompt_leaks("Текст с <m1>парным</m1> маркером")
+                .iter()
+                .any(|s| s == "<m1>")
+        );
+    }
 }

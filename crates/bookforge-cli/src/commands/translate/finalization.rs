@@ -241,6 +241,15 @@ where
         }
     }
 
+    // LIT-09/F09: safe Russian typography is applied after translation and
+    // after any surgical review patches, before the EPUB is published.
+    if bookforge_llm::is_russian_target(&config.target_language) {
+        let changed = apply_russian_postprocess_to_translations(translations);
+        if !changed.is_empty() {
+            persist_corrected_translations(store, &job.id, run_config, translations, &changed)?;
+        }
+    }
+
     // The performance report reads the JSONL log while the reporter is still running.
     progress.flush().await?;
     let _publication = crate::commands::output::lock_job(store, &job.id)?;
@@ -355,6 +364,10 @@ pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
     if !changed.is_empty() {
         persist_corrected_translations(store, &job.id, run_config, translations, &changed)?;
     }
+    let post_changed = apply_russian_postprocess_to_translations(translations);
+    if !post_changed.is_empty() {
+        persist_corrected_translations(store, &job.id, run_config, translations, &post_changed)?;
+    }
     for line in ru_full_review_stdout_lines(cli_args.ui, &job.id, &outcome.report, true) {
         println!("{line}");
     }
@@ -374,6 +387,23 @@ pub(crate) fn ru_full_review_stdout_lines(
     } else {
         Vec::new()
     }
+}
+
+/// Apply safe Russian typography (`LIT-09`/`F09`) to every translated block.
+pub(crate) fn apply_russian_postprocess_to_translations(
+    translations: &mut [SegmentTranslation],
+) -> Vec<String> {
+    let mut changed = std::collections::BTreeSet::new();
+    for translation in translations.iter_mut() {
+        for block in translation.blocks.iter_mut() {
+            let fixed = bookforge_ru_qa::postprocess_russian_text(&block.text);
+            if fixed != block.text {
+                block.text = fixed;
+                changed.insert(translation.segment_id.0.clone());
+            }
+        }
+    }
+    changed.into_iter().collect()
 }
 
 pub(crate) fn apply_review_patches_to_translations(
@@ -1056,6 +1086,23 @@ mod suspicious_tests {
             SegmentMetadata, SegmentSource, SegmentTextRun,
         },
     };
+
+    #[test]
+    fn lit09_f09_postprocess_applies_safe_typography_to_translations() {
+        let segment = test_segment("typo", 0, "Hello...");
+        let mut translations = vec![test_translation(
+            &segment,
+            "-Привет... Он любит свою работу.",
+            "translate_segment",
+            SegmentStatus::Succeeded,
+        )];
+        let changed = apply_russian_postprocess_to_translations(&mut translations);
+        assert_eq!(changed, vec!["typo".to_string()]);
+        assert_eq!(
+            translations[0].blocks[0].text,
+            "— Привет… Он любит свою работу."
+        );
+    }
 
     #[test]
     fn suspicious_candidates_include_each_targeting_signal() {

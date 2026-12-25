@@ -18,6 +18,16 @@ static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid regex")
 });
+static RU_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?u)[а-яё]+").expect("valid regex"));
+static COLLOQUIAL_HALF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bпол(?:овин[аы])?\s*([а-яё]+)(?:\s+(утра|ночи|дня|вечера))?")
+        .expect("valid regex")
+});
+static COLLOQUIAL_BEZ_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bбез\s+([а-яё]+|\d+)\s+([а-яё]+)(?:\s+(утра|ночи|дня|вечера))?")
+        .expect("valid regex")
+});
 
 const NUMBER_WORDS: &[(&str, &[&str])] = &[
     ("0", &["zero", "ноль", "нулев", "нулю", "нуле", "нуль"]),
@@ -104,7 +114,7 @@ const NUMBER_WORDS: &[(&str, &[&str])] = &[
     ("70", &["seventy", "семьдесят", "семидесят"]),
     ("80", &["eighty", "восемьдесят", "восьмидесят"]),
     ("90", &["ninety", "девяносто"]),
-    ("100", &["hundred", "сто", "сотн", "сотен", "сотни"]),
+    ("100", &["hundred", "сто", "ста", "сотн", "сотен", "сотни"]),
     ("1000", &["thousand", "тысяч"]),
     ("1000000", &["million", "миллион"]),
 ];
@@ -135,7 +145,15 @@ fn is_embedded_in_latin_term(text: &str, start: usize, end: usize) -> bool {
     prev_alnum || next_latin
 }
 
-fn extract_times(text: &str) -> Vec<(u32, u32)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeMention {
+    h: u32,
+    m: u32,
+    /// `Some(true)` = PM/evening/day, `Some(false)` = AM/morning/night, `None` = 24h/no marker.
+    marker: Option<bool>,
+}
+
+fn extract_times(text: &str) -> Vec<TimeMention> {
     let mut out = Vec::new();
     for cap in TIME_RE.captures_iter(text) {
         let Ok(mut h) = cap["h"].parse::<u32>() else {
@@ -147,24 +165,162 @@ fn extract_times(text: &str) -> Vec<(u32, u32)> {
         if h > 23 || m > 59 {
             continue;
         }
+        let mut marker = None;
         if let Some(ampm) = cap.name("ampm").map(|m| m.as_str().to_lowercase()) {
             let is_pm = ampm.starts_with('p') || ampm.contains("вечера") || ampm.contains("дня");
             let is_am = ampm.starts_with('a') || ampm.contains("утра") || ampm.contains("ночи");
-            if is_pm && h < 12 {
-                h += 12;
-            } else if is_am && h == 12 {
-                h = 0;
+            if is_pm {
+                marker = Some(true);
+                if h < 12 {
+                    h += 12;
+                }
+            } else if is_am {
+                marker = Some(false);
+                if h == 12 {
+                    h = 0;
+                }
             }
         }
-        out.push((h, m));
+        out.push(TimeMention { h, m, marker });
     }
     out
+}
+
+fn time_matches(src: &TimeMention, tgt: &TimeMention) -> bool {
+    if src.m != tgt.m {
+        return false;
+    }
+    match tgt.marker {
+        // Explicit AM/PM/time-of-day in Russian: strict equality, no +12 slack.
+        Some(_) => tgt.h == src.h,
+        // 24h or unmarked: allow 12h↔24h conversion.
+        None => tgt.h == src.h || (tgt.h + 12) % 24 == src.h || (src.h + 12) % 24 == tgt.h,
+    }
+}
+
+fn ru_number_word(word: &str) -> Option<u32> {
+    let w = word.to_lowercase().replace('ё', "е");
+    let n = match w.as_str() {
+        "один" | "одного" | "одной" | "первого" | "час" | "часа" | "часов" => {
+            1
+        }
+        "два" | "двух" | "второго" => 2,
+        "три" | "трех" | "третьего" => 3,
+        "четыре" | "четырех" | "четвертого" | "четверти" => 4,
+        "пять" | "пяти" | "пятого" => 5,
+        "шесть" | "шести" | "шестого" => 6,
+        "семь" | "семи" | "седьмого" => 7,
+        "восемь" | "восьми" | "восьмого" => 8,
+        "девять" | "девяти" | "девятого" => 9,
+        "десять" | "десяти" | "десятого" => 10,
+        "одиннадцать" | "одиннадцати" | "одиннадцатого" => 11,
+        "двенадцать" | "двенадцати" | "двенадцатого" => 12,
+        "пятнадцать" | "пятнадцати" => 15,
+        "двадцать" | "двадцати" => 20,
+        "тридцать" | "тридцати" => 30,
+        _ => word.parse::<u32>().ok()?,
+    };
+    Some(n)
+}
+
+fn time_of_day_marker(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.to_lowercase();
+    if s.contains("вечер") || s.contains("дн") {
+        Some(true)
+    } else if s.contains("утр") || s.contains("ноч") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Colloquial Russian time (`полшестого вечера`, `без двадцати шести вечера`).
+fn colloquial_time_matches(src: &TimeMention, tgt: &str) -> bool {
+    let src_h12 = src.h % 12;
+    for cap in COLLOQUIAL_HALF_RE.captures_iter(tgt) {
+        let Some(ord) = ru_number_word(&cap[1]) else {
+            continue;
+        };
+        let hour12 = ord.saturating_sub(1) % 12;
+        let marker = time_of_day_marker(cap.get(2).map(|m| m.as_str()));
+        if hour12 != src_h12 {
+            continue;
+        }
+        if let (Some(s), Some(t)) = (src.marker, marker)
+            && s != t
+        {
+            continue;
+        }
+        return true;
+    }
+    for cap in COLLOQUIAL_BEZ_RE.captures_iter(tgt) {
+        let Some(minus) = ru_number_word(&cap[1]) else {
+            continue;
+        };
+        let Some(ord) = ru_number_word(&cap[2]) else {
+            continue;
+        };
+        let hour12 = ord.saturating_sub(1) % 12;
+        let minute = (60u32).saturating_sub(minus);
+        let marker = time_of_day_marker(cap.get(3).map(|m| m.as_str()));
+        if hour12 != src_h12 || src.m.abs_diff(minute) > 5 {
+            continue;
+        }
+        if let (Some(s), Some(t)) = (src.marker, marker)
+            && s != t
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn normalize_yo_lower(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е")
+}
+
+fn token_matches_stem(token: &str, stem: &str) -> bool {
+    let t = normalize_yo_lower(token);
+    let s = normalize_yo_lower(stem);
+    if t == s {
+        return true;
+    }
+    let soft_stem = s.len() >= 4
+        && s.chars().next_back().is_some_and(|c| {
+            matches!(
+                c,
+                'б' | 'в'
+                    | 'г'
+                    | 'д'
+                    | 'ж'
+                    | 'з'
+                    | 'к'
+                    | 'л'
+                    | 'м'
+                    | 'н'
+                    | 'п'
+                    | 'р'
+                    | 'с'
+                    | 'т'
+                    | 'ф'
+                    | 'х'
+                    | 'ц'
+                    | 'ч'
+                    | 'ш'
+                    | 'щ'
+            )
+        });
+    soft_stem && t.starts_with(&s) && t.chars().count() <= s.chars().count() + 4
 }
 
 fn spelled_in_russian(norm_num: &str, ru_lower: &str) -> bool {
     for (key, stems) in NUMBER_WORDS {
         if *key == norm_num {
-            return stems.iter().any(|stem| ru_lower.contains(stem));
+            let tokens: Vec<&str> = RU_WORD_RE.find_iter(ru_lower).map(|m| m.as_str()).collect();
+            return stems
+                .iter()
+                .any(|stem| tokens.iter().any(|token| token_matches_stem(token, stem)));
         }
     }
     false
@@ -191,12 +347,13 @@ pub fn missing_numbers(src: &str, tgt: &str) -> Vec<String> {
     let tgt_lower = tgt.to_lowercase();
     let mut missing = Vec::new();
 
-    for (h, m) in &src_times {
+    for src_time in &src_times {
         let matched = tgt_times
             .iter()
-            .any(|(th, tm)| tm == m && (th == h || (*th + 12) % 24 == *h));
+            .any(|tgt_time| time_matches(src_time, tgt_time))
+            || colloquial_time_matches(src_time, tgt);
         if !matched {
-            missing.push(format!("{h}:{m:02}"));
+            missing.push(format!("{}:{:02}", src_time.h, src_time.m));
         }
     }
 
@@ -222,13 +379,50 @@ pub fn missing_numbers(src: &str, tgt: &str) -> Vec<String> {
         if spelled_in_russian(&norm, &tgt_lower) {
             continue;
         }
-        // Single-digit numbers are frequently rewritten idiomatically in prose.
-        if norm.len() == 1 && !m.as_str().contains('.') {
-            continue;
-        }
         if !missing.contains(&norm) {
             missing.push(norm);
         }
     }
     missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lit11_time_marker_and_colloquial_contract() {
+        assert_eq!(
+            missing_numbers("At 5:39 P.M. she left.", "В 5:39 утра она ушла."),
+            vec!["17:39"]
+        );
+        assert!(missing_numbers("At 5:39 P.M. she left.", "В 17:39 она ушла.").is_empty());
+        assert!(
+            missing_numbers(
+                "At 5:39 P.M. she left.",
+                "Около полшестого вечера она ушла."
+            )
+            .is_empty()
+        );
+        assert!(
+            missing_numbers(
+                "At 5:39 P.M. she left.",
+                "Около без двадцати шести вечера она ушла."
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn f41_spelled_in_russian_uses_word_boundaries() {
+        assert_eq!(
+            missing_numbers("Over 100 people.", "За столом люди."),
+            vec!["100"]
+        );
+        assert_eq!(
+            missing_numbers("There were 2 men.", "Двадцать мужчин пришли."),
+            vec!["2"]
+        );
+        assert!(missing_numbers("There were 2 men.", "Два мужчины пришли.").is_empty());
+    }
 }

@@ -14,6 +14,7 @@ thiserror.workspace = true
 quick-xml.workspace = true
 sha2.workspace = true
 zip.workspace = true
+regex = "1.11"
 clap = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
