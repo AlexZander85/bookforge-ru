@@ -270,6 +270,10 @@ fn run_keys_status() -> Result<()> {
         ru_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into()),
         en_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into())
     );
+    #[cfg(feature = "pdf-hayro")]
+    println!("PDF backend: hayro (pure Rust, no external Poppler required; --pdf-backend poppler available)");
+    #[cfg(not(feature = "pdf-hayro"))]
+    println!("PDF backend: poppler (external tools required)");
     #[cfg(feature = "ocr-rten")]
     {
         match bookforge_pdf::discover_rten_ocr_models() {

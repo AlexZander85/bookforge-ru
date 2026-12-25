@@ -99,15 +99,63 @@ pub struct ConvertOutcome {
     pub blocks_per_chapter: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfBackendKind {
+    #[default]
+    Auto,
+    Hayro,
+    Poppler,
+}
+
 pub fn convert_pdf_with_ocr(
     input: &Path,
     output: &Path,
     options: &ConvertOptions,
     ocr: Option<&dyn OcrEngine>,
 ) -> Result<ConvertOutcome> {
+    convert_pdf_with_backend(input, output, options, PdfBackendKind::Auto, ocr)
+}
+
+pub fn convert_pdf_with_backend(
+    input: &Path,
+    output: &Path,
+    options: &ConvertOptions,
+    backend: PdfBackendKind,
+    ocr: Option<&dyn OcrEngine>,
+) -> Result<ConvertOutcome> {
     ensure_distinct_paths(input, output)?;
-    let tools = PopplerTools::discover()?;
-    convert_pdf_with_tools(input, output, options, &tools, ocr)
+    match backend {
+        PdfBackendKind::Poppler => {
+            let tools = PopplerTools::discover()?;
+            convert_pdf_with_tools(input, output, options, &tools, ocr)
+        }
+        PdfBackendKind::Hayro => {
+            #[cfg(feature = "pdf-hayro")]
+            {
+                let hayro = crate::hayro_backend::HayroBackend::new();
+                convert_pdf_with_tools(input, output, options, &hayro, ocr)
+            }
+            #[cfg(not(feature = "pdf-hayro"))]
+            {
+                Err(PdfError::InvalidInput(
+                    "Hayro backend requested, but bookforge-pdf was built without feature 'pdf-hayro'"
+                        .to_string(),
+                ))
+            }
+        }
+        PdfBackendKind::Auto => {
+            #[cfg(feature = "pdf-hayro")]
+            {
+                let hayro = crate::hayro_backend::HayroBackend::new();
+                convert_pdf_with_tools(input, output, options, &hayro, ocr)
+            }
+            #[cfg(not(feature = "pdf-hayro"))]
+            {
+                let tools = PopplerTools::discover()?;
+                convert_pdf_with_tools(input, output, options, &tools, ocr)
+            }
+        }
+    }
 }
 
 fn convert_pdf_with_tools(

@@ -27,9 +27,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 ocrs = { version = "0.14.0", default-features = false, features = ["onnx", "rten"], optional = true }
 rten = { version = "0.28.0", default-features = false, features = ["onnx_format", "rten_format"], optional = true }
 
+# Optional pure-Rust PDF backend replacing external Poppler tools (Apache-2.0/MIT).
+hayro = { version = "0.10.0", optional = true }
+hayro-interpret = { version = "0.10.0", optional = true }
+hayro-syntax = { version = "0.10.0", optional = true }
+
 [features]
 default = []
 ocr-rten = ["dep:ocrs", "dep:rten"]
+pdf-hayro = ["dep:hayro", "dep:hayro-interpret", "dep:hayro-syntax"]
 
 [dev-dependencies]
 bookforge-epub = { version = "3.0.0", path = "../bookforge-epub" }

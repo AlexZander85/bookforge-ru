@@ -10,8 +10,8 @@
 
 `bookforge-ru` — автономная **pure-Rust** фабрика перевода книг **EN → RU** (EPUB и PDF → EPUB) с целью качества, близкого к профессиональному литературному переводу и редактуре.
 
-- **Ноль Python / spaCy / Natasha / pymorphy / Docker в рантайме.**
-- **Один бинарник:** `target\release\bookforge.exe` (~63 МБ, Rust Edition 2024).
+- **Ноль Python / spaCy / Natasha / pymorphy / Poppler / libpdfium / Docker в рантайме.**
+- **Один бинарник:** `target\release\bookforge.exe` (~75 МБ, Rust Edition 2024, pure Rust: PDF `hayro` + OCR `ocrs/rten` + сжатие JPEG + NLP/BiLSTM).
 - **Два режима оплаты API:**
   1. **Платный одноключевой:** Token Harbor (`deepseek-v4.1-flash-1214`, `https://tokenharbor.ai/v1`).
   2. **Бесплатный пул ключей Gemini:** ротация `GEMINI_API_KEY*` через `MultiKeyProvider` (`KeyManagerV106`) + калиброванный судья **`gemini-decision-2`** (`0` output tokens, Free Tier: 200 RPM / **50 000 TPM** / 10 000 RPD на ключ).
@@ -23,16 +23,21 @@
 ```text
 d:\translator\bookforge-ru\
 ├── Cargo.toml                           # Workspace (Edition 2024, resolver 3, Rust >=1.89)
-├── models/                              # В .gitignore! Локальные BiLSTM-модели (CC BY-SA 4.0)
-│   ├── ru-syntax.bin                    # 4.33 МБ — SergeyShk/ruSyntax 0.3.0
-│   └── en-syntax.bin                    # 2.98 МБ — SergeyShk/enSyntax 0.1.0
+├── models/                              # В .gitignore! Локальные веса (не коммитятся)
+│   ├── ru-syntax.bin                    # 4.33 МБ — SergeyShk/ruSyntax 0.3.0 (CC BY-SA 4.0)
+│   ├── en-syntax.bin                    # 2.98 МБ — SergeyShk/enSyntax 0.1.0 (CC BY-SA 4.0)
+│   ├── text-detection.onnx              # 2.38 МБ — robertknight/ocrs (CC BY-SA 4.0)
+│   └── text-recognition.onnx            # 9.26 МБ — robertknight/ocrs (CC BY-SA 4.0)
 ├── docs/RU_MIGRATION_LEDGER.md          # Реестр сохранения 1-в-1 (Dropped == 0)
 └── crates/
     ├── bookforge-core/                  # IR (Book/Section/Block), маркеры <...>, провайдеры и цены
     │   ├── pricing/providers.json       # + tokenharbor (deepseek-v4.1-flash-1214)
     │   └── src/providers.rs             # PROVIDER_ENDPOINT_DEFAULTS (+ tokenharbor)
     ├── bookforge-epub/                  # Чтение, валидация, детерминированная пересборка EPUB
-    ├── bookforge-pdf/                   # Конвертация PDF → EPUB
+    ├── bookforge-pdf/                   # Pure-Rust PDF → EPUB (feature `pdf-hayro`: hayro 0.10 + `<b>`/`<i>`),
+    │                                    # локальный OCR латиницы (`ocr-rten`: ocrs 0.14 + rten 0.28),
+    │                                    # автоудаление фоновых сканов (`strip_full_page_scan_figures`),
+    │                                    # PNG→JPEG сжатие иллюстраций (`image_compress.rs`), fallback Poppler
     ├── bookforge-store/                 # SQLite (rusqlite 0.41 bundled): jobs, segments, translations,
     │                                    # qa_findings (editorial_*), glossary_terms, кэш
     ├── bookforge-audio/                 # Опциональная генерация аудиокниг
@@ -127,6 +132,9 @@ flowchart TD
 | `aho-corasick` | `1.1.4` | Мульти-поиск терминов глоссария |
 | `rusyntax` | `0.3.0` | BiLSTM dependency parser RU (`models/ru-syntax.bin`, включён в `bookforge-cli`) |
 | `ensyntax` | `0.1.0` | BiLSTM dependency parser EN (`models/en-syntax.bin`, включён в `bookforge-cli`) |
+| `hayro` + `hayro-interpret` + `hayro-syntax` | `0.10.0` | Pure-Rust PDF парсер/рендерер (JBIG2/JPEG2000/CCITT, `#![forbid(unsafe_code)]`, замена Poppler) |
+| `ocrs` + `rten` | `0.14.0` / `0.28.0` | Pure-Rust локальный OCR латиницы (EN-сканы без GPU, `models/text-*.onnx`) |
+| `image` | `0.25` | Pure-Rust декодирование PNG и сжатие крупных непрозрачных иллюстраций в JPEG (`q=82`, `max 1400 px`) |
 
 ---
 
@@ -151,8 +159,13 @@ flowchart TD
 > Внимание: флаг целевого языка в `bookforge translate` — **`--target ru`** (не `--to ru`!).
 
 ```powershell
-# 1. Проверка ключей, моделей rusyntax/ensyntax и прокси (секреты не выводятся)
+# 1. Проверка ключей, бэкенда PDF (hayro), моделей rusyntax/ensyntax/ocrs и прокси (секреты не выводятся)
 bookforge.exe ru-qa keys-status
+
+# 1b. Конвертация PDF / скана в EPUB (pure-Rust hayro + локальный EN OCR, без Poppler)
+bookforge.exe convert book.pdf --out book_en.epub
+bookforge.exe convert scan.pdf --ocr-local --out book_en.epub
+# Запасной внешний бэкенд при необходимости: --pdf-backend poppler
 
 # 2. Индексация терминов EN и проверка пола Библии через ensyntax
 bookforge.exe ru-qa index-bible --source book.epub --bible book_bible.json --json bible_check.json

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use bookforge_pdf::{
     ColumnMode, ConvertOptions, HttpOcrClient, LowConfidenceMode, OcrConfig, OcrDialect, OcrEngine,
-    convert_pdf_with_ocr,
+    PdfBackendKind, convert_pdf_with_backend,
 };
 #[cfg(feature = "ocr-rten")]
 use bookforge_pdf::RtenOcrEngine;
@@ -83,6 +83,28 @@ pub struct ConvertArgs {
     /// Directory containing local `ocrs` model files (implies `--ocr-local`).
     #[arg(long)]
     pub ocr_models_dir: Option<PathBuf>,
+
+    /// PDF parsing/rendering backend: `auto` (pure-Rust `hayro` when built in),
+    /// `hayro`, or external `poppler`.
+    #[arg(long, value_enum, default_value_t = PdfBackendArg::Auto)]
+    pub pdf_backend: PdfBackendArg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PdfBackendArg {
+    Auto,
+    Hayro,
+    Poppler,
+}
+
+impl From<PdfBackendArg> for PdfBackendKind {
+    fn from(value: PdfBackendArg) -> Self {
+        match value {
+            PdfBackendArg::Auto => Self::Auto,
+            PdfBackendArg::Hayro => Self::Hayro,
+            PdfBackendArg::Poppler => Self::Poppler,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -269,8 +291,14 @@ pub async fn run(args: ConvertArgs) -> Result<()> {
         };
         #[cfg(not(feature = "ocr-rten"))]
         let engine: Option<&dyn OcrEngine> = http_ocr.as_ref().map(|client| client as &dyn OcrEngine);
-        convert_pdf_with_ocr(&conversion_input, &conversion_output, &options, engine)
-            .with_context(|| format!("converting {}", conversion_input.display()))
+        convert_pdf_with_backend(
+            &conversion_input,
+            &conversion_output,
+            &options,
+            args.pdf_backend.into(),
+            engine,
+        )
+        .with_context(|| format!("converting {}", conversion_input.display()))
     })
     .await
     .context("PDF conversion worker failed")??;

@@ -10,6 +10,8 @@
 pub mod bidi;
 pub mod convert;
 pub mod epub;
+#[cfg(feature = "pdf-hayro")]
+pub mod hayro_backend;
 pub mod image_compress;
 pub mod model;
 pub mod ocr;
@@ -20,7 +22,9 @@ pub mod reconstruct;
 pub mod report;
 pub mod tools;
 
-pub use convert::{ConvertOptions, ConvertOutcome, convert_pdf_with_ocr};
+pub use convert::{ConvertOptions, ConvertOutcome, PdfBackendKind, convert_pdf_with_backend, convert_pdf_with_ocr};
+#[cfg(feature = "pdf-hayro")]
+pub use hayro_backend::HayroBackend;
 pub use model::{
     ColumnMode, DocBlock, ImageAsset, ImageRegion, Line, LowConfidenceMode, Page, Span,
 };
