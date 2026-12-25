@@ -22,7 +22,9 @@ pub mod reconstruct;
 pub mod report;
 pub mod tools;
 
-pub use convert::{ConvertOptions, ConvertOutcome, PdfBackendKind, convert_pdf_with_backend, convert_pdf_with_ocr};
+pub use convert::{
+    ConvertOptions, ConvertOutcome, PdfBackendKind, convert_pdf_with_backend, convert_pdf_with_ocr,
+};
 #[cfg(feature = "pdf-hayro")]
 pub use hayro_backend::HayroBackend;
 pub use model::{

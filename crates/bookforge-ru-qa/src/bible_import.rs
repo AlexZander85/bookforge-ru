@@ -69,7 +69,7 @@ fn clean_term_value(v: &str) -> String {
         let tail = &s[pos + 2..];
         if let Some(inner) = tail.strip_suffix(')') {
             let trimmed = inner.trim();
-            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii()) {
+            if !trimmed.is_empty() && trimmed.is_ascii() {
                 return s[..pos].trim().to_string();
             }
         }

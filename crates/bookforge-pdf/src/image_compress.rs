@@ -6,8 +6,7 @@
 use std::io::Cursor;
 
 use image::{
-    DynamicImage, GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder,
-    imageops::FilterType,
+    DynamicImage, GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 
 use crate::model::{DocBlock, ImageAsset};
@@ -54,7 +53,8 @@ fn compress_asset_if_smaller(asset: &mut ImageAsset) -> Option<usize> {
     };
     let rgb = prepared.to_rgb8();
     let mut jpeg_bytes = Vec::with_capacity(asset.bytes.len() / 2);
-    let mut encoder = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg_bytes), FIGURE_JPEG_QUALITY);
+    let mut encoder =
+        JpegEncoder::new_with_quality(Cursor::new(&mut jpeg_bytes), FIGURE_JPEG_QUALITY);
     encoder.encode_image(&rgb).ok()?;
 
     // Keep JPEG only when it provides a meaningful size reduction (>= ~10%).
@@ -126,7 +126,10 @@ mod tests {
         }];
         let stats = compress_large_png_figures(&mut blocks);
         assert_eq!(stats.converted, 1);
-        assert!(stats.bytes_saved > orig_len / 2, "expected >50% saving: {stats:?}");
+        assert!(
+            stats.bytes_saved > orig_len / 2,
+            "expected >50% saving: {stats:?}"
+        );
         let DocBlock::Figure { image, .. } = &blocks[0] else {
             unreachable!()
         };
@@ -141,7 +144,11 @@ mod tests {
 
     #[test]
     fn skips_small_and_transparent_pngs() {
-        let small = encode_png(image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255])));
+        let small = encode_png(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([10, 20, 30, 255]),
+        ));
         let mut blocks = vec![DocBlock::Figure {
             image: make_asset(small),
             caption: None,
@@ -151,7 +158,12 @@ mod tests {
         let transparent = image::RgbaImage::from_fn(900, 600, |x, y| {
             let n = x.wrapping_mul(31).wrapping_add(y.wrapping_mul(17));
             let a = if x < 50 { 128 } else { 255 };
-            image::Rgba([(n % 255) as u8, ((n >> 3) % 255) as u8, ((n >> 5) % 255) as u8, a])
+            image::Rgba([
+                (n % 255) as u8,
+                ((n >> 3) % 255) as u8,
+                ((n >> 5) % 255) as u8,
+                a,
+            ])
         });
         let png = encode_png(transparent);
         assert!(png.len() > MIN_PNG_BYTES_TO_COMPRESS);

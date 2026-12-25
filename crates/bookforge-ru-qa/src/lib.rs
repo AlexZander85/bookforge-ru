@@ -18,22 +18,25 @@ use std::collections::HashSet;
 
 pub use acceptance::{AcceptancePassport, CriterionStatus, build_passport, sha256_file};
 pub use bible_import::{LegacyBible, LegacyCharacter};
-pub use bible_index::{GenderVerification, GlossaryCandidateItem, index_en_candidates, verify_bible_genders_en};
-pub use gender::{GenderIssue, check_adjacent_gender_slips, honorific_gender, slavic_form_gender};
+pub use bible_index::{
+    GenderVerification, GlossaryCandidateItem, index_en_candidates, verify_bible_genders_en,
+};
 #[cfg(feature = "syntax")]
 pub use ensyntax;
 #[cfg(feature = "syntax")]
 pub use gender::RuSyntaxChecker;
+pub use gender::{GenderIssue, check_adjacent_gender_slips, honorific_gender, slavic_form_gender};
 pub use glossary_master::{
     MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, embedded_glossary_byte_len,
-    has_embedded_glossary, select_best_term,
+    has_embedded_glossary, select_best_term, select_best_term_strict,
 };
 pub use morph_qa::{GlossaryCheckResult, MorphEngine, RhythmStats};
 pub use numbers::missing_numbers;
 pub use prompts_ru::{
     COMMON_RULES_FULL, CRITIC_PROMPT_TEMPLATE, EDITOR_PROMPT_TEMPLATE, INSTRUCT_FICTION_FULL,
     INSTRUCT_NONFICTION_FULL, NEGATIVE_RULES_BLOCK, PROOFREADER_PROMPT_TEMPLATE,
-    few_shot_for_subgenre, format_character_gender_ru, format_characters_block_ru, normalize_gender,
+    few_shot_for_subgenre, format_character_gender_ru, format_characters_block_ru,
+    normalize_gender,
 };
 pub use script_guard::{
     find_chat_artifacts, find_mixed_words, find_prompt_leaks, find_unexpected_latin_words,
@@ -80,11 +83,17 @@ pub struct RuQaReport {
 
 impl RuQaReport {
     pub fn error_count(&self) -> usize {
-        self.findings.iter().filter(|f| f.severity == Severity::Error).count()
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .count()
     }
 
     pub fn warning_count(&self) -> usize {
-        self.findings.iter().filter(|f| f.severity == Severity::Warning).count()
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .count()
     }
 }
 
@@ -253,22 +262,42 @@ mod tests {
     #[test]
     fn script_guard_catches_mixed_words_and_leaks() {
         let protected = HashSet::new();
-        assert_eq!(find_mixed_words("Он dошёл до NASA и eBook.", &protected), vec!["dошёл"]);
-        assert_eq!(find_unexpected_latin_words("Он зашёл в NASA и lobby.", &protected), vec!["lobby"]);
+        assert_eq!(
+            find_mixed_words("Он dошёл до NASA и eBook.", &protected),
+            vec!["dошёл"]
+        );
+        assert_eq!(
+            find_unexpected_latin_words("Он зашёл в NASA и lobby.", &protected),
+            vec!["lobby"]
+        );
         assert!(!find_prompt_leaks("ПАМЯТЬ О КНИГЕ (следует соблюдать точно)").is_empty());
         assert!(!find_chat_artifacts("Конечно! Вот мой перевод:").is_empty());
     }
 
     #[test]
     fn numbers_handles_separators_times_and_words() {
-        assert!(missing_numbers("Scale 1:24,000 at 5:39 P.M.", "Масштаб 1:24 000 в 17:39.").is_empty());
-        assert!(missing_numbers("It was #1 in 3D tech.", "Она была первой в трёхмерных технологиях.").is_empty());
-        assert_eq!(missing_numbers("In 1945 they lost 48.6M.", "В том году они всё потеряли."), vec!["1945", "48.6"]);
+        assert!(
+            missing_numbers("Scale 1:24,000 at 5:39 P.M.", "Масштаб 1:24 000 в 17:39.").is_empty()
+        );
+        assert!(
+            missing_numbers(
+                "It was #1 in 3D tech.",
+                "Она была первой в трёхмерных технологиях."
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            missing_numbers("In 1945 they lost 48.6M.", "В том году они всё потеряли."),
+            vec!["1945", "48.6"]
+        );
     }
 
     #[test]
     fn style_and_drift_detect_calques_and_negation_drop() {
-        let st = check_style("This is important to note.", "Важно отметить, что в настоящее время по окончанию работ он принял решение.");
+        let st = check_style(
+            "This is important to note.",
+            "Важно отметить, что в настоящее время по окончанию работ он принял решение.",
+        );
         let codes: Vec<&str> = st.iter().map(|f| f.code).collect();
         assert!(codes.contains(&"GOV-01"));
         assert!(codes.contains(&"KANC-03"));
@@ -294,10 +323,17 @@ mod tests {
     #[test]
     fn morph_engine_catches_typos_glossary_and_bad_agreement() {
         let morph = MorphEngine::bundled().expect("bundled rumorph/enmorph/anyseg");
-        assert_eq!(morph.count_sentences_en("Dr. Smith arrived at 5 p.m. He smiled."), 2);
-        assert_eq!(morph.count_sentences_ru("Доктор Смит приехал в 17:00. Он улыбнулся."), 2);
+        assert_eq!(
+            morph.count_sentences_en("Dr. Smith arrived at 5 p.m. He smiled."),
+            2
+        );
+        assert_eq!(
+            morph.count_sentences_ru("Доктор Смит приехал в 17:00. Он улыбнулся."),
+            2
+        );
 
-        let unknown = morph.unknown_russian_words("Лодка окрыпляла берег, а он кряхтял.", &HashSet::new());
+        let unknown =
+            morph.unknown_russian_words("Лодка окрыпляла берег, а он кряхтял.", &HashSet::new());
         assert!(unknown.contains(&"окрыпляла".to_string()));
         assert!(unknown.contains(&"кряхтял".to_string()));
 

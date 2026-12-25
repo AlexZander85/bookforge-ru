@@ -1,8 +1,9 @@
 # ARCHITECTURE_RU — Полная архитектура и пайплайн `bookforge-ru`
 
 > Документ для быстрого онбординга нового разработчика или AI-агента.
-> Описывает актуальное состояние форка `AlexZander85/bookforge-ru` (база — `JunjoSick/bookforge` v3.0.0, ветка `feat/bookforge-ru-qa`, коммит после `63f0503`).
+> Описывает актуальное состояние форка `AlexZander85/bookforge-ru` (база — `JunjoSick/bookforge` v3.0.0, ветка `feat/bookforge-ru-qa`).
 > Полная матрица переноса наработок из `d:\translator\new` и референсов: [docs/RU_MIGRATION_LEDGER.md](docs/RU_MIGRATION_LEDGER.md).
+> Промт для независимого внешнего аудита: [EXTERNAL_AUDIT_PROMPT.md](EXTERNAL_AUDIT_PROMPT.md).
 
 ---
 
@@ -11,7 +12,9 @@
 `bookforge-ru` — автономная **pure-Rust** фабрика перевода книг **EN → RU** (EPUB и PDF → EPUB) с целью качества, близкого к профессиональному литературному переводу и редактуре.
 
 - **Ноль Python / spaCy / Natasha / pymorphy / Poppler / libpdfium / Docker в рантайме.**
-- **Один бинарник:** `target\release\bookforge.exe` (~75 МБ, Rust Edition 2024, pure Rust: PDF `hayro` + OCR `ocrs/rten` + сжатие JPEG + NLP/BiLSTM).
+- **Один автономный бинарник (all-in-one):** `target\release\bookforge.exe` (**`97.81 МБ`**, Rust Edition 2024, сборка с `--features "embed-models,embed-glossary"`):
+  - **Вшиты внутрь (0 внешних файлов):** 4 локальные модели (`18.62 МБ`) + очищенный и сжатый мастер-глоссарий `master_glossary.tsv.gz` (`3.33 МБ`, `201 175` строк).
+  - Pure Rust стек: PDF `hayro 0.10` (`<b>`/`<i>`) + OCR `ocrs 0.14 / rten 0.28` + сжатие JPEG + NLP/BiLSTM.
 - **Два режима оплаты API:**
   1. **Платный одноключевой:** Token Harbor (`deepseek-v4.1-flash-1214`, `https://tokenharbor.ai/v1`).
   2. **Бесплатный пул ключей Gemini:** ротация `GEMINI_API_KEY*` через `MultiKeyProvider` (`KeyManagerV106`) + калиброванный судья **`gemini-decision-2`** (`0` output tokens, Free Tier: 200 RPM / **50 000 TPM** / 10 000 RPD на ключ).
@@ -23,11 +26,12 @@
 ```text
 d:\translator\bookforge-ru\
 ├── Cargo.toml                           # Workspace (Edition 2024, resolver 3, Rust >=1.89)
-├── models/                              # В .gitignore! Локальные веса (не коммитятся)
-│   ├── ru-syntax.bin                    # 4.33 МБ — SergeyShk/ruSyntax 0.3.0 (CC BY-SA 4.0)
-│   ├── en-syntax.bin                    # 2.98 МБ — SergeyShk/enSyntax 0.1.0 (CC BY-SA 4.0)
-│   ├── text-detection.onnx              # 2.38 МБ — robertknight/ocrs (CC BY-SA 4.0)
-│   └── text-recognition.onnx            # 9.26 МБ — robertknight/ocrs (CC BY-SA 4.0)
+├── models/                              # В .gitignore! Исходные веса для сборки (не коммитятся)
+│   ├── ru-syntax.bin                    # 4.13 МБ (4 331 532 Б) — SergeyShk/ruSyntax 0.3.0 (CC BY-SA 4.0)
+│   ├── en-syntax.bin                    # 2.84 МБ (2 978 394 Б) — SergeyShk/enSyntax 0.1.0 (CC BY-SA 4.0)
+│   ├── text-detection.onnx              # 2.38 МБ (2 499 479 Б) — robertknight/ocrs (CC BY-SA 4.0)
+│   ├── text-recognition.onnx            # 9.26 МБ (9 713 177 Б) — robertknight/ocrs (CC BY-SA 4.0)
+│   └── master_glossary.tsv.gz           # 3.33 МБ (3 489 702 Б) — 201 175 чистых строк (из 23.94 МБ CSV)
 ├── docs/RU_MIGRATION_LEDGER.md          # Реестр сохранения 1-в-1 (Dropped == 0)
 └── crates/
     ├── bookforge-core/                  # IR (Book/Section/Block), маркеры <...>, провайдеры и цены
@@ -42,13 +46,14 @@ d:\translator\bookforge-ru\
     │                                    # qa_findings (editorial_*), glossary_terms, кэш
     ├── bookforge-audio/                 # Опциональная генерация аудиокниг
     ├── bookforge-ru-qa/                 # ★ ВСЯ русская/английская лингвистика и ОТК (pure Rust)
-    │   ├── Cargo.toml                   # feature "syntax" = rusyntax 0.3 + ensyntax 0.1
+    │   ├── Cargo.toml                   # features: "syntax" (rusyntax+ensyntax), "embed-glossary"
+    │   ├── examples/pack_glossary.rs    # Воспроизводимый упаковщик CSV → master_glossary.tsv.gz
     │   ├── src/lib.rs                   # audit_pair(), RuQaReport, RuQaFinding, MqmDimension
-    │   ├── src/morph_qa.rs              # anyseg + rumorph + enmorph + Aho-Corasick + lemma rescue
-    │   ├── src/gender.rs                # RuSyntaxChecker (BiLSTM) + heuristic + honorifics + barriers
+    │   ├── src/morph_qa.rs              # anyseg + rumorph + enmorph + Aho-Corasick + ordinal/NOUN+NOUN
+    │   ├── src/gender.rs                # RuSyntaxChecker (BiLSTM, from_path + from_bytes) + honorifics
     │   ├── src/bible_index.rs           # EN индексатор терминов + ensyntax проверка пола Библии
     │   ├── src/bible_import.rs          # Импорт 8 старых *_bible.json (включая raw_name/term_rules)
-    │   ├── src/glossary_master.rs       # ULTIMATE_GLOSSARY.csv + фильтр согласования rumorph
+    │   ├── src/glossary_master.rs       # ULTIMATE_GLOSSARY + поэлементный rumorph + strict-domain + gzip
     │   ├── src/prompts_ru.rs            # Сохраненные промпты, NEGATIVE_RULES_BLOCK, 8 FEW_SHOT_*,
     │   │                                # формат пола «Имя — она (сказала)»
     │   ├── src/typography.rs            # Безопасная постобработка RU + детекторы TYPO-*
@@ -66,17 +71,26 @@ d:\translator\bookforge-ru\
     │   ├── src/semantic_judge.rs        # Count-guided 1-word судья (yes/no + счётчики anyseg)
     │   ├── src/batch/rendering.rs       # Точка инъекции RU-промптов для батч-перевода
     │   └── src/scheduler.rs             # Точка инъекции RU-промптов для одиночных сегментов
-    └── bookforge-cli/                   # Бинарник `bookforge.exe` (default features incl. ru-qa/syntax)
+    └── bookforge-cli/                   # Бинарник `bookforge.exe` (features: tui, serve, ocr-rten, pdf-hayro;
+        │                                # опционально all-in-one: embed-models, embed-glossary)
         ├── src/accounting.rs            # AttachAttemptObserver (+ impl для MultiKeyProvider)
         └── src/commands/
-            ├── ru_qa.rs                 # Подкоманды `bookforge ru-qa ...`
+            ├── convert.rs               # + --pdf-backend auto|hayro|poppler, --ocr-local, --ocr-models-dir
+            ├── ru_qa.rs                 # Подкоманды `bookforge ru-qa ...` (+ --strict-domain, <embedded>)
+            ├── serve.rs                 # + пресет Token Harbor + hydrate_state_keys()
+            ├── serve/
+            │   ├── assets.rs            # Подключает dashboard.js + i18n_ru.js + settings_ui.js
+            │   ├── i18n_ru.js           # Локализация Review Studio v2 (RU | EN, default RU)
+            │   ├── pdf_ingest.rs        # Ленивый авто-OCR латиницы (LazyRtenOcrEngine)
+            │   ├── settings.rs          # GET/POST /api/settings, ru_settings.json (0600, masked)
+            │   └── settings_ui.js       # Модалка «⚙ Настройки» (Token Harbor, Gemini pool, proxy)
             └── translate/
                 ├── args.rs              # + --gemini-key-pool, --ru-full
                 └── orchestration.rs     # Расширение --ru-full + пул ключей + авто review-job
 ```
 
 Связанные внешние активы вне этого репозитория (`d:\translator\new\`):
-- `d:\translator\new\glossary\ULTIMATE_GLOSSARY.csv` — 315 766 строк EN→RU с тегами `::lit / ::sci / ::biz / ::pub / ::gen` (фильтруется через `rumorph`: при `min_score=0.70` отсеяно `111 108` битых пар, 20/20 проверены вручную).
+- `d:\translator\new\glossary\ULTIMATE_GLOSSARY.csv` — исходный файл `23.94 МБ` (`315 766` строк EN→RU с тегами `::lit / ::sci / ::biz / ::pub / ::gen`). После поэлементной чистки `rumorph` + фильтров числительных/префиксов/`NOUN+NOUN` упакован в `models/master_glossary.tsv.gz` (**`3.33 МБ`**, **`201 175` строк**, `13.9%`): `biz=71 433`, `sci=68 104`, `pub=34 338`, `gen=34 142`, `lit=18 592`.
 - 8 готовых Библий `*_bible.json`: `Shroud`, `01_alien_clay`, `02_death_of_the_author`, `04_nova_scotia_house`, `05_some_desperate_glory`, `07_captives_war_1_5_livesuit`, `10_the_optimist_sam_altman`, `11_the_scaling_curve`.
 - Очередь книг: `d:\translator\book\` (12 книг; `01_alien_clay` готова 100%, `02` частично переведена старым Python-раннером).
 
@@ -170,10 +184,9 @@ bookforge.exe convert scan.pdf --ocr-local --out book_en.epub
 # 2. Индексация терминов EN и проверка пола Библии через ensyntax
 bookforge.exe ru-qa index-bible --source book.epub --bible book_bible.json --json bible_check.json
 
-# 3. Импорт очищенных через rumorph терминов ULTIMATE_GLOSSARY.csv в SQLite книги
+# 3. Импорт очищенных терминов из вшитого master_glossary.tsv.gz (или явный --csv) со строгим доменом
 bookforge.exe ru-qa import-master-glossary `
-  --csv d:\translator\new\glossary\ULTIMATE_GLOSSARY.csv `
-  --book-id my_book --source book.epub --tag lit --min-score 0.85 --limit 500
+  --book-id my_book --source book.epub --tag lit --min-score 0.85 --limit 500 --strict-domain=true
 
 # 4. Полный издательский перевод ОДНИМ флагом --ru-full (Token Harbor)
 #    Включает: --auto-bible, --qa all, --double-check full, --auto-correct,
@@ -217,10 +230,20 @@ cargo test --release -p bookforge-llm --lib multi_key
 cargo test --release -p bookforge-llm --lib ru_prompts
 cargo test --release -p bookforge-cli --bin bookforge ru_full_tests
 
-# Пересборка локального release-бинарника со встроенным прокси
+# Пересборка локального all-in-one release-бинарника со встроенными моделями, глоссарием и прокси
 $env:BOOKFORGE_DEFAULT_GEMINI_PROXY='http://127.0.0.1:<PORT>'
-cargo build --release -p bookforge-cli
+cargo build --release -p bookforge-cli --features "embed-models,embed-glossary"
 ```
+
+### Известные зоны риска для внешнего аудита («швы» сборки)
+1. **Пересечение проходов в `--ru-full`:** связка `--qa all` + `--double-check full` + `--auto-correct` + авто `ru-qa review-job` (`semantic_judge` + `gemini-decision-2` + `patch_judge`) — проверить на избыточные вызовы API.
+2. **Стабильность prefix cache (Token Harbor / DeepSeek):** убедиться, что `ru_prompts.rs` + динамические глоссарии/Библия/контекст в `batch/rendering.rs` и `scheduler.rs` не ломают кэш-префикс.
+3. **`hayro_backend.rs` (`collect_type1_run_styles`):** последовательный индекс `stream_run_index` для Type1-шрифтов при пустых строках, `FillStroke` (двойной вызов `draw_glyph_run`) и вложенных `Form XObject`; повторный `load_pdf()` на каждый метод.
+4. **Доменный глоссарий:** `ULTIMATE_GLOSSARY` (жёсткие правила должны оставаться в Book Bible; проверить, не попадает ли тривиальная лексика в промпт и не остались ли обрубки вроде `100 woman → сотня женщина`).
+5. **Web Settings (`serve/settings.rs`, `settings_ui.js`):** проверить наследование `TOKENHARBOR_API_KEY`/`GEMINI_API_KEYS`/`BOOKFORGE_GEMINI_PROXY` в `resume` и `review-job`, права `ru_settings.json` и отсутствие утечек ключей.
+6. **Вес и память:** `97.81 МБ` бинарь (`embed-models` + `embed-glossary`); проверить пиковый RSS при загрузке моделей и декомпрессии `master_glossary.tsv.gz`.
+7. **Linux-совместимость для Yandex Cloud:** прогнать `x86_64-unknown-linux-gnu` / `musl` и убедиться в отсутствии Windows-only допущений.
+8. **Внешние проверки (`cargo fmt` / `clippy` / `D:\ohmyrust`):** `cargo fmt --check` = 0, `clippy` (`embed-models,embed-glossary`) = 0 warnings; `ohmyrust audit` подсвечивает upstream `audio`/`store` (`unsafe`, `blocking in async`) и `LazyLock` regex `.expect()`.
 
 ### Обязательные правила для следующего агента
 1. **Диск `D:` ограничен по месту** (~8.5 ГБ свободно после очистки `target\debug`, который весил 10.3 ГБ). Запускайте **`cargo test --release`** / **`cargo build --release`**, не плодите `target\debug` без нужды.

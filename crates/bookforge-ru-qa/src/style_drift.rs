@@ -116,12 +116,7 @@ static RULES: LazyLock<Vec<PairedRule>> = LazyLock::new(|| {
             r"(?i)not (?:just|only|simply|merely)"
         ),
         // Bureaucratese (Crabbb KANC-01..04 + our NEGATIVE_RULES_BLOCK)
-        rule!(
-            "KANC-01",
-            "bureaucracy",
-            "minor",
-            r"(?i)\bосуществл\w+"
-        ),
+        rule!("KANC-01", "bureaucracy", "minor", r"(?i)\bосуществл\w+"),
         rule!(
             "KANC-02",
             "bureaucracy",
@@ -187,20 +182,24 @@ pub fn check_style(src: &str, tgt: &str) -> Vec<StyleFinding> {
 
 // --- Semantic-drift heuristics (`Crabbb/book-translate` qa.py) ---
 
-static NEG_EN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:not|no|never|none|neither|nor|cannot)\b|n['\u{2019}]t\b").expect("regex"));
+static NEG_EN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:not|no|never|none|neither|nor|cannot)\b|n['\u{2019}]t\b").expect("regex")
+});
 static NEG_RU: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:не|нет|ни|никогда|без|нельзя|невозможно|отсутств\w+|вместо|не[а-яё]*(?:возможн|достат|полн|эффектив|удоб|ясн|нужн|верн|точн|извест|доступ)\w*)\b")
         .expect("regex")
 });
 static OBLIG_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:must|required|have to|has to)\b").expect("regex"));
-static OBLIG_RU: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:долж\w+|обязан\w*|необходим\w+|нужно|требу\w+|надо|приходит\w+)\b").expect("regex"));
+static OBLIG_RU: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:долж\w+|обязан\w*|необходим\w+|нужно|требу\w+|надо|приходит\w+)\b")
+        .expect("regex")
+});
 static RECOM_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:should|recommended|ought to)\b").expect("regex"));
-static RECOM_RU: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:следует|стоит|рекоменд\w+|лучше|желательно)\b").expect("regex"));
+static RECOM_RU: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:следует|стоит|рекоменд\w+|лучше|желательно)\b").expect("regex")
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriftIssue {
@@ -226,16 +225,23 @@ pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
         });
     }
 
-    if OBLIG_EN.find_iter(src).count() >= 1 && OBLIG_RU.find_iter(tgt).count() == 0 && RECOM_RU.find_iter(tgt).count() == 0 {
+    if OBLIG_EN.find_iter(src).count() >= 1
+        && OBLIG_RU.find_iter(tgt).count() == 0
+        && RECOM_RU.find_iter(tgt).count() == 0
+    {
         issues.push(DriftIssue {
             code: "DRIFT-MODAL-OBLIG",
             detail: "EN has obligation (must/have to/required), RU lacks obligation marker".into(),
         });
     }
-    if RECOM_EN.find_iter(src).count() >= 1 && RECOM_RU.find_iter(tgt).count() == 0 && OBLIG_RU.find_iter(tgt).count() == 0 {
+    if RECOM_EN.find_iter(src).count() >= 1
+        && RECOM_RU.find_iter(tgt).count() == 0
+        && OBLIG_RU.find_iter(tgt).count() == 0
+    {
         issues.push(DriftIssue {
             code: "DRIFT-MODAL-RECOM",
-            detail: "EN has recommendation (should/ought to), RU lacks recommendation marker".into(),
+            detail: "EN has recommendation (should/ought to), RU lacks recommendation marker"
+                .into(),
         });
     }
     issues

@@ -122,7 +122,9 @@ impl RtenOcrEngine {
         recognition_bytes: &'static [u8],
     ) -> Result<Self, OcrError> {
         let detection_model = Model::load_static_slice(detection_bytes).map_err(|err| {
-            OcrError::Provider(format!("failed to load embedded ocrs detection model: {err}"))
+            OcrError::Provider(format!(
+                "failed to load embedded ocrs detection model: {err}"
+            ))
         })?;
         let recognition_model = Model::load_static_slice(recognition_bytes).map_err(|err| {
             OcrError::Provider(format!(
@@ -163,7 +165,7 @@ impl RtenOcrEngine {
         }
         #[cfg(feature = "embed-models")]
         {
-            return Self::from_embedded();
+            Self::from_embedded()
         }
         #[cfg(not(feature = "embed-models"))]
         Err(OcrError::Provider(format!(
@@ -186,15 +188,17 @@ impl OcrEngine for RtenOcrEngine {
             })?
             .into_rgb8();
         let source = ImageSource::from_bytes(img.as_raw(), img.dimensions()).map_err(|err| {
-            OcrError::InvalidResponse(format!(
-                "invalid RGB buffer for page {page_number}: {err}"
-            ))
+            OcrError::InvalidResponse(format!("invalid RGB buffer for page {page_number}: {err}"))
         })?;
         let input = self.engine.prepare_input(source).map_err(|err| {
-            OcrError::Provider(format!("ocrs prepare_input failed on page {page_number}: {err}"))
+            OcrError::Provider(format!(
+                "ocrs prepare_input failed on page {page_number}: {err}"
+            ))
         })?;
         let word_rects = self.engine.detect_words(&input).map_err(|err| {
-            OcrError::Provider(format!("ocrs detect_words failed on page {page_number}: {err}"))
+            OcrError::Provider(format!(
+                "ocrs detect_words failed on page {page_number}: {err}"
+            ))
         })?;
         let line_rects = self.engine.find_text_lines(&input, &word_rects);
         let line_texts = self

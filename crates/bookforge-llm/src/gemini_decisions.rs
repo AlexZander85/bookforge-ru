@@ -43,7 +43,10 @@ pub fn resolve_gemini_proxy(explicit: Option<&str>) -> Option<String> {
     None
 }
 
-pub fn build_gemini_http_client(explicit_proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, LlmError> {
+pub fn build_gemini_http_client(
+    explicit_proxy: Option<&str>,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, LlmError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(timeout_secs));

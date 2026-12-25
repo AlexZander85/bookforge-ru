@@ -68,10 +68,10 @@ fn strip_json_object(raw: &str) -> &str {
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         return trimmed;
     }
-    if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if e > s {
-            return &trimmed[s..=e];
-        }
+    if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && e > s
+    {
+        return &trimmed[s..=e];
     }
     trimmed
 }
@@ -117,7 +117,9 @@ pub fn parse_patches(raw: &str, max_patches: usize) -> Vec<EditorialPatch> {
     };
     env.patches
         .into_iter()
-        .filter(|p| !p.bad_ru.trim().is_empty() && p.bad_ru != p.fixed_ru && !p.reason.trim().is_empty())
+        .filter(|p| {
+            !p.bad_ru.trim().is_empty() && p.bad_ru != p.fixed_ru && !p.reason.trim().is_empty()
+        })
         .take(max_patches.max(1))
         .collect()
 }
@@ -137,7 +139,10 @@ pub fn build_judge_patch_prompt(
         parts.push(format!("\nGLOSSARY:\n{}", glossary_block.trim()));
     }
     if !patch.src_quote.trim().is_empty() {
-        parts.push(format!("\nRELEVANT ORIGINAL_EN QUOTE:\n{}", patch.src_quote.trim()));
+        parts.push(format!(
+            "\nRELEVANT ORIGINAL_EN QUOTE:\n{}",
+            patch.src_quote.trim()
+        ));
     } else {
         let preview: String = src_text.trim().chars().take(4000).collect();
         parts.push(format!("\nORIGINAL_EN:\n{preview}"));
@@ -250,7 +255,9 @@ mod tests {
     fn judge_parser_fails_closed_on_bad_json() {
         assert!(!parse_judge_verdict("not json").approved);
         assert!(!parse_judge_verdict("").approved);
-        let ok = parse_judge_verdict(r#"```json {"approved": true, "confidence": 0.9, "reason": "fixes gender"} ```"#);
+        let ok = parse_judge_verdict(
+            r#"```json {"approved": true, "confidence": 0.9, "reason": "fixes gender"} ```"#,
+        );
         assert!(ok.approved);
         assert_eq!(ok.confidence, 0.9);
     }

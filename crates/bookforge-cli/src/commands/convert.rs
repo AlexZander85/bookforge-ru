@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "ocr-rten")]
+use bookforge_pdf::RtenOcrEngine;
 use bookforge_pdf::{
     ColumnMode, ConvertOptions, HttpOcrClient, LowConfidenceMode, OcrConfig, OcrDialect, OcrEngine,
     PdfBackendKind, convert_pdf_with_backend,
 };
-#[cfg(feature = "ocr-rten")]
-use bookforge_pdf::RtenOcrEngine;
 use clap::Args;
 
 use super::output;
@@ -290,7 +290,8 @@ pub async fn run(args: ConvertArgs) -> Result<()> {
             (None, None) => None,
         };
         #[cfg(not(feature = "ocr-rten"))]
-        let engine: Option<&dyn OcrEngine> = http_ocr.as_ref().map(|client| client as &dyn OcrEngine);
+        let engine: Option<&dyn OcrEngine> =
+            http_ocr.as_ref().map(|client| client as &dyn OcrEngine);
         convert_pdf_with_backend(
             &conversion_input,
             &conversion_output,

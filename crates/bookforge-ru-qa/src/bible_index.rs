@@ -22,33 +22,278 @@ static ALPHA_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z’']+").expect("valid regex"));
 
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "and", "or", "but", "in", "on", "at", "by", "for", "from", "with", "of",
-    "to", "into", "over", "under", "about", "against", "between", "through", "during", "above",
-    "below", "up", "down", "out", "off", "than", "what", "why", "how", "who", "whom", "whose",
-    "which", "where", "when", "while", "after", "before", "then", "now", "here", "there", "yes",
-    "no", "oh", "ah", "well", "just", "only", "even", "also", "not", "never", "always", "often",
-    "if", "so", "as", "yet", "still", "perhaps", "maybe", "however", "although", "though",
-    "because", "until", "unless", "since", "once", "almost", "sometimes", "instead", "meanwhile",
-    "suddenly", "finally", "actually", "really", "very", "too", "quite", "rather", "either",
-    "neither", "both", "all", "any", "some", "many", "most", "more", "less", "few", "several",
-    "each", "every", "such", "another", "other", "same", "own", "much", "enough", "again",
-    "something", "someone", "somebody", "nothing", "nobody", "everyone", "everybody", "everything",
-    "anything", "anyone", "anybody", "somewhere", "nowhere", "everywhere", "anywhere",
-    "he", "she", "it", "they", "we", "you", "i", "his", "her", "their", "my", "your", "our",
-    "its", "him", "them", "us", "me", "this", "that", "these", "those", "is", "are", "was",
-    "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "can", "could",
-    "will", "would", "shall", "should", "may", "might", "must", "one", "two", "three", "said",
-    "say", "says", "knew", "know", "think", "thought", "made", "make", "came", "come", "went",
-    "going", "got", "get", "looked", "look", "saw", "see", "told", "tell", "asked", "ask",
-    "let", "like", "take", "give", "go", "back", "okay", "ok", "right", "please", "thank",
-    "thanks", "good", "great", "true", "false", "wait", "stop", "hold", "mr", "mrs", "ms",
-    "dr", "prof", "sir", "madam", "miss", "lord", "lady", "chapter", "part", "book",
+    "the",
+    "a",
+    "an",
+    "and",
+    "or",
+    "but",
+    "in",
+    "on",
+    "at",
+    "by",
+    "for",
+    "from",
+    "with",
+    "of",
+    "to",
+    "into",
+    "over",
+    "under",
+    "about",
+    "against",
+    "between",
+    "through",
+    "during",
+    "above",
+    "below",
+    "up",
+    "down",
+    "out",
+    "off",
+    "than",
+    "what",
+    "why",
+    "how",
+    "who",
+    "whom",
+    "whose",
+    "which",
+    "where",
+    "when",
+    "while",
+    "after",
+    "before",
+    "then",
+    "now",
+    "here",
+    "there",
+    "yes",
+    "no",
+    "oh",
+    "ah",
+    "well",
+    "just",
+    "only",
+    "even",
+    "also",
+    "not",
+    "never",
+    "always",
+    "often",
+    "if",
+    "so",
+    "as",
+    "yet",
+    "still",
+    "perhaps",
+    "maybe",
+    "however",
+    "although",
+    "though",
+    "because",
+    "until",
+    "unless",
+    "since",
+    "once",
+    "almost",
+    "sometimes",
+    "instead",
+    "meanwhile",
+    "suddenly",
+    "finally",
+    "actually",
+    "really",
+    "very",
+    "too",
+    "quite",
+    "rather",
+    "either",
+    "neither",
+    "both",
+    "all",
+    "any",
+    "some",
+    "many",
+    "most",
+    "more",
+    "less",
+    "few",
+    "several",
+    "each",
+    "every",
+    "such",
+    "another",
+    "other",
+    "same",
+    "own",
+    "much",
+    "enough",
+    "again",
+    "something",
+    "someone",
+    "somebody",
+    "nothing",
+    "nobody",
+    "everyone",
+    "everybody",
+    "everything",
+    "anything",
+    "anyone",
+    "anybody",
+    "somewhere",
+    "nowhere",
+    "everywhere",
+    "anywhere",
+    "he",
+    "she",
+    "it",
+    "they",
+    "we",
+    "you",
+    "i",
+    "his",
+    "her",
+    "their",
+    "my",
+    "your",
+    "our",
+    "its",
+    "him",
+    "them",
+    "us",
+    "me",
+    "this",
+    "that",
+    "these",
+    "those",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "have",
+    "has",
+    "had",
+    "do",
+    "does",
+    "did",
+    "can",
+    "could",
+    "will",
+    "would",
+    "shall",
+    "should",
+    "may",
+    "might",
+    "must",
+    "one",
+    "two",
+    "three",
+    "said",
+    "say",
+    "says",
+    "knew",
+    "know",
+    "think",
+    "thought",
+    "made",
+    "make",
+    "came",
+    "come",
+    "went",
+    "going",
+    "got",
+    "get",
+    "looked",
+    "look",
+    "saw",
+    "see",
+    "told",
+    "tell",
+    "asked",
+    "ask",
+    "let",
+    "like",
+    "take",
+    "give",
+    "go",
+    "back",
+    "okay",
+    "ok",
+    "right",
+    "please",
+    "thank",
+    "thanks",
+    "good",
+    "great",
+    "true",
+    "false",
+    "wait",
+    "stop",
+    "hold",
+    "mr",
+    "mrs",
+    "ms",
+    "dr",
+    "prof",
+    "sir",
+    "madam",
+    "miss",
+    "lord",
+    "lady",
+    "chapter",
+    "part",
+    "book",
     // Contractions
-    "i'd", "i'm", "i'll", "i've", "it's", "it'd", "it'll", "he's", "he'd", "he'll", "she's",
-    "she'd", "she'll", "we're", "we'd", "we'll", "we've", "they're", "they'd", "they'll",
-    "they've", "you're", "you'd", "you'll", "you've", "that's", "there's", "here's", "what's",
-    "who's", "let's", "don't", "doesn't", "didn't", "can't", "couldn't", "won't", "wouldn't",
-    "shouldn't", "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't", "hadn't",
+    "i'd",
+    "i'm",
+    "i'll",
+    "i've",
+    "it's",
+    "it'd",
+    "it'll",
+    "he's",
+    "he'd",
+    "he'll",
+    "she's",
+    "she'd",
+    "she'll",
+    "we're",
+    "we'd",
+    "we'll",
+    "we've",
+    "they're",
+    "they'd",
+    "they'll",
+    "they've",
+    "you're",
+    "you'd",
+    "you'll",
+    "you've",
+    "that's",
+    "there's",
+    "here's",
+    "what's",
+    "who's",
+    "let's",
+    "don't",
+    "doesn't",
+    "didn't",
+    "can't",
+    "couldn't",
+    "won't",
+    "wouldn't",
+    "shouldn't",
+    "isn't",
+    "aren't",
+    "wasn't",
+    "weren't",
+    "haven't",
+    "hasn't",
+    "hadn't",
     "ain't",
 ];
 
@@ -157,7 +402,8 @@ pub fn index_en_candidates(
         }
 
         if lowercase_min_count > 0 {
-            let lower_toks: Vec<&str> = LOWER_WORD_RE.find_iter(&sent).map(|m| m.as_str()).collect();
+            let lower_toks: Vec<&str> =
+                LOWER_WORD_RE.find_iter(&sent).map(|m| m.as_str()).collect();
             for win in lower_toks.windows(2) {
                 if is_stopword(win[0]) || is_stopword(win[1]) {
                     continue;
@@ -174,12 +420,14 @@ pub fn index_en_candidates(
     let mut out: Vec<GlossaryCandidateItem> = counts
         .into_values()
         .filter(|(_, c, _, _)| *c >= min_count.max(1))
-        .map(|(text, count, kind, sample_context)| GlossaryCandidateItem {
-            text,
-            count,
-            kind: kind.to_string(),
-            sample_context,
-        })
+        .map(
+            |(text, count, kind, sample_context)| GlossaryCandidateItem {
+                text,
+                count,
+                kind: kind.to_string(),
+                sample_context,
+            },
+        )
         .collect();
 
     if lowercase_min_count > 0 {
@@ -214,11 +462,18 @@ pub fn verify_bible_genders_en(
     let char_heads: Vec<(String, String, Option<String>)> = characters
         .iter()
         .filter_map(|(name, cur)| {
-            let head = name.split_whitespace().last()?.trim_matches('.').to_lowercase();
+            let head = name
+                .split_whitespace()
+                .last()?
+                .trim_matches('.')
+                .to_lowercase();
             if head.len() < 2 {
                 return None;
             }
-            let norm_cur = cur.as_deref().and_then(normalize_gender).map(str::to_string);
+            let norm_cur = cur
+                .as_deref()
+                .and_then(normalize_gender)
+                .map(str::to_string);
             Some((name.clone(), head, norm_cur))
         })
         .collect();
@@ -329,12 +584,19 @@ pub fn verify_bible_genders_en(
                     contradiction,
                 };
             }
-            let (he_votes, she_votes, used_syntax) = votes.get(&idx).copied().unwrap_or((0, 0, false));
+            let (he_votes, she_votes, used_syntax) =
+                votes.get(&idx).copied().unwrap_or((0, 0, false));
             let total = he_votes + she_votes;
             let (inferred, source) = if total >= 3 && (he_votes as f64 / total as f64) >= 0.75 {
-                (Some("he".into()), if used_syntax { "ensyntax" } else { "pronouns" })
+                (
+                    Some("he".into()),
+                    if used_syntax { "ensyntax" } else { "pronouns" },
+                )
             } else if total >= 3 && (she_votes as f64 / total as f64) >= 0.75 {
-                (Some("she".into()), if used_syntax { "ensyntax" } else { "pronouns" })
+                (
+                    Some("she".into()),
+                    if used_syntax { "ensyntax" } else { "pronouns" },
+                )
             } else if total > 0 {
                 (None, "ambiguous")
             } else {
@@ -370,7 +632,10 @@ mod tests {
         assert!(texts.contains(&"Arton"), "got {texts:?}");
         assert!(texts.contains(&"alien clay"), "got {texts:?}");
         for noise in ["I’d", "I’m", "If", "So", "As"] {
-            assert!(!texts.contains(&noise), "noise `{noise}` leaked into {texts:?}");
+            assert!(
+                !texts.contains(&noise),
+                "noise `{noise}` leaked into {texts:?}"
+            );
         }
     }
 

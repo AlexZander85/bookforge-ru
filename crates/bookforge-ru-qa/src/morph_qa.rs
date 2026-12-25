@@ -16,6 +16,116 @@ static CYR_WORD_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[\p{Cyrillic}]+").expect("valid regex"));
 static WORD_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[^\W\d_]+").expect("valid regex"));
+static ORDINAL_PAIR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?iu)^\s*\d+-?(й|ый|ий|ой|ая|яя|ое|ее|ые|ие|летний|летняя|летнее|летние)\s+([а-яё]+)\s*$",
+    )
+    .expect("valid regex")
+});
+const GENITIVE_HEAD_NOUNS: &[&str] = &[
+    "тысяча",
+    "миллион",
+    "миллиард",
+    "триллион",
+    "пара",
+    "группа",
+    "часть",
+    "номер",
+    "код",
+    "уровень",
+    "тип",
+    "вид",
+    "форма",
+    "размер",
+    "цвет",
+    "срок",
+    "период",
+    "конец",
+    "начало",
+    "центр",
+    "край",
+    "угол",
+    "сторона",
+    "глава",
+    "член",
+    "автор",
+    "директор",
+    "министр",
+    "президент",
+    "король",
+    "королева",
+    "сын",
+    "дочь",
+    "отец",
+    "мать",
+    "брат",
+    "сестра",
+    "друг",
+    "враг",
+    "число",
+    "количество",
+    "сумма",
+    "цена",
+    "стоимость",
+    "объем",
+    "объём",
+    "площадь",
+    "скорость",
+    "температура",
+    "давление",
+    "сила",
+    "власть",
+    "право",
+    "история",
+    "теория",
+    "система",
+    "процесс",
+    "проблема",
+    "вопрос",
+    "ответ",
+    "результат",
+    "причина",
+    "цель",
+    "метод",
+    "способ",
+    "средство",
+    "инструмент",
+    "источник",
+    "признак",
+    "символ",
+    "пример",
+    "модель",
+    "план",
+    "проект",
+    "программа",
+    "закон",
+    "правило",
+    "условие",
+    "порядок",
+    "структура",
+    "функция",
+    "роль",
+    "значение",
+    "смысл",
+    "название",
+    "заголовок",
+    "курс",
+    "цена",
+    "доля",
+    "повод",
+    "случай",
+    "время",
+    "сезон",
+    "выпуск",
+    "версия",
+    "год",
+    "день",
+    "месяц",
+    "неделя",
+    "час",
+    "минута",
+    "секунда",
+];
 
 pub struct MorphEngine {
     ru_dict: RuDict,
@@ -45,8 +155,8 @@ impl MorphEngine {
     /// and `anyseg` EN/RU segmenters. Zero Python, zero external files.
     pub fn bundled() -> Result<Self, String> {
         let ru_dict = RuDict::bundled().map_err(|e| format!("rumorph bundled load failed: {e}"))?;
-        let en_dict =
-            enmorph::Dictionary::bundled().map_err(|e| format!("enmorph bundled load failed: {e}"))?;
+        let en_dict = enmorph::Dictionary::bundled()
+            .map_err(|e| format!("enmorph bundled load failed: {e}"))?;
         let ru_seg = Segmenter::new("ru").map_err(|e| format!("anyseg ru load failed: {e}"))?;
         let en_seg = Segmenter::new("en").map_err(|e| format!("anyseg en load failed: {e}"))?;
         Ok(Self {
@@ -146,16 +256,58 @@ impl MorphEngine {
             .collect()
     }
 
-    /// Validates whether a candidate Russian adjective + noun pair from
-    /// `ULTIMATE_GLOSSARY.csv` actually agrees in gender/number/case/animacy
-    /// (catches lemmatization artifacts like `новый актера`, `второй сутки`).
+    /// Validates whether a candidate Russian phrase from `ULTIMATE_GLOSSARY.csv`
+    /// actually agrees in gender/number/case/animacy:
+    /// - adjective + noun (`новый актера`, `второй сутки`)
+    /// - numeric ordinal + noun (`25-й заседание`, `5-й версия`, `500летний годовщина`)
+    /// - uninflected `NOUN(nom) + NOUN(nom)` lemmatization stubs (`миллиард доллар`, `номер телефон`)
     pub fn ru_phrase_has_valid_agreement(&self, phrase: &str) -> bool {
-        let words: Vec<&str> = WORD_TOKEN_RE.find_iter(phrase).map(|m| m.as_str()).collect();
-        if words.len() != 2 {
+        if let Some(caps) = ORDINAL_PAIR_RE.captures(phrase) {
+            let suffix = caps[1].to_lowercase();
+            let noun = caps[2].to_lowercase();
+            let expected_gender = match suffix.as_str() {
+                "й" | "ый" | "ий" | "ой" | "летний" => Some("Masc"),
+                "ая" | "яя" | "летняя" => Some("Fem"),
+                "ое" | "ее" | "летнее" => Some("Neut"),
+                _ => None,
+            };
+            let is_plur_suffix = matches!(suffix.as_str(), "ые" | "ие" | "летние");
+            let parses = self.ru_dict.analyze(&noun);
+            let nouns: Vec<_> = parses
+                .iter()
+                .filter_map(|p| self.ru_dict.ud_tag(p.ud))
+                .filter(|t| t.pos() == "NOUN")
+                .collect();
+            if !nouns.is_empty() {
+                if is_plur_suffix {
+                    if !nouns.iter().any(|n| n.feat("Number") == Some("Plur")) {
+                        return false;
+                    }
+                } else if let Some(eg) = expected_gender {
+                    let ok = nouns.iter().any(|n| {
+                        let ng = n.feat("Gender");
+                        n.feat("Number") != Some("Plur")
+                            && (ng.is_none() || ng == Some(eg))
+                            && matches!(n.feat("Case"), None | Some("Nom") | Some("Acc"))
+                    });
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
             return true;
         }
-        let a_parses = self.ru_dict.analyze(&words[0].to_lowercase());
-        let n_parses = self.ru_dict.analyze(&words[1].to_lowercase());
+        let words: Vec<&str> = WORD_TOKEN_RE
+            .find_iter(phrase)
+            .map(|m| m.as_str())
+            .collect();
+        if words.len() != 2 || phrase.contains('-') {
+            return true;
+        }
+        let w0_lower = words[0].to_lowercase();
+        let w1_lower = words[1].to_lowercase();
+        let a_parses = self.ru_dict.analyze(&w0_lower);
+        let n_parses = self.ru_dict.analyze(&w1_lower);
         let adjs: Vec<_> = a_parses
             .iter()
             .filter_map(|p| self.ru_dict.ud_tag(p.ud))
@@ -166,26 +318,57 @@ impl MorphEngine {
             .filter_map(|p| self.ru_dict.ud_tag(p.ud))
             .filter(|t| t.pos() == "NOUN")
             .collect();
-        if adjs.is_empty() || nouns.is_empty() {
-            return true;
-        }
-        for a in &adjs {
-            for n in &nouns {
-                let (an, nn) = (a.feat("Number"), n.feat("Number"));
-                let (ac, nc) = (a.feat("Case"), n.feat("Case"));
-                let (ag, ng) = (a.feat("Gender"), n.feat("Gender"));
-                let (aa, na) = (a.feat("Animacy"), n.feat("Animacy"));
-                let num_ok = an.is_none() || nn.is_none() || an == nn;
-                let case_ok = ac.is_none() || nc.is_none() || ac == nc;
-                let is_plur = nn == Some("Plur");
-                let gen_ok = is_plur || ag.is_none() || ng.is_none() || ag == ng;
-                let anim_ok = ac != Some("Acc") || aa.is_none() || na.is_none() || aa == na;
-                if num_ok && case_ok && gen_ok && anim_ok {
-                    return true;
+        if !adjs.is_empty() && !nouns.is_empty() {
+            let mut adj_noun_ok = false;
+            for a in &adjs {
+                for n in &nouns {
+                    let (an, nn) = (a.feat("Number"), n.feat("Number"));
+                    let (ac, nc) = (a.feat("Case"), n.feat("Case"));
+                    let (ag, ng) = (a.feat("Gender"), n.feat("Gender"));
+                    let (aa, na) = (a.feat("Animacy"), n.feat("Animacy"));
+                    let num_ok = an.is_none() || nn.is_none() || an == nn;
+                    let case_ok = ac.is_none() || nc.is_none() || ac == nc;
+                    let is_plur = nn == Some("Plur");
+                    let gen_ok = is_plur || ag.is_none() || ng.is_none() || ag == ng;
+                    let anim_ok = ac != Some("Acc") || aa.is_none() || na.is_none() || aa == na;
+                    if num_ok && case_ok && gen_ok && anim_ok {
+                        adj_noun_ok = true;
+                        break;
+                    }
+                }
+                if adj_noun_ok {
+                    break;
                 }
             }
+            return adj_noun_ok;
         }
-        false
+        // Catch uninflected `NOUN(nom) + NOUN(nom)` lemmatization stubs like
+        // `миллиард доллар`, `миллион доллар`, `номер телефон`.
+        let w1_starts_upper = words[1].chars().next().is_some_and(|c| c.is_uppercase());
+        if !w1_starts_upper
+            && adjs.is_empty()
+            && !nouns.is_empty()
+            && GENITIVE_HEAD_NOUNS.contains(&w0_lower.as_str())
+        {
+            let w0_is_nom = a_parses
+                .iter()
+                .filter_map(|p| self.ru_dict.ud_tag(p.ud))
+                .any(|t| t.pos() == "NOUN" && t.feat("Case") == Some("Nom"));
+            let w1_has_oblique = n_parses
+                .iter()
+                .filter_map(|p| self.ru_dict.ud_tag(p.ud))
+                .any(|t| {
+                    t.pos() == "NOUN"
+                        && matches!(t.feat("Case"), Some("Gen" | "Dat" | "Ins" | "Loc"))
+                });
+            let w1_has_nom_sg = nouns
+                .iter()
+                .any(|t| t.feat("Case") == Some("Nom") && t.feat("Number") == Some("Sing"));
+            if w0_is_nom && w1_has_nom_sg && !w1_has_oblique {
+                return false;
+            }
+        }
+        true
     }
 
     /// Port of our `RussianLinguisticAnalyzer` sentence rhythm metric (`foundation.py`).
@@ -245,7 +428,7 @@ impl MorphEngine {
                     matched: 0,
                     missing: Vec::new(),
                     rescued_by_lemma: Vec::new(),
-                }
+                };
             }
         };
 
@@ -253,8 +436,14 @@ impl MorphEngine {
         for m in ac.find_iter(src) {
             let start = m.start();
             let end = m.end();
-            let prev_alnum = src[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric());
-            let next_alnum = src[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
+            let prev_alnum = src[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+            let next_alnum = src[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
             if prev_alnum || next_alnum {
                 continue;
             }

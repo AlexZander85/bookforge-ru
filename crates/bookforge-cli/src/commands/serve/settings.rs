@@ -258,10 +258,7 @@ fn build_response(store_path: &Path) -> SettingsResponse {
     let last4s: Vec<String> = if !file_gemini.is_empty() {
         file_gemini.iter().map(|k| mask_last4(k)).collect()
     } else {
-        env_gemini
-            .iter()
-            .map(|k| mask_last4(k.expose()))
-            .collect()
+        env_gemini.iter().map(|k| mask_last4(k.expose())).collect()
     };
     let count = if !file_gemini.is_empty() {
         file_gemini.len()
@@ -303,76 +300,96 @@ fn build_response(store_path: &Path) -> SettingsResponse {
 }
 
 async fn get_settings(State(state): State<AppState>) -> Json<SettingsResponse> {
-    Json(build_response(&state.store_path))
+    let store_path = state.store_path.clone();
+    let resp = tokio::task::spawn_blocking(move || build_response(&store_path))
+        .await
+        .unwrap_or_else(|_| build_response(&state.store_path));
+    Json(resp)
 }
 
 async fn update_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<UpdateSettingsRequest>,
-) -> Result<Json<SettingsResponse>, Response> {
+) -> Response {
     if is_cross_site_browser_request(&headers) {
-        return Err(forbidden("cross-site settings update rejected"));
+        return forbidden("cross-site settings update rejected");
     }
-    let mut saved = load_persisted_settings(&state.store_path);
+    let store_path = state.store_path.clone();
+    let save_res = tokio::task::spawn_blocking(move || -> Result<SettingsResponse> {
+        let mut saved = load_persisted_settings(&store_path);
 
-    if req.clear_tokenharbor_key {
-        saved.tokenharbor_api_key = None;
-        if let Ok(mut keys) = lock_keys(&state) {
-            keys.remove("tokenharbor");
+        if req.clear_tokenharbor_key {
+            saved.tokenharbor_api_key = None;
+        } else if let Some(val) = req.tokenharbor_api_key {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                saved.tokenharbor_api_key = Some(trimmed.to_string());
+            }
         }
-    } else if let Some(val) = req.tokenharbor_api_key {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            saved.tokenharbor_api_key = Some(trimmed.to_string());
-        }
-    }
 
-    if req.clear_gemini_keys {
-        saved.gemini_api_keys.clear();
-        if let Ok(mut keys) = lock_keys(&state) {
-            keys.remove("gemini");
+        if req.clear_gemini_keys {
+            saved.gemini_api_keys.clear();
+        } else if let Some(raw) = req.gemini_api_keys {
+            let parsed = parse_gemini_keys_input(&raw);
+            if !parsed.is_empty() {
+                saved.gemini_api_keys = parsed;
+            }
         }
-    } else if let Some(raw) = req.gemini_api_keys {
-        let parsed = parse_gemini_keys_input(&raw);
-        if !parsed.is_empty() {
-            saved.gemini_api_keys = parsed;
+
+        if req.clear_gemini_proxy {
+            saved.gemini_proxy = None;
+        } else if let Some(p) = req.gemini_proxy {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                saved.gemini_proxy = Some(trimmed.to_string());
+            }
         }
-    }
 
-    if req.clear_gemini_proxy {
-        saved.gemini_proxy = None;
-    } else if let Some(p) = req.gemini_proxy {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            saved.gemini_proxy = Some(trimmed.to_string());
+        if let Some(p) = req.default_provider {
+            let trimmed = p.trim();
+            saved.default_provider = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-    }
+        if let Some(m) = req.default_model {
+            let trimmed = m.trim();
+            saved.default_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(v) = req.default_ru_full {
+            saved.default_ru_full = v;
+        }
+        if let Some(v) = req.default_decision_judge {
+            saved.default_decision_judge = v;
+        }
 
-    if let Some(p) = req.default_provider {
-        let trimmed = p.trim();
-        saved.default_provider = (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    if let Some(m) = req.default_model {
-        let trimmed = m.trim();
-        saved.default_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    if let Some(v) = req.default_ru_full {
-        saved.default_ru_full = v;
-    }
-    if let Some(v) = req.default_decision_judge {
-        saved.default_decision_judge = v;
-    }
+        save_persisted_settings(&store_path, &saved)?;
+        Ok(build_response(&store_path))
+    })
+    .await;
 
-    save_persisted_settings(&state.store_path, &saved).map_err(|err| {
-        (
+    match save_res {
+        Ok(Ok(resp)) => {
+            if let Ok(mut keys) = lock_keys(&state) {
+                if resp.tokenharbor.source != "file" {
+                    keys.remove("tokenharbor");
+                }
+                if resp.gemini_pool.file_count == 0 {
+                    keys.remove("gemini");
+                }
+            }
+            hydrate_state_keys(&state);
+            Json(resp).into_response()
+        }
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("failed to save settings: {err}") })),
         )
-            .into_response()
-    })?;
-    hydrate_state_keys(&state);
-    Ok(Json(build_response(&state.store_path)))
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("settings worker failed: {err}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -386,7 +403,10 @@ mod tests {
         let raw_th = "th-super-secret-value-9876";
         let saved = PersistedSettings {
             tokenharbor_api_key: Some(raw_th.to_string()),
-            gemini_api_keys: vec!["AIzaTestKeyOne1111".to_string(), "AIzaTestKeyTwo2222".to_string()],
+            gemini_api_keys: vec![
+                "AIzaTestKeyOne1111".to_string(),
+                "AIzaTestKeyTwo2222".to_string(),
+            ],
             gemini_proxy: Some("http://127.0.0.1:9999".to_string()),
             default_provider: Some("tokenharbor".to_string()),
             default_model: Some("deepseek-v4.1-flash-1214".to_string()),
@@ -397,7 +417,10 @@ mod tests {
         let resp = build_response(&store_path);
         let json = serde_json::to_string(&resp).expect("serialize");
         assert!(!json.contains(raw_th), "raw Token Harbor key leaked!");
-        assert!(!json.contains("AIzaTestKeyOne1111"), "raw Gemini key leaked!");
+        assert!(
+            !json.contains("AIzaTestKeyOne1111"),
+            "raw Gemini key leaked!"
+        );
         assert!(resp.tokenharbor.set);
         assert_eq!(resp.tokenharbor.last4.as_deref(), Some("9876"));
         assert_eq!(resp.tokenharbor.source, "file");
@@ -421,11 +444,25 @@ mod tests {
         let std_cmd = cmd.as_std();
         let envs: HashMap<String, String> = std_cmd
             .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
             .collect();
-        assert_eq!(envs.get("TOKENHARBOR_API_KEY").map(String::as_str), Some("th-child-key-4321"));
-        assert_eq!(envs.get("GEMINI_API_KEYS").map(String::as_str), Some("gkey-aaa,gkey-bbb"));
-        assert_eq!(envs.get("BOOKFORGE_GEMINI_PROXY").map(String::as_str), Some("http://127.0.0.1:1080"));
+        assert_eq!(
+            envs.get("TOKENHARBOR_API_KEY").map(String::as_str),
+            Some("th-child-key-4321")
+        );
+        assert_eq!(
+            envs.get("GEMINI_API_KEYS").map(String::as_str),
+            Some("gkey-aaa,gkey-bbb")
+        );
+        assert_eq!(
+            envs.get("BOOKFORGE_GEMINI_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:1080")
+        );
         let args: Vec<String> = std_cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

@@ -7,8 +7,9 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W\d_]+").expect("valid regex"));
-static PLACEHOLDER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[\[TAG_\d+\]\]|<[^>]+>|⟦/?\d+⟧|https?://\S+").expect("valid regex"));
+static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[\[TAG_\d+\]\]|<[^>]+>|⟦/?\d+⟧|https?://\S+").expect("valid regex")
+});
 static PROMPT_LEAK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)памят[ьи]\s+(?:о\s+книге|книги|переводов)|book\s+memory|must\s+be\s+followed|следует\s+соблюдать\s+точно|соблюдать\s+(?:точно|строго)|SOURCE\s+English,\s+TO\s+TRANSLATE|END\s+OF\s+SOURCE",

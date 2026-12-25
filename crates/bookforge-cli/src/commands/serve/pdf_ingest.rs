@@ -148,8 +148,9 @@ pub(super) fn convert_or_load_cached_pdf(
         #[cfg(feature = "ocr-rten")]
         let local_ocr = maybe_build_local_ocr(&options.language);
         #[cfg(feature = "ocr-rten")]
-        let ocr_engine: Option<&dyn bookforge_pdf::OcrEngine> =
-            local_ocr.as_ref().map(|e| e as &dyn bookforge_pdf::OcrEngine);
+        let ocr_engine: Option<&dyn bookforge_pdf::OcrEngine> = local_ocr
+            .as_ref()
+            .map(|e| e as &dyn bookforge_pdf::OcrEngine);
         #[cfg(not(feature = "ocr-rten"))]
         let ocr_engine: Option<&dyn bookforge_pdf::OcrEngine> = None;
         convert_pdf_with_ocr(&pdf_path, &raw_epub_path, &options, ocr_engine)
@@ -196,11 +197,23 @@ pub(super) fn convert_or_load_cached_pdf(
             && let Ok(meta_json) = serde_json::to_vec(&summary)
             && write_private_file(&tmp_meta, &meta_json).is_ok()
         {
-            let _ = std::fs::rename(&tmp_epub, &cached_epub);
-            let _ = std::fs::rename(&tmp_meta, &cached_meta);
+            if let Err(err) = std::fs::rename(&tmp_epub, &cached_epub) {
+                tracing::debug!(error = %err, "failed to publish cached PDF EPUB");
+            }
+            if let Err(err) = std::fs::rename(&tmp_meta, &cached_meta) {
+                tracing::debug!(error = %err, "failed to publish cached PDF metadata");
+            }
         } else {
-            let _ = std::fs::remove_file(&tmp_epub);
-            let _ = std::fs::remove_file(&tmp_meta);
+            if let Err(err) = std::fs::remove_file(&tmp_epub)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(error = %err, "failed to remove temporary cached PDF EPUB");
+            }
+            if let Err(err) = std::fs::remove_file(&tmp_meta)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(error = %err, "failed to remove temporary cached PDF metadata");
+            }
         }
     }
 

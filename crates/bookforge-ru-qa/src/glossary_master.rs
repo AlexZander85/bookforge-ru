@@ -9,9 +9,9 @@
 //!   verified via `rumorph`.
 
 use crate::morph_qa::MorphEngine;
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;
@@ -20,8 +20,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 #[cfg(feature = "embed-glossary")]
-const EMBEDDED_MASTER_GLOSSARY_GZ: &[u8] =
-    include_bytes!("../../../models/master_glossary.tsv.gz");
+const EMBEDDED_MASTER_GLOSSARY_GZ: &[u8] = include_bytes!("../../../models/master_glossary.tsv.gz");
 
 pub fn has_embedded_glossary() -> bool {
     cfg!(feature = "embed-glossary")
@@ -43,6 +42,10 @@ static DATE_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\d{1,4}\s*(?:january|february|march|april|may|june|july|august|september|october|november|december|version|season|project|year|года)\b|\b\d{2}\.\d{2}\.\d{4}\b")
         .expect("regex")
 });
+static EN_FRAGMENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^('s\b|['\-/+$€£%&:;,\.\(\)\[\]]|\s)").expect("regex"));
+static RU_OPTION_JUNK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"/|(?i)[a-z]{2,}").expect("regex"));
 
 #[derive(Debug, Clone)]
 pub struct MasterGlossaryEntry {
@@ -57,6 +60,7 @@ pub struct MasterGlossaryStats {
     pub kept_rows: usize,
     pub dropped_cyr_en: usize,
     pub dropped_date_noise: usize,
+    pub dropped_fragment_noise: usize,
     pub dropped_bad_agreement: usize,
 }
 
@@ -98,22 +102,45 @@ impl MasterGlossary {
                 stats.dropped_date_noise += 1;
                 continue;
             }
+            if EN_FRAGMENT_RE.is_match(en) {
+                stats.dropped_fragment_noise += 1;
+                continue;
+            }
             let score = score_str.trim().parse::<f64>().unwrap_or(0.0);
             if score < min_score {
                 continue;
             }
-            if let Some(m) = morph {
-                let best = select_best_term(&ru_opts, genre_tag);
-                if !best.is_empty() && !m.ru_phrase_has_valid_agreement(&best) {
+            let cleaned_opts = if let Some(m) = morph {
+                let mut kept_opts = Vec::new();
+                for raw in ru_opts.split(" || ") {
+                    let v = raw.trim();
+                    if v.is_empty() {
+                        continue;
+                    }
+                    let (term, _tag) = v.split_once("::").unwrap_or((v, "gen"));
+                    let t = term.trim();
+                    if t.is_empty() || RU_OPTION_JUNK_RE.is_match(t) {
+                        continue;
+                    }
+                    if !m.ru_phrase_has_valid_agreement(t) {
+                        continue;
+                    }
+                    kept_opts.push(v);
+                }
+                if kept_opts.is_empty() {
                     stats.dropped_bad_agreement += 1;
                     continue;
                 }
-            }
+                kept_opts.join(" || ")
+            } else {
+                let _ = genre_tag;
+                ru_opts
+            };
             entries.insert(
                 en.to_lowercase(),
                 MasterGlossaryEntry {
                     en_term: en.to_string(),
-                    ru_options: ru_opts,
+                    ru_options: cleaned_opts,
                     score,
                 },
             );
@@ -148,7 +175,7 @@ impl MasterGlossary {
     /// (`en_term\tru_options\tscore`), keeping all genre tags intact.
     pub fn write_tsv_gz(&self, out_path: &Path) -> Result<usize, std::io::Error> {
         let mut rows: Vec<&MasterGlossaryEntry> = self.entries.values().collect();
-        rows.sort_by(|a, b| a.en_term.to_lowercase().cmp(&b.en_term.to_lowercase()));
+        rows.sort_by_key(|a| a.en_term.to_lowercase());
         let file = File::create(out_path)?;
         let mut encoder = GzEncoder::new(file, Compression::best());
         for row in &rows {
@@ -214,6 +241,13 @@ impl MasterGlossary {
 
 /// Port of `GlossaryManager._select_best_term` (`glossary_manager.py`).
 pub fn select_best_term(options_str: &str, genre_tag: &str) -> String {
+    select_best_term_strict(options_str, genre_tag, false)
+}
+
+/// Domain-aware selector: when `strict == true`, returns ONLY an option whose
+/// tag matches `genre_tag` exactly (prevents `::biz`/`::sci`/`::gen` terms from
+/// leaking into literary fiction `::lit`, and vice versa).
+pub fn select_best_term_strict(options_str: &str, genre_tag: &str, strict: bool) -> String {
     let mut candidates: HashMap<&str, &str> = HashMap::new();
     let mut first_clean = "";
     for raw in options_str.split(" || ") {
@@ -233,6 +267,12 @@ pub fn select_best_term(options_str: &str, genre_tag: &str) -> String {
                 first_clean = v;
             }
         }
+    }
+    if strict {
+        return candidates
+            .get(genre_tag)
+            .map(|t| (*t).to_string())
+            .unwrap_or_default();
     }
     for tag in [genre_tag, "gen", "pub"] {
         if let Some(t) = candidates.get(tag) {
@@ -307,11 +347,37 @@ mod tests {
         let bytes = std::fs::read(&tmp).expect("read tsv gz");
         let _ = std::fs::remove_file(&tmp);
 
-        let loaded = MasterGlossary::load_tsv_gz_bytes(&bytes, 0.85, "lit", None)
-            .expect("load tsv gz");
+        let loaded =
+            MasterGlossary::load_tsv_gz_bytes(&bytes, 0.85, "lit", None).expect("load tsv gz");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.lookup("airlock", "lit").as_deref(), Some("шлюз"));
-        assert_eq!(loaded.lookup("airlock", "sci").as_deref(), Some("шлюзовая камера"));
+        assert_eq!(
+            loaded.lookup("airlock", "sci").as_deref(),
+            Some("шлюзовая камера")
+        );
         assert_eq!(loaded.lookup("weak", "lit"), None);
+        assert_eq!(
+            select_best_term_strict("термин::sci || термин::gen", "lit", true),
+            ""
+        );
+        assert_eq!(
+            select_best_term_strict("образ::lit || термин::sci", "lit", true),
+            "образ"
+        );
+    }
+
+    #[test]
+    fn agreement_catches_ordinal_and_noun_noun_stubs() {
+        let morph = MorphEngine::bundled().expect("morph");
+        assert!(!morph.ru_phrase_has_valid_agreement("25-й заседание"));
+        assert!(!morph.ru_phrase_has_valid_agreement("5-й версия"));
+        assert!(!morph.ru_phrase_has_valid_agreement("500летний годовщина"));
+        assert!(!morph.ru_phrase_has_valid_agreement("миллиард доллар"));
+        assert!(!morph.ru_phrase_has_valid_agreement("номер телефон"));
+        assert!(morph.ru_phrase_has_valid_agreement("десятый век"));
+        assert!(morph.ru_phrase_has_valid_agreement("10-й век"));
+        assert!(morph.ru_phrase_has_valid_agreement("миллиард долларов"));
+        assert!(morph.ru_phrase_has_valid_agreement("номер телефона"));
+        assert!(morph.ru_phrase_has_valid_agreement("планета Земля"));
     }
 }

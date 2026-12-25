@@ -176,10 +176,10 @@ pub fn parse_retry_after_seconds(msg: &str) -> Option<f64> {
                 .skip_while(|c| !c.is_ascii_digit())
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if let Ok(secs) = digits.parse::<u64>() {
-                if secs > 0 {
-                    return Some(secs as f64);
-                }
+            if let Ok(secs) = digits.parse::<u64>()
+                && secs > 0
+            {
+                return Some(secs as f64);
             }
         }
     }
@@ -448,14 +448,9 @@ impl KeyManagerV106 {
 
         for off in 0..total {
             let idx = (start + off) % total;
-            let st = g
-                .states
-                .entry((model.to_string(), idx))
-                .or_default();
+            let st = g.states.entry((model.to_string(), idx)).or_default();
 
-            if st.invalid
-                || st.daily_exhausted_until.is_some_and(|until| until > now)
-            {
+            if st.invalid || st.daily_exhausted_until.is_some_and(|until| until > now) {
                 dead_keys += 1;
                 continue;
             }
@@ -482,15 +477,16 @@ impl KeyManagerV106 {
                 .last_used
                 .map(|last| min_interval.saturating_sub(now.duration_since(last)))
                 .unwrap_or(Duration::ZERO);
-            if let Some(cap) = tpm_cap {
-                if estimated_tokens > 0 && used_tokens + estimated_tokens > cap {
-                    let tpm_wait = st
-                        .token_window
-                        .front()
-                        .map(|(ts, _)| window_len.saturating_sub(now.duration_since(*ts)))
-                        .unwrap_or(Duration::from_secs(5));
-                    wait = wait.max(tpm_wait);
-                }
+            if let Some(cap) = tpm_cap
+                && estimated_tokens > 0
+                && used_tokens + estimated_tokens > cap
+            {
+                let tpm_wait = st
+                    .token_window
+                    .front()
+                    .map(|(ts, _)| window_len.saturating_sub(now.duration_since(*ts)))
+                    .unwrap_or(Duration::from_secs(5));
+                wait = wait.max(tpm_wait);
             }
             let score = used_tokens + st.successes + st.errors;
             match best_ready {
@@ -603,9 +599,7 @@ impl KeyManagerV106 {
                         .and_then(|s| s.daily_exhausted_until)
                         .is_some_and(|u| u > now),
                     invalid: st.is_some_and(|s| s.invalid),
-                    cooling_down: st
-                        .and_then(|s| s.cooldown_until)
-                        .is_some_and(|u| u > now),
+                    cooling_down: st.and_then(|s| s.cooldown_until).is_some_and(|u| u > now),
                 }
             })
             .collect()
@@ -731,7 +725,9 @@ impl<P: LlmProvider> LlmProvider for MultiKeyProvider<P> {
     }
 
     fn is_reasoning(&self) -> bool {
-        self.providers.first().is_some_and(LlmProvider::is_reasoning)
+        self.providers
+            .first()
+            .is_some_and(LlmProvider::is_reasoning)
     }
 }
 
@@ -769,7 +765,12 @@ mod tests {
             other => panic!("expected Ready, got {other:?}"),
         };
         assert_eq!(k0, 0);
-        mgr.report_error_at("gemini-3.5-flash-lite", 0, "429 free_tier quota exceeded", t0);
+        mgr.report_error_at(
+            "gemini-3.5-flash-lite",
+            0,
+            "429 free_tier quota exceeded",
+            t0,
+        );
 
         let k1 = match mgr.acquire_at("gemini-3.5-flash-lite", t0) {
             AcquireOutcome::Ready { key_idx, .. } => key_idx,

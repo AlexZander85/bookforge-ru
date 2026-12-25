@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
+use bookforge_core::ReasoningMode;
+use bookforge_core::config::{JsonMode, RetryAfterPolicy};
 use bookforge_core::glossary::{GlossaryCategory, GlossaryScopeKind, GlossaryStatus, GlossaryTerm};
 use bookforge_core::ir::Block;
 use bookforge_core::providers::provider_defaults;
-use bookforge_core::ReasoningMode;
-use bookforge_core::config::{JsonMode, RetryAfterPolicy};
 use bookforge_epub::read_epub;
 use bookforge_llm::{
     CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyPoolConfig, LlmProvider,
@@ -14,7 +14,7 @@ use bookforge_llm::{
 };
 use bookforge_ru_qa::{
     LegacyBible, MasterGlossary, MorphEngine, RuSyntaxChecker, Severity, audit_pair,
-    build_passport, check_adjacent_gender_slips, index_en_candidates, select_best_term,
+    build_passport, check_adjacent_gender_slips, index_en_candidates, select_best_term_strict,
     verify_bible_genders_en,
 };
 use bookforge_store::{EditorialQaFindingInput, JobStore};
@@ -88,6 +88,10 @@ pub enum RuQaAction {
         min_score: f64,
         #[arg(long, default_value_t = 500)]
         limit: usize,
+        /// Strict domain matching: import ONLY terms explicitly tagged with `--tag`
+        /// (prevents `::biz`/`::sci`/`::gen` terms leaking into `::lit`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        strict_domain: bool,
     },
     /// Run pure-Rust RU QA (plus optional semantic-judge / patch-judge) on a BookForge job and save findings to Review Studio v2.
     ReviewJob {
@@ -136,13 +140,13 @@ fn resolve_model_path(explicit: Option<&Path>, default_filename: &str) -> Option
     if cwd_candidate.exists() {
         return Some(cwd_candidate);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            for anc in parent.ancestors().take(4) {
-                let c = anc.join("models").join(default_filename);
-                if c.exists() {
-                    return Some(c);
-                }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        for anc in parent.ancestors().take(4) {
+            let c = anc.join("models").join(default_filename);
+            if c.exists() {
+                return Some(c);
             }
         }
     }
@@ -160,7 +164,7 @@ fn load_ru_syntax(explicit: Option<&Path>) -> Option<RuSyntaxChecker> {
     }
     #[cfg(feature = "embed-models")]
     {
-        return RuSyntaxChecker::from_model_bytes(EMBEDDED_RU_SYNTAX).ok();
+        RuSyntaxChecker::from_model_bytes(EMBEDDED_RU_SYNTAX).ok()
     }
     #[cfg(not(feature = "embed-models"))]
     None
@@ -172,7 +176,7 @@ fn load_en_syntax(explicit: Option<&Path>) -> Option<bookforge_ru_qa::ensyntax::
     }
     #[cfg(feature = "embed-models")]
     {
-        return bookforge_ru_qa::ensyntax::Parser::from_bytes(EMBEDDED_EN_SYNTAX).ok();
+        bookforge_ru_qa::ensyntax::Parser::from_bytes(EMBEDDED_EN_SYNTAX).ok()
     }
     #[cfg(not(feature = "embed-models"))]
     None
@@ -218,6 +222,7 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             tag,
             min_score,
             limit,
+            strict_domain,
         } => run_import_master_glossary(
             csv.as_deref(),
             &book_id,
@@ -226,6 +231,7 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             &tag,
             min_score,
             limit,
+            strict_domain,
         ),
         RuQaAction::ReviewJob {
             job_id,
@@ -277,7 +283,10 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
 
 fn run_keys_status() -> Result<()> {
     let gemini = discover_gemini_keys_from_env();
-    println!("Gemini free-tier key pool: {} key(s) discovered", gemini.len());
+    println!(
+        "Gemini free-tier key pool: {} key(s) discovered",
+        gemini.len()
+    );
     for k in &gemini {
         println!(
             "  [{}] env={} len={} (secret redacted)",
@@ -286,10 +295,15 @@ fn run_keys_status() -> Result<()> {
     }
     match std::env::var("TOKENHARBOR_API_KEY") {
         Ok(v) if !v.trim().is_empty() => {
-            println!("Token Harbor: SET (len={}, secret redacted)", v.trim().len());
+            println!(
+                "Token Harbor: SET (len={}, secret redacted)",
+                v.trim().len()
+            );
         }
         _ => {
-            println!("Token Harbor: NOT SET (set TOKENHARBOR_API_KEY for deepseek-v4.1-flash-1214)");
+            println!(
+                "Token Harbor: NOT SET (set TOKENHARBOR_API_KEY for deepseek-v4.1-flash-1214)"
+            );
         }
     }
     let ru_m = resolve_model_path(None, "ru-syntax.bin");
@@ -316,7 +330,9 @@ fn run_keys_status() -> Result<()> {
         });
     println!("Syntax models: ru-syntax.bin={ru_label} | en-syntax.bin={en_label}");
     #[cfg(feature = "pdf-hayro")]
-    println!("PDF backend: hayro (pure Rust, no external Poppler required; --pdf-backend poppler available)");
+    println!(
+        "PDF backend: hayro (pure Rust, no external Poppler required; --pdf-backend poppler available)"
+    );
     #[cfg(not(feature = "pdf-hayro"))]
     println!("PDF backend: poppler (external tools required)");
     #[cfg(feature = "ocr-rten")]
@@ -328,9 +344,13 @@ fn run_keys_status() -> Result<()> {
                 rec.display()
             ),
             None if bookforge_pdf::has_embedded_ocr_models() => {
-                println!("OCR models (ocrs): <embedded:text-detection.onnx> | <embedded:text-recognition.onnx>")
+                println!(
+                    "OCR models (ocrs): <embedded:text-detection.onnx> | <embedded:text-recognition.onnx>"
+                )
             }
-            None => println!("OCR models (ocrs): MISSING (place text-detection.onnx + text-recognition.onnx in models/)"),
+            None => println!(
+                "OCR models (ocrs): MISSING (place text-detection.onnx + text-recognition.onnx in models/)"
+            ),
         }
     }
     if bookforge_ru_qa::has_embedded_glossary() {
@@ -343,8 +363,11 @@ fn run_keys_status() -> Result<()> {
     } else {
         println!("Master glossary: external (--csv required)");
     }
-    let proxy = resolve_gemini_proxy(None)
-        .or_else(|| std::env::var("HTTPS_PROXY").ok().filter(|s| !s.trim().is_empty()));
+    let proxy = resolve_gemini_proxy(None).or_else(|| {
+        std::env::var("HTTPS_PROXY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
     println!(
         "Gemini proxy: {}",
         proxy.unwrap_or_else(|| "DIRECT (none)".into())
@@ -352,7 +375,7 @@ fn run_keys_status() -> Result<()> {
     Ok(())
 }
 
-fn run_glossary_audit(csv: &PathBuf, tag: &str, min_score: f64) -> Result<()> {
+fn run_glossary_audit(csv: &Path, tag: &str, min_score: f64) -> Result<()> {
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
     let mg = MasterGlossary::load_csv(csv, min_score, tag, Some(&morph))
         .with_context(|| format!("loading glossary CSV {}", csv.display()))?;
@@ -415,12 +438,25 @@ fn run_index_bible(
     }
     if !verifications.is_empty() {
         let contradictions = verifications.iter().filter(|v| v.contradiction).count();
-        println!("  Bible gender verification: {} chars, contradictions={contradictions}", verifications.len());
+        println!(
+            "  Bible gender verification: {} chars, contradictions={contradictions}",
+            verifications.len()
+        );
         for v in &verifications {
-            let flag = if v.contradiction { "CONTRADICTION!" } else { "ok" };
+            let flag = if v.contradiction {
+                "CONTRADICTION!"
+            } else {
+                "ok"
+            };
             println!(
                 "    {} | cur={:?} inferred={:?} via={} (he={} she={}) [{}]",
-                v.name_en, v.current_gender, v.inferred_gender, v.source, v.he_votes, v.she_votes, flag
+                v.name_en,
+                v.current_gender,
+                v.inferred_gender,
+                v.source,
+                v.he_votes,
+                v.she_votes,
+                flag
             );
         }
     }
@@ -438,6 +474,10 @@ fn run_index_bible(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal CLI subcommand forwarding flat clap flags directly"
+)]
 fn run_import_master_glossary(
     csv: Option<&Path>,
     book_id: &str,
@@ -446,6 +486,7 @@ fn run_import_master_glossary(
     tag: &str,
     min_score: f64,
     limit: usize,
+    strict_domain: bool,
 ) -> Result<()> {
     let mg = if let Some(csv_path) = csv {
         let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
@@ -501,7 +542,7 @@ fn run_import_master_glossary(
     let terms: Vec<GlossaryTerm> = ranked
         .into_iter()
         .filter_map(|e| {
-            let ru = select_best_term(&e.ru_options, tag);
+            let ru = select_best_term_strict(&e.ru_options, tag, strict_domain);
             if ru.is_empty() {
                 return None;
             }
@@ -512,7 +553,10 @@ fn run_import_master_glossary(
                 source_text: e.en_term.clone(),
                 target_text: ru,
                 category: GlossaryCategory::Phrase,
-                notes: Some(format!("ULTIMATE_GLOSSARY::{tag} score={:.3}", e.score)),
+                notes: Some(format!(
+                    "ULTIMATE_GLOSSARY::{tag} strict={strict_domain} score={:.3}",
+                    e.score
+                )),
                 case_sensitive: false,
                 always_active: false,
                 status: GlossaryStatus::Accepted,
@@ -532,7 +576,10 @@ fn run_import_master_glossary(
     Ok(())
 }
 
-fn build_openai_config(provider_name: &str, model_override: Option<&str>) -> Result<OpenAiCompatibleConfig> {
+fn build_openai_config(
+    provider_name: &str,
+    model_override: Option<&str>,
+) -> Result<OpenAiCompatibleConfig> {
     let defaults = provider_defaults(provider_name)
         .with_context(|| format!("unknown provider '{provider_name}'"))?;
     let base_url = defaults
@@ -557,6 +604,10 @@ fn build_openai_config(provider_name: &str, model_override: Option<&str>) -> Res
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal orchestration function forwarding QA layer dependencies"
+)]
 async fn run_review_job_with_llm<P: LlmProvider>(
     provider: &P,
     reviewer_label: &str,
@@ -570,7 +621,15 @@ async fn run_review_job_with_llm<P: LlmProvider>(
     do_semantic: bool,
     do_patch: bool,
     min_confidence: f64,
-) -> Vec<(String, String, String, String, String, Option<String>, String)> {
+) -> Vec<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+)> {
     // Returns (segment_id, kind, severity, message, snippet, suggested_translation, reviewer_model)
     let mut out = Vec::new();
     let glossary_block = glossary
@@ -631,47 +690,56 @@ async fn run_review_job_with_llm<P: LlmProvider>(
             }
         }
 
-        if do_semantic && !src.trim().is_empty() && !tgt.trim().is_empty() {
-            if let Ok(SemanticVerdict::No) = judge_pair_semantic(provider, morph, src, tgt).await {
-                issues_summary.push("semantic-judge: RU may omit or distort EN meaning".into());
-                out.push((
-                    seg_id.clone(),
-                    "semantic_mismatch".to_string(),
-                    "high".to_string(),
-                    "Count-guided semantic judge answered 'no'".to_string(),
-                    String::new(),
-                    None,
-                    reviewer_label.to_string(),
-                ));
-            }
+        if do_semantic
+            && !src.trim().is_empty()
+            && !tgt.trim().is_empty()
+            && let Ok(SemanticVerdict::No) = judge_pair_semantic(provider, morph, src, tgt).await
+        {
+            issues_summary.push("semantic-judge: RU may omit or distort EN meaning".into());
+            out.push((
+                seg_id.clone(),
+                "semantic_mismatch".to_string(),
+                "high".to_string(),
+                "Count-guided semantic judge answered 'no'".to_string(),
+                String::new(),
+                None,
+                reviewer_label.to_string(),
+            ));
         }
 
-        if let Some(dc) = decision_client {
-            if !src.trim().is_empty() && !tgt.trim().is_empty() {
-                if let Ok(drep) = dc.evaluate_translation_pair(src, tgt, &glossary_block).await {
-                    if drep.has_issue(0.55, 2.2) {
-                        let summary = drep.summary();
-                        issues_summary.push(format!("gemini-decision-2: {summary}"));
-                        let sev = if drep.style_score < 1.5 || drep.has_omission >= 0.75 || drep.gender_error >= 0.75 {
-                            "high"
-                        } else {
-                            "medium"
-                        };
-                        out.push((
-                            seg_id.clone(),
-                            "decision_review".to_string(),
-                            sev.to_string(),
-                            format!("gemini-decision-2 calibrated flag: {summary}"),
-                            String::new(),
-                            None,
-                            DEFAULT_DECISION_MODEL.to_string(),
-                        ));
-                    }
-                }
-            }
+        if let Some(dc) = decision_client
+            && !src.trim().is_empty()
+            && !tgt.trim().is_empty()
+            && let Ok(drep) = dc
+                .evaluate_translation_pair(src, tgt, &glossary_block)
+                .await
+            && drep.has_issue(0.55, 2.2)
+        {
+            let summary = drep.summary();
+            issues_summary.push(format!("gemini-decision-2: {summary}"));
+            let sev =
+                if drep.style_score < 1.5 || drep.has_omission >= 0.75 || drep.gender_error >= 0.75
+                {
+                    "high"
+                } else {
+                    "medium"
+                };
+            out.push((
+                seg_id.clone(),
+                "decision_review".to_string(),
+                sev.to_string(),
+                format!("gemini-decision-2 calibrated flag: {summary}"),
+                String::new(),
+                None,
+                DEFAULT_DECISION_MODEL.to_string(),
+            ));
         }
 
-        if do_patch && !issues_summary.is_empty() && !src.trim().is_empty() && !tgt.trim().is_empty() {
+        if do_patch
+            && !issues_summary.is_empty()
+            && !src.trim().is_empty()
+            && !tgt.trim().is_empty()
+        {
             let prompt = build_propose_patches_prompt(
                 src,
                 tgt,
@@ -693,7 +761,10 @@ async fn run_review_job_with_llm<P: LlmProvider>(
                     let mut approved_patches = Vec::new();
                     for p in patches {
                         let verdict = if let Some(dc) = decision_client {
-                            match dc.judge_patch_calibrated(src, &p.bad_ru, &p.fixed_ru, &p.reason).await {
+                            match dc
+                                .judge_patch_calibrated(src, &p.bad_ru, &p.fixed_ru, &p.reason)
+                                .await
+                            {
                                 Ok((approved, prob)) => bookforge_llm::JudgeVerdict {
                                     approved,
                                     reason: format!("gemini-decision-2 calibrated p={prob:.3}"),
@@ -739,7 +810,10 @@ async fn run_review_job_with_llm<P: LlmProvider>(
                                 seg_id.clone(),
                                 "patch_suggestion".to_string(),
                                 "medium".to_string(),
-                                format!("Patch-judge applied {} verified surgical fix(es)", applied.applied),
+                                format!(
+                                    "Patch-judge applied {} verified surgical fix(es)",
+                                    applied.applied
+                                ),
                                 String::new(),
                                 Some(applied.text),
                                 reviewer_label.to_string(),
@@ -821,7 +895,11 @@ pub(crate) async fn run_review_job(
         if keys.is_empty() {
             anyhow::bail!("--decision-judge set but no GEMINI_API_KEY* env vars found");
         }
-        Some(GeminiDecisionClient::new(keys, DEFAULT_DECISION_MODEL, gemini_proxy)?)
+        Some(GeminiDecisionClient::new(
+            keys,
+            DEFAULT_DECISION_MODEL,
+            gemini_proxy,
+        )?)
     } else {
         None
     };
@@ -898,17 +976,23 @@ pub(crate) async fn run_review_job(
 
     let inputs: Vec<EditorialQaFindingInput<'_>> = raw_findings
         .iter()
-        .map(|(seg_id, kind, sev, msg, snip, sug, model)| EditorialQaFindingInput {
-            segment_id: seg_id,
-            block_id: None,
-            kind,
-            severity: sev,
-            message: msg,
-            source_excerpt: None,
-            translation_excerpt: if snip.is_empty() { None } else { Some(snip.as_str()) },
-            suggested_translation: sug.as_deref(),
-            reviewer_model: Some(model.as_str()),
-        })
+        .map(
+            |(seg_id, kind, sev, msg, snip, sug, model)| EditorialQaFindingInput {
+                segment_id: seg_id,
+                block_id: None,
+                kind,
+                severity: sev,
+                message: msg,
+                source_excerpt: None,
+                translation_excerpt: if snip.is_empty() {
+                    None
+                } else {
+                    Some(snip.as_str())
+                },
+                suggested_translation: sug.as_deref(),
+                reviewer_model: Some(model.as_str()),
+            },
+        )
         .collect();
     let saved = store.replace_editorial_findings(job_id, &inputs)?;
     println!(
@@ -920,8 +1004,8 @@ pub(crate) async fn run_review_job(
 }
 
 fn run_epub_audit(
-    source: &PathBuf,
-    target: &PathBuf,
+    source: &Path,
+    target: &Path,
     bible_path: Option<&Path>,
     ru_syntax_model: Option<&Path>,
     json_out: Option<&Path>,
@@ -999,7 +1083,10 @@ fn run_epub_audit(
             }
             *by_code.entry(f.code.clone()).or_insert(0) += 1;
             if samples.len() < max_samples && f.severity != Severity::Hint {
-                samples.push(format!("block#{idx} [{}] {}: {}", f.code, f.message, f.snippet));
+                samples.push(format!(
+                    "block#{idx} [{}] {}: {}",
+                    f.code, f.message, f.snippet
+                ));
             }
         }
         if !characters.is_empty() {
@@ -1058,7 +1145,7 @@ fn run_epub_audit(
     );
     println!("  glossary: {glossary_matched}/{glossary_expected}");
     let mut ranked: Vec<_> = by_code.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     for (code, cnt) in ranked.iter().take(15) {
         println!("    {code}: {cnt}");
     }

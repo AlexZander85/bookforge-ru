@@ -10,10 +10,7 @@ fn main() {
     let out_path = args
         .next()
         .unwrap_or_else(|| r"d:\translator\bookforge-ru\models\master_glossary.tsv.gz".to_string());
-    let min_score: f64 = args
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.70);
+    let min_score: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0.70);
 
     let t0 = Instant::now();
     let morph = MorphEngine::bundled().expect("load bundled morph engine");
@@ -32,16 +29,17 @@ fn main() {
 
     let t2 = Instant::now();
     let raw_gz = std::fs::read(&out_path).expect("read gz");
-    let reloaded = MasterGlossary::load_tsv_gz_bytes(&raw_gz, min_score, "lit", None)
-        .expect("reload gz");
+    let reloaded =
+        MasterGlossary::load_tsv_gz_bytes(&raw_gz, min_score, "lit", None).expect("reload gz");
     let reload_ms = t2.elapsed().as_millis();
 
     println!(
-        "PACKED {csv_path} -> {out_path}\n  total_rows={} kept={} dropped_cyr_en={} dropped_date={} dropped_bad_agreement={}\n  written={} reloaded={} (clean={}ms pack={}ms reload={}ms)\n  size: {} B ({:.2} MB) -> {} B ({:.2} MB) [ratio {:.1}%]",
+        "PACKED {csv_path} -> {out_path}\n  total_rows={} kept={} dropped_cyr_en={} dropped_date={} dropped_fragment={} dropped_bad_agreement={}\n  written={} reloaded={} (clean={}ms pack={}ms reload={}ms)\n  size: {} B ({:.2} MB) -> {} B ({:.2} MB) [ratio {:.1}%]",
         glossary.stats.total_rows,
         glossary.stats.kept_rows,
         glossary.stats.dropped_cyr_en,
         glossary.stats.dropped_date_noise,
+        glossary.stats.dropped_fragment_noise,
         glossary.stats.dropped_bad_agreement,
         written,
         reloaded.len(),

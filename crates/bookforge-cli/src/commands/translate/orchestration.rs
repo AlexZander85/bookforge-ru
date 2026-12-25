@@ -814,7 +814,9 @@ where
 
     if cli_args.ru_full {
         if human_stdout_enabled(cli_args.ui) {
-            println!("Running post-translation RU QA review-job (rusyntax + semantic_judge + patch_judge)...");
+            println!(
+                "Running post-translation RU QA review-job (rusyntax + semantic_judge + patch_judge)..."
+            );
         }
         let review_provider = if config.provider == "mock" {
             None
@@ -837,7 +839,10 @@ where
         )
         .await
         {
-            eprintln!("warn: automatic ru-qa review-job failed for job {}: {err}", job.id);
+            eprintln!(
+                "warn: automatic ru-qa review-job failed for job {}: {err}",
+                job.id
+            );
         }
     }
 
@@ -856,7 +861,8 @@ mod ru_full_tests {
             #[command(flatten)]
             args: TranslateArgs,
         }
-        let mut parsed = Wrapper::parse_from(["test", "book.epub", "--target", "ru", "--ru-full"]).args;
+        let mut parsed =
+            Wrapper::parse_from(["test", "book.epub", "--target", "ru", "--ru-full"]).args;
         apply_ru_full_preset(&mut parsed);
         assert!(parsed.auto_bible);
         assert_eq!(parsed.qa, QaMode::All);

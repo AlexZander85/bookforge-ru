@@ -165,7 +165,9 @@ pub fn few_shot_for_subgenre(subgenre: &str) -> &'static str {
 pub fn normalize_gender(raw: &str) -> Option<&'static str> {
     let g = raw.trim().to_lowercase();
     match g.as_str() {
-        "he" | "он" | "м" | "муж" | "мужской" | "m" | "male" | "masc" | "masculine" => Some("he"),
+        "he" | "он" | "м" | "муж" | "мужской" | "m" | "male" | "masc" | "masculine" => {
+            Some("he")
+        }
         "she" | "она" | "ж" | "жен" | "женский" | "f" | "female" | "fem" | "feminine" => {
             Some("she")
         }
@@ -190,7 +192,9 @@ pub fn format_character_gender_ru(name_ru: &str, raw_gender: &str) -> Option<Str
     Some(format!("{name} — {label}"))
 }
 
-pub fn format_characters_block_ru<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+pub fn format_characters_block_ru<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
     let mut lines = Vec::new();
     for (name, gender) in entries {
         if let Some(line) = format_character_gender_ru(name, gender) {

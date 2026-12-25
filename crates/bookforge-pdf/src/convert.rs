@@ -524,8 +524,7 @@ fn strip_full_page_scan_figures(
         let (Some(w), Some(h)) = (image.width, image.height) else {
             return true;
         };
-        let fig_area =
-            u64::try_from(w.max(0)).unwrap_or(0) * u64::try_from(h.max(0)).unwrap_or(0);
+        let fig_area = u64::try_from(w.max(0)).unwrap_or(0) * u64::try_from(h.max(0)).unwrap_or(0);
         fig_area * 2 < page_area
     });
     before - blocks.len()

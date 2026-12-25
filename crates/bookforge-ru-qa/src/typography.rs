@@ -48,7 +48,9 @@ pub fn postprocess_russian_text(text: &str) -> String {
 
     out = INVISIBLE_UNICODE.replace_all(&out, "").into_owned();
     out = DIALOGUE_HYPHEN.replace_all(&out, "$1— $2").into_owned();
-    out = CALQUE_MAN_WHO.replace_all(&out, "был тем, кто").into_owned();
+    out = CALQUE_MAN_WHO
+        .replace_all(&out, "был тем, кто")
+        .into_owned();
     out = CALQUE_BECAME_MAN_WHO
         .replace_all(&out, "стал тем, кто")
         .into_owned();
@@ -63,18 +65,18 @@ pub fn postprocess_russian_text(text: &str) -> String {
     let mut prev_norm: Option<String> = None;
     for line in out.lines() {
         let stripped = line.trim();
-        if let Some(prev) = prev_norm.as_deref() {
-            if !stripped.is_empty() {
-                let this_norm = COLLAPSE_WS
-                    .replace_all(&stripped.to_lowercase(), " ")
-                    .into_owned();
-                let is_caps_echo = stripped.chars().count() < prev.chars().count() / 2
-                    && stripped == stripped.to_uppercase()
-                    && prev.starts_with(&this_norm);
-                let is_short_dup = stripped.chars().count() <= 40 && prev.contains(&this_norm);
-                if is_caps_echo || is_short_dup {
-                    continue;
-                }
+        if let Some(prev) = prev_norm.as_deref()
+            && !stripped.is_empty()
+        {
+            let this_norm = COLLAPSE_WS
+                .replace_all(&stripped.to_lowercase(), " ")
+                .into_owned();
+            let is_caps_echo = stripped.chars().count() < prev.chars().count() / 2
+                && stripped == stripped.to_uppercase()
+                && prev.starts_with(&this_norm);
+            let is_short_dup = stripped.chars().count() <= 40 && prev.contains(&this_norm);
+            if is_caps_echo || is_short_dup {
+                continue;
             }
         }
         final_lines.push(line);
@@ -100,7 +102,10 @@ pub fn check_typography(text: &str) -> Vec<TypographyIssue> {
     if let Some(m) = INVISIBLE_UNICODE.find(text) {
         issues.push(TypographyIssue {
             code: "TYPO-08",
-            snippet: format!("invisible char U+{:04X}", m.as_str().chars().next().unwrap_or('\0') as u32),
+            snippet: format!(
+                "invisible char U+{:04X}",
+                m.as_str().chars().next().unwrap_or('\0') as u32
+            ),
         });
     }
     if let Some(m) = STRAIGHT_QUOTE_CYR.find(text) {

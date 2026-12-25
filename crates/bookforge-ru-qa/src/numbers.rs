@@ -13,22 +13,70 @@ static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?P<h>\d{1,2}):(?P<m>\d{2})(?:\s*(?P<ampm>[ap]\.?\s*m\.?|утра|дня|вечера|ночи))?")
-        .expect("valid regex")
+    Regex::new(
+        r"(?i)(?P<h>\d{1,2}):(?P<m>\d{2})(?:\s*(?P<ampm>[ap]\.?\s*m\.?|утра|дня|вечера|ночи))?",
+    )
+    .expect("valid regex")
 });
 
 const NUMBER_WORDS: &[(&str, &[&str])] = &[
     ("0", &["zero", "ноль", "нулев", "нулю", "нуле", "нуль"]),
-    ("1", &["one", "first", "single", "один", "одна", "одно", "одной", "одного", "одним", "одну", "перв"]),
-    ("2", &["two", "second", "два", "две", "двух", "двум", "двумя", "втор"]),
-    ("3", &["three", "third", "три", "трех", "трёх", "тремя", "трем", "трём", "трет"]),
+    (
+        "1",
+        &[
+            "one",
+            "first",
+            "single",
+            "один",
+            "одна",
+            "одно",
+            "одной",
+            "одного",
+            "одним",
+            "одну",
+            "перв",
+        ],
+    ),
+    (
+        "2",
+        &[
+            "two",
+            "second",
+            "два",
+            "две",
+            "двух",
+            "двум",
+            "двумя",
+            "втор",
+        ],
+    ),
+    (
+        "3",
+        &[
+            "three",
+            "third",
+            "три",
+            "трех",
+            "трёх",
+            "тремя",
+            "трем",
+            "трём",
+            "трет",
+        ],
+    ),
     ("4", &["four", "fourth", "четыр", "четвер"]),
     ("5", &["five", "fifth", "пять", "пяти", "пятью", "пят"]),
     ("6", &["six", "sixth", "шесть", "шести", "шестью", "шест"]),
     ("7", &["seven", "seventh", "семь", "семи", "семью", "седьм"]),
     ("8", &["eight", "eighth", "восемь", "восьми", "восьм"]),
-    ("9", &["nine", "ninth", "девять", "девяти", "девятью", "девят"]),
-    ("10", &["ten", "tenth", "десять", "десяти", "десятью", "десят"]),
+    (
+        "9",
+        &["nine", "ninth", "девять", "девяти", "девятью", "девят"],
+    ),
+    (
+        "10",
+        &["ten", "tenth", "десять", "десяти", "десятью", "десят"],
+    ),
     ("11", &["eleven", "одиннадцат"]),
     ("12", &["twelve", "двенадцат"]),
     ("13", &["thirteen", "тринадцат"]),
@@ -39,7 +87,16 @@ const NUMBER_WORDS: &[(&str, &[&str])] = &[
     ("18", &["eighteen", "восемнадцат"]),
     ("19", &["nineteen", "девятнадцат"]),
     ("20", &["twenty", "двадцат"]),
-    ("24", &["twenty-four", "двадцать четыр", "двадцати четыр", "круглосуточн", "суточн"]),
+    (
+        "24",
+        &[
+            "twenty-four",
+            "двадцать четыр",
+            "двадцати четыр",
+            "круглосуточн",
+            "суточн",
+        ],
+    ),
     ("30", &["thirty", "тридцат"]),
     ("40", &["forty", "сорок"]),
     ("50", &["fifty", "пятьдесят", "пятидесят"]),
@@ -146,18 +203,21 @@ pub fn missing_numbers(src: &str, tgt: &str) -> Vec<String> {
     for cap in NUMBER_RE.captures_iter(src) {
         let Some(m) = cap.name("num") else { continue };
         let full = cap.get(0).expect("group 0");
-        if time_spans.iter().any(|(s, e)| m.start() >= *s && m.end() <= *e) {
+        if time_spans
+            .iter()
+            .any(|(s, e)| m.start() >= *s && m.end() <= *e)
+        {
             continue;
         }
         if is_embedded_in_latin_term(src, full.start(), full.end()) {
             continue;
         }
         let norm = normalize_number(m.as_str());
-        if let Some(cnt) = tgt_counts.get_mut(&norm) {
-            if *cnt > 0 {
-                *cnt -= 1;
-                continue;
-            }
+        if let Some(cnt) = tgt_counts.get_mut(&norm)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
         }
         if spelled_in_russian(&norm, &tgt_lower) {
             continue;

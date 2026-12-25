@@ -257,6 +257,16 @@ struct CapturedImage {
     src: String,
 }
 
+type ExtractedRaster = (u32, u32, DynamicImage);
+type CollectedFragments = (Vec<TextFragment>, Vec<CapturedImage>, Vec<ExtractedRaster>);
+type CollectedPage = (
+    i32,
+    i32,
+    Vec<TextFragment>,
+    Vec<CapturedImage>,
+    Vec<ExtractedRaster>,
+);
+
 struct PageCollector {
     page_transform: Affine,
     glyphs: Vec<GlyphChunk>,
@@ -289,36 +299,37 @@ impl PageCollector {
         }
     }
 
-    fn into_fragments(
-        mut self,
-    ) -> (
-        Vec<TextFragment>,
-        Vec<CapturedImage>,
-        Vec<(u32, u32, DynamicImage)>,
-    ) {
+    fn into_fragments(mut self) -> CollectedFragments {
         let mut fragments: Vec<TextFragment> = Vec::new();
         for chunk in self.glyphs.drain(..) {
             if chunk.text.is_empty() {
                 continue;
             }
             let size = chunk.font_size.max(1.0);
-            let append_to_last = fragments.last().is_some_and(|prev| {
+            let can_append = fragments.last().is_some_and(|prev| {
                 let prev_base = prev.top as f64 + prev.height as f64 * 0.82;
                 let y_diff = (chunk.baseline_y - prev_base).abs();
                 let x_gap = chunk.x0 - (prev.left as f64 + prev.width as f64);
                 y_diff <= size * 0.45 && x_gap >= -size * 0.6 && x_gap <= size * 2.2
             });
 
-            if append_to_last {
-                let prev = fragments.last_mut().expect("checked above");
+            if can_append && let Some(prev) = fragments.last_mut() {
                 let prev_right = prev.left as f64 + prev.width as f64;
                 let x_gap = chunk.x0 - prev_right;
                 let needs_space = x_gap >= size * 0.22
                     && !prev.ends_with_whitespace()
                     && !chunk.text.starts_with(char::is_whitespace);
                 if needs_space {
-                    let prev_style = prev.spans.last().map(|s| (s.bold, s.italic)).unwrap_or((false, false));
-                    prev.push_text(" ", prev_style.0 && chunk.bold, prev_style.1 && chunk.italic);
+                    let prev_style = prev
+                        .spans
+                        .last()
+                        .map(|s| (s.bold, s.italic))
+                        .unwrap_or((false, false));
+                    prev.push_text(
+                        " ",
+                        prev_style.0 && chunk.bold,
+                        prev_style.1 && chunk.italic,
+                    );
                 }
                 prev.push_text(&chunk.text, chunk.bold, chunk.italic);
                 let new_right = (prev.left as f64 + prev.width as f64).max(chunk.x1);
@@ -460,7 +471,8 @@ impl<'a> Device<'a> for PageCollector {
             raster.with_rgba(
                 |color_data, alpha_data| {
                     if let Some(dyn_img) = image_data_to_dynamic(color_data, alpha_data) {
-                        self.extracted.push((dyn_img.width(), dyn_img.height(), dyn_img));
+                        self.extracted
+                            .push((dyn_img.width(), dyn_img.height(), dyn_img));
                     }
                 },
                 None,
@@ -484,7 +496,7 @@ fn image_data_to_dynamic(
                     .map(DynamicImage::ImageRgb8);
             }
             let mut rgba = Vec::with_capacity(expected * 4);
-            for (px, &a) in rgb.data.chunks_exact(3).zip(alpha.data.iter()) {
+            for (px, &a) in rgb.data.as_chunks::<3>().0.iter().zip(alpha.data.iter()) {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
             }
             RgbaImage::from_raw(rgb.width, rgb.height, rgba).map(DynamicImage::ImageRgba8)
@@ -514,13 +526,7 @@ fn collect_page<'a>(
     cache: &InterpreterCache<'a>,
     settings: &InterpreterSettings,
     capture_pixels: bool,
-) -> (
-    i32,
-    i32,
-    Vec<TextFragment>,
-    Vec<CapturedImage>,
-    Vec<(u32, u32, DynamicImage)>,
-) {
+) -> CollectedPage {
     let zoom = xml_zoom();
     let (base_w, base_h) = page.render_dimensions();
     let page_w = (base_w as f64 * zoom).round().max(1.0) as i32;
@@ -529,7 +535,12 @@ fn collect_page<'a>(
     let bbox = Rect::new(0.0, 0.0, base_w as f64, base_h as f64);
     let mut ctx = Context::new(Affine::IDENTITY, bbox, cache, page.xref(), settings.clone());
     let stream_run_styles = collect_type1_run_styles(page);
-    let mut collector = PageCollector::new(page_transform, page_number, capture_pixels, stream_run_styles);
+    let mut collector = PageCollector::new(
+        page_transform,
+        page_number,
+        capture_pixels,
+        stream_run_styles,
+    );
     interpret_page(page, &mut ctx, &mut collector);
     let (fragments, images, extracted) = collector.into_fragments();
     (page_w, page_h, fragments, images, extracted)
@@ -596,8 +607,7 @@ impl PopplerBackend for HayroBackend {
         let mut out = String::new();
         for (idx, page) in pdf.pages().iter().enumerate() {
             let page_number = (idx + 1) as u32;
-            let (_, _, fragments, _, _) =
-                collect_page(page, page_number, &cache, &settings, false);
+            let (_, _, fragments, _, _) = collect_page(page, page_number, &cache, &settings, false);
             for frag in fragments {
                 let text = frag.plain_text();
                 let trimmed = text.trim();
@@ -625,8 +635,7 @@ impl PopplerBackend for HayroBackend {
 
         for (idx, page) in pdf.pages().iter().enumerate() {
             let page_number = (idx + 1) as u32;
-            let (_, _, _, _, extracted) =
-                collect_page(page, page_number, &cache, &settings, true);
+            let (_, _, _, _, extracted) = collect_page(page, page_number, &cache, &settings, true);
             for (pw, ph, img) in extracted {
                 let file_name = format!("hayro-img-{:04}.png", global_index + 1);
                 let path = output_dir.join(file_name);
@@ -731,13 +740,21 @@ mod tests {
             return;
         };
         let backend = HayroBackend::new();
-        let xml = backend.pdf_to_xml(Path::new(&pdf_path)).expect("pdf_to_xml");
+        let xml = backend
+            .pdf_to_xml(Path::new(&pdf_path))
+            .expect("pdf_to_xml");
         println!("{xml}");
         assert!(xml.contains("Chapter 1: Pure Rust PDF"));
         let ch1 = xml.find("Chapter 1: Pure Rust PDF").unwrap();
         let line1 = xml.find("The starship crossed").unwrap();
         assert!(ch1 < line1, "heading must precede body line in XML:\n{xml}");
-        assert!(xml.contains("size=\"30\""), "expected 1.5x zoomed 20pt->30px fontspec:\n{xml}");
-        assert!(xml.contains("left=\"108\""), "expected 1.5x zoomed 72pt->108px margin:\n{xml}");
+        assert!(
+            xml.contains("size=\"30\""),
+            "expected 1.5x zoomed 20pt->30px fontspec:\n{xml}"
+        );
+        assert!(
+            xml.contains("left=\"108\""),
+            "expected 1.5x zoomed 72pt->108px margin:\n{xml}"
+        );
     }
 }

@@ -18,12 +18,35 @@ const SLAVIC_CONSONANTS: &[char] = &[
 ];
 const BARRIER_CHARS: &[char] = &['"', '«', '»', '„', '“', '”', ':', ';'];
 const HONORIFIC_HE: &[&str] = &[
-    "mr", "sir", "lord", "master", "mister", "signor", "monsieur", "herr", "don", "господин",
-    "мистер", "сэр", "лорд",
+    "mr",
+    "sir",
+    "lord",
+    "master",
+    "mister",
+    "signor",
+    "monsieur",
+    "herr",
+    "don",
+    "господин",
+    "мистер",
+    "сэр",
+    "лорд",
 ];
 const HONORIFIC_SHE: &[&str] = &[
-    "mrs", "miss", "ms", "lady", "madam", "madame", "mademoiselle", "frau", "signora", "госпожа",
-    "миссис", "мисс", "леди", "мадам",
+    "mrs",
+    "miss",
+    "ms",
+    "lady",
+    "madam",
+    "madame",
+    "mademoiselle",
+    "frau",
+    "signora",
+    "госпожа",
+    "миссис",
+    "мисс",
+    "леди",
+    "мадам",
 ];
 
 static WORD_RE: LazyLock<Regex> =
@@ -82,17 +105,16 @@ pub fn check_adjacent_gender_slips(
 ) -> Vec<GenderIssue> {
     let mut char_map: HashMap<String, &'static str> = HashMap::new();
     for (name, raw_g) in characters {
-        if let Some(g) = normalize_gender(raw_g) {
-            if matches!(g, "he" | "she") {
-                if let Some(head) = name.split_whitespace().last() {
-                    let key = head.to_lowercase();
-                    // Drop ambiguous surname shared by characters of different genders.
-                    if char_map.get(&key).is_some_and(|&prev| prev != g) {
-                        char_map.remove(&key);
-                    } else {
-                        char_map.insert(key, g);
-                    }
-                }
+        if let Some(g) = normalize_gender(raw_g)
+            && matches!(g, "he" | "she")
+            && let Some(head) = name.split_whitespace().last()
+        {
+            let key = head.to_lowercase();
+            // Drop ambiguous surname shared by characters of different genders.
+            if char_map.get(&key).is_some_and(|&prev| prev != g) {
+                char_map.remove(&key);
+            } else {
+                char_map.insert(key, g);
             }
         }
     }
@@ -101,7 +123,9 @@ pub fn check_adjacent_gender_slips(
     }
 
     let mut issues = Vec::new();
-    for clause in text.split(|c: char| BARRIER_CHARS.contains(&c) || matches!(c, '.' | '!' | '?' | '…' | '\n')) {
+    for clause in text
+        .split(|c: char| BARRIER_CHARS.contains(&c) || matches!(c, '.' | '!' | '?' | '…' | '\n'))
+    {
         let tokens: Vec<&str> = WORD_RE.find_iter(clause).map(|m| m.as_str()).collect();
         for pair in tokens.windows(2) {
             let subj = pair[0];
@@ -125,8 +149,8 @@ pub fn check_adjacent_gender_slips(
             let Some(found) = slavic_form_gender(&v_low) else {
                 continue;
             };
-            let wrong = (expected == "she" && found == "Masc")
-                || (expected == "he" && found == "Fem");
+            let wrong =
+                (expected == "she" && found == "Masc") || (expected == "he" && found == "Fem");
             if wrong {
                 issues.push(GenderIssue {
                     character_ru: subj.to_string(),
@@ -171,16 +195,15 @@ impl RuSyntaxChecker {
     ) -> Vec<GenderIssue> {
         let mut char_map: HashMap<String, &'static str> = HashMap::new();
         for (name, raw_g) in characters {
-            if let Some(g) = normalize_gender(raw_g) {
-                if matches!(g, "he" | "she") {
-                    if let Some(head) = name.split_whitespace().last() {
-                        let key = head.to_lowercase();
-                        if char_map.get(&key).is_some_and(|&prev| prev != g) {
-                            char_map.remove(&key);
-                        } else {
-                            char_map.insert(key, g);
-                        }
-                    }
+            if let Some(g) = normalize_gender(raw_g)
+                && matches!(g, "he" | "she")
+                && let Some(head) = name.split_whitespace().last()
+            {
+                let key = head.to_lowercase();
+                if char_map.get(&key).is_some_and(|&prev| prev != g) {
+                    char_map.remove(&key);
+                } else {
+                    char_map.insert(key, g);
                 }
             }
         }
@@ -310,7 +333,9 @@ mod syntax_tests {
         let text = "Вашти посмотрела на дверь, подумала о плане и сказал тихо.";
         let issues = checker.check_text(text, &chars, &morph);
         assert!(
-            issues.iter().any(|i| i.verb == "сказал" && i.expected_gender == "she"),
+            issues
+                .iter()
+                .any(|i| i.verb == "сказал" && i.expected_gender == "she"),
             "expected slip on `сказал`, got {issues:?}"
         );
     }

@@ -46,7 +46,11 @@ pub fn build_passport(
     let source_sha256 = sha256_file(source_path)?;
     let artifact_sha256 = sha256_file(artifact_path)?;
     let auto_ok = if error_count == 0 { "pass" } else { "fail" };
-    let warn_state = if warning_count == 0 { "pass" } else { "warning" };
+    let warn_state = if warning_count == 0 {
+        "pass"
+    } else {
+        "warning"
+    };
     let gl_evidence = if glossary_expected == 0 {
         "no glossary rules matched".into()
     } else {
@@ -87,7 +91,12 @@ pub fn build_passport(
         CriterionStatus {
             id: "AC-06".into(),
             name: "Согласованность всей книги".into(),
-            status: if glossary_matched == glossary_expected { "pass" } else { "warning" }.into(),
+            status: if glossary_matched == glossary_expected {
+                "pass"
+            } else {
+                "warning"
+            }
+            .into(),
             evidence: gl_evidence,
         },
         CriterionStatus {
