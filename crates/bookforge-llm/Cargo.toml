@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 bookforge-core = { version = "3.0.0", path = "../bookforge-core" }
+bookforge-ru-qa = { version = "0.1.0", path = "../bookforge-ru-qa" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

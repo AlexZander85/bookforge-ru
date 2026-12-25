@@ -1,0 +1,318 @@
+//! `bookforge-ru-qa` — Pure-Rust EN→RU linguistic QA, typography, master
+//! glossary validation, and preserved Russian editorial prompts.
+
+pub mod acceptance;
+pub mod bible_import;
+pub mod gender;
+pub mod glossary_master;
+pub mod morph_qa;
+pub mod numbers;
+pub mod prompts_ru;
+pub mod script_guard;
+pub mod style_drift;
+pub mod typography;
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub use acceptance::{AcceptancePassport, CriterionStatus, build_passport, sha256_file};
+pub use bible_import::{LegacyBible, LegacyCharacter};
+pub use gender::{GenderIssue, check_adjacent_gender_slips, honorific_gender, slavic_form_gender};
+#[cfg(feature = "syntax")]
+pub use gender::RuSyntaxChecker;
+pub use glossary_master::{MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, select_best_term};
+pub use morph_qa::{GlossaryCheckResult, MorphEngine, RhythmStats};
+pub use numbers::missing_numbers;
+pub use prompts_ru::{
+    COMMON_RULES_FULL, CRITIC_PROMPT_TEMPLATE, EDITOR_PROMPT_TEMPLATE, INSTRUCT_FICTION_FULL,
+    INSTRUCT_NONFICTION_FULL, NEGATIVE_RULES_BLOCK, PROOFREADER_PROMPT_TEMPLATE,
+    few_shot_for_subgenre, format_character_gender_ru, format_characters_block_ru, normalize_gender,
+};
+pub use script_guard::{
+    find_chat_artifacts, find_mixed_words, find_prompt_leaks, find_unexpected_latin_words,
+};
+pub use style_drift::{DriftIssue, StyleFinding, check_semantic_drift, check_style};
+pub use typography::{TypographyIssue, check_typography, postprocess_russian_text};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MqmDimension {
+    Accuracy,
+    Terminology,
+    Fluency,
+    Style,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+    Hint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuQaFinding {
+    pub code: String,
+    pub dimension: MqmDimension,
+    pub severity: Severity,
+    pub message: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuQaReport {
+    pub en_sentences: usize,
+    pub ru_sentences: usize,
+    pub rhythm_score: f64,
+    pub glossary_expected: usize,
+    pub glossary_matched: usize,
+    pub unknown_words: Vec<String>,
+    pub findings: Vec<RuQaFinding>,
+}
+
+impl RuQaReport {
+    pub fn error_count(&self) -> usize {
+        self.findings.iter().filter(|f| f.severity == Severity::Error).count()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.findings.iter().filter(|f| f.severity == Severity::Warning).count()
+    }
+}
+
+/// Runs the full pure-Rust EN→RU quality audit over one source/target segment pair.
+pub fn audit_pair(
+    src: &str,
+    tgt: &str,
+    glossary: &[(String, String)],
+    protected_latin: &HashSet<String>,
+    morph: &MorphEngine,
+) -> RuQaReport {
+    let mut findings = Vec::new();
+    let en_sentences = morph.count_sentences_en(src);
+    let rhythm = morph.sentence_rhythm_ru(tgt);
+    let ru_sentences = rhythm.sentence_count;
+
+    // 1. Prompt leaks & AI chat artifacts
+    for leak in find_prompt_leaks(tgt) {
+        findings.push(RuQaFinding {
+            code: "PROMPT-LEAK".into(),
+            dimension: MqmDimension::Accuracy,
+            severity: Severity::Error,
+            message: "Leaked prompt/system instruction in Russian output".into(),
+            snippet: leak,
+        });
+    }
+    for art in find_chat_artifacts(tgt) {
+        findings.push(RuQaFinding {
+            code: "CHAT-ARTIFACT".into(),
+            dimension: MqmDimension::Accuracy,
+            severity: Severity::Error,
+            message: "AI chatter or citation artifact in Russian output".into(),
+            snippet: art,
+        });
+    }
+
+    // 2. Mixed-alphabet slips & unexpected Latin words
+    for w in find_mixed_words(tgt, protected_latin) {
+        findings.push(RuQaFinding {
+            code: "SCRIPT-MIXED".into(),
+            dimension: MqmDimension::Fluency,
+            severity: Severity::Error,
+            message: "Word mixes Cyrillic and Latin letters".into(),
+            snippet: w,
+        });
+    }
+    for w in find_unexpected_latin_words(tgt, protected_latin) {
+        findings.push(RuQaFinding {
+            code: "SCRIPT-LATIN".into(),
+            dimension: MqmDimension::Fluency,
+            severity: Severity::Warning,
+            message: "Unexpected Latin word inside Russian text".into(),
+            snippet: w,
+        });
+    }
+
+    // 3. Numbers & times
+    for n in missing_numbers(src, tgt) {
+        findings.push(RuQaFinding {
+            code: "NUMBER-MISSING".into(),
+            dimension: MqmDimension::Accuracy,
+            severity: Severity::Warning,
+            message: "Number or time from source not matched in Russian".into(),
+            snippet: n,
+        });
+    }
+
+    // 4. Typography
+    for t in check_typography(tgt) {
+        findings.push(RuQaFinding {
+            code: t.code.into(),
+            dimension: MqmDimension::Fluency,
+            severity: Severity::Hint,
+            message: "Russian typography issue".into(),
+            snippet: t.snippet,
+        });
+    }
+
+    // 5. Paired EN↔RU style, calques, bureaucracy, grammar
+    for s in check_style(src, tgt) {
+        let severity = match s.severity {
+            "major" => Severity::Warning,
+            "minor" => Severity::Hint,
+            _ => Severity::Hint,
+        };
+        let dim = match s.category {
+            "grammar" => MqmDimension::Fluency,
+            _ => MqmDimension::Style,
+        };
+        findings.push(RuQaFinding {
+            code: s.code.into(),
+            dimension: dim,
+            severity,
+            message: if s.mirrored_from_source {
+                format!("{} (mirrored from source)", s.category)
+            } else {
+                format!("{} issue", s.category)
+            },
+            snippet: s.snippet,
+        });
+    }
+
+    // 6. Polarity & modality drift candidates
+    for d in check_semantic_drift(src, tgt) {
+        findings.push(RuQaFinding {
+            code: d.code.into(),
+            dimension: MqmDimension::Accuracy,
+            severity: Severity::Warning,
+            message: d.detail,
+            snippet: String::new(),
+        });
+    }
+
+    // 7. Unknown Russian words (LLM typos / non-words via rumorph)
+    let mut allowed_ru: HashSet<String> = HashSet::new();
+    for (_, ru) in glossary {
+        for tok in ru.split_whitespace() {
+            allowed_ru.insert(tok.to_lowercase());
+        }
+    }
+    let unknown_words = morph.unknown_russian_words(tgt, &allowed_ru);
+    for w in &unknown_words {
+        findings.push(RuQaFinding {
+            code: "SPELL-UNKNOWN".into(),
+            dimension: MqmDimension::Fluency,
+            severity: Severity::Warning,
+            message: "Lowercase word not found in Russian OpenCorpora/Wiktionary dictionary".into(),
+            snippet: w.clone(),
+        });
+    }
+
+    // 8. Glossary compliance (Aho-Corasick + rumorph lemma rescue)
+    let gl = morph.check_glossary_compliance(src, tgt, glossary);
+    for m in gl.missing {
+        findings.push(RuQaFinding {
+            code: "GLOSSARY-MISSING".into(),
+            dimension: MqmDimension::Terminology,
+            severity: Severity::Warning,
+            message: "Approved glossary translation not found in segment".into(),
+            snippet: m,
+        });
+    }
+
+    RuQaReport {
+        en_sentences,
+        ru_sentences,
+        rhythm_score: rhythm.rhythm_score,
+        glossary_expected: gl.expected,
+        glossary_matched: gl.matched,
+        unknown_words,
+        findings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postprocess_preserves_emdash_spacing_and_fixes_calques() {
+        let input = "-Привет, — сказал он. Он был человеком, который поднял свою голову .\n\n\n[СБОЙ: test]";
+        let out = postprocess_russian_text(input);
+        assert_eq!(out, "— Привет, — сказал он. Он был тем, кто поднял голову.");
+    }
+
+    #[test]
+    fn script_guard_catches_mixed_words_and_leaks() {
+        let protected = HashSet::new();
+        assert_eq!(find_mixed_words("Он dошёл до NASA и eBook.", &protected), vec!["dошёл"]);
+        assert_eq!(find_unexpected_latin_words("Он зашёл в NASA и lobby.", &protected), vec!["lobby"]);
+        assert!(!find_prompt_leaks("ПАМЯТЬ О КНИГЕ (следует соблюдать точно)").is_empty());
+        assert!(!find_chat_artifacts("Конечно! Вот мой перевод:").is_empty());
+    }
+
+    #[test]
+    fn numbers_handles_separators_times_and_words() {
+        assert!(missing_numbers("Scale 1:24,000 at 5:39 P.M.", "Масштаб 1:24 000 в 17:39.").is_empty());
+        assert!(missing_numbers("It was #1 in 3D tech.", "Она была первой в трёхмерных технологиях.").is_empty());
+        assert_eq!(missing_numbers("In 1945 they lost 48.6M.", "В том году они всё потеряли."), vec!["1945", "48.6"]);
+    }
+
+    #[test]
+    fn style_and_drift_detect_calques_and_negation_drop() {
+        let st = check_style("This is important to note.", "Важно отметить, что в настоящее время по окончанию работ он принял решение.");
+        let codes: Vec<&str> = st.iter().map(|f| f.code).collect();
+        assert!(codes.contains(&"GOV-01"));
+        assert!(codes.contains(&"KANC-03"));
+        let stamp = st.iter().find(|f| f.code == "STAMP-02").unwrap();
+        assert!(stamp.mirrored_from_source);
+
+        let drift = check_semantic_drift("He did not never leave.", "Он ушёл.");
+        assert!(drift.iter().any(|d| d.code == "DRIFT-NEG-DROP"));
+    }
+
+    #[test]
+    fn format_character_gender_uses_verb_example() {
+        assert_eq!(
+            format_character_gender_ru("Вашти", "female").as_deref(),
+            Some("Вашти — она (сказала)")
+        );
+        assert_eq!(
+            format_character_gender_ru("Артон", "м").as_deref(),
+            Some("Артон — он (сказал)")
+        );
+    }
+
+    #[test]
+    fn morph_engine_catches_typos_glossary_and_bad_agreement() {
+        let morph = MorphEngine::bundled().expect("bundled rumorph/enmorph/anyseg");
+        assert_eq!(morph.count_sentences_en("Dr. Smith arrived at 5 p.m. He smiled."), 2);
+        assert_eq!(morph.count_sentences_ru("Доктор Смит приехал в 17:00. Он улыбнулся."), 2);
+
+        let unknown = morph.unknown_russian_words("Лодка окрыпляла берег, а он кряхтял.", &HashSet::new());
+        assert!(unknown.contains(&"окрыпляла".to_string()));
+        assert!(unknown.contains(&"кряхтял".to_string()));
+
+        assert!(!morph.ru_phrase_has_valid_agreement("новый актера"));
+        assert!(morph.ru_phrase_has_valid_agreement("новый актёр"));
+
+        let gl = vec![("alien clay".to_string(), "чужая глина".to_string())];
+        let rep = morph.check_glossary_compliance(
+            "He stepped onto the alien clay.",
+            "Он ступил на чужую глину.",
+            &gl,
+        );
+        assert_eq!(rep.expected, 1);
+        assert_eq!(rep.matched, 1);
+        assert!(rep.missing.is_empty());
+    }
+
+    #[test]
+    fn master_glossary_selector_picks_genre_tag() {
+        let opts = "узы::lit || облигация::biz || связь::gen";
+        assert_eq!(select_best_term(opts, "biz"), "облигация");
+        assert_eq!(select_best_term(opts, "lit"), "узы");
+        assert_eq!(select_best_term(opts, "sci"), "связь");
+    }
+}

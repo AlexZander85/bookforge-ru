@@ -28,7 +28,7 @@ use commands::watch;
 use commands::{
     audiobook, bible, control as control_commands, convert, correct, doctor, editorial_review,
     entity, estimate, glossary, ingest_flags, inspect, plan, reconfigure, reflow, resume, retry,
-    review, status, style, tail, translate, validate,
+    review, ru_qa, status, style, tail, translate, validate,
 };
 #[cfg(any(test, not(feature = "serve")))]
 use std::io::Write;
@@ -95,6 +95,8 @@ enum Command {
     Review(review::ReviewArgs),
     /// Run a two-pass editorial consistency and redline audit on a translated job.
     EditorialReview(editorial_review::EditorialReviewArgs),
+    /// Pure-Rust EN->RU linguistic QA, glossary validation, and key pool status.
+    RuQa(ru_qa::RuQaArgs),
     /// Import flags exported from a review page.
     IngestFlags(ingest_flags::IngestFlagsArgs),
     /// Manage terminology and glossary candidates.
@@ -207,6 +209,7 @@ async fn run_command(command: Command, cancel_token: CancellationToken) -> Resul
         Command::Correct(args) => correct::run(args).await,
         Command::Review(args) => review::run(args).await,
         Command::EditorialReview(args) => editorial_review::run(args, cancel_token).await,
+        Command::RuQa(args) => ru_qa::run(args).await,
         Command::IngestFlags(args) => ingest_flags::run(args).await,
         Command::Glossary(args) => glossary::run(args).await,
         Command::Retry(args) => retry::run(args, cancel_token).await,

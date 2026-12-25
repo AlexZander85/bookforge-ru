@@ -63,6 +63,15 @@ impl AttachAttemptObserver for OpenAiCompatibleProvider {
     }
 }
 
+impl<P> AttachAttemptObserver for bookforge_llm::MultiKeyProvider<P>
+where
+    P: bookforge_llm::LlmProvider + Clone + AttachAttemptObserver,
+{
+    fn attach_attempt_observer(self, observer: Arc<dyn WireAttemptObserver>) -> Self {
+        self.map_providers(|p| p.attach_attempt_observer(Arc::clone(&observer)))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct BudgetReservation {
     requests: u64,

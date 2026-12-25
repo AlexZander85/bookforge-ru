@@ -299,6 +299,11 @@ pub struct TranslateArgs {
 
     #[arg(long, value_enum)]
     pub provider_preset: Option<ProviderPreset>,
+
+    /// Opt-in multi-key rotation pool for free-tier Gemini keys
+    /// (`GEMINI_API_KEYS` or `GEMINI_API_KEY`, `GEMINI_API_KEY_1..30`).
+    #[arg(long, default_value_t = false)]
+    pub gemini_key_pool: bool,
 }
 
 fn non_blank_revision(raw: &str) -> std::result::Result<String, String> {

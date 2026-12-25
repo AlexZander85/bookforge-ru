@@ -18,6 +18,7 @@ pub mod reflow;
 pub mod resume;
 pub mod retry;
 pub mod review;
+pub mod ru_qa;
 #[cfg(feature = "serve")]
 pub mod serve;
 pub mod status;

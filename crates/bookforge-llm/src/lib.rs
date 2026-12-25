@@ -6,12 +6,15 @@ pub mod double_check;
 pub mod editorial_review;
 pub mod glossary_proposal;
 pub mod latency;
+pub mod multi_key;
+pub mod patch_judge;
 pub mod prompt;
 pub mod provider;
 pub mod provider_dialects;
 pub mod qa_batch;
 pub mod rate_controller;
 pub mod scheduler;
+pub mod semantic_judge;
 pub mod telemetry;
 mod validation;
 
@@ -41,7 +44,26 @@ pub use glossary_proposal::{
     GlossaryProposalInput, GlossaryProposalPolicy, GlossaryProposalRun,
     propose_glossary_renderings,
 };
+pub use multi_key::{
+    AcquireOutcome, CircuitState, ClassifiedError, DiscoveredKeyMeta, KeyErrorClass,
+    KeyManagerV106, KeyPoolConfig, KeyPoolSnapshot, KeySecret, MultiKeyProvider,
+    classify_key_error, discover_gemini_keys_from_env, is_daily_quota_error,
+    parse_retry_after_seconds,
+};
+pub use patch_judge::{
+    EditorialPatch, JudgeVerdict, PatchApplyResult, PatchOutcome, PatchStatus,
+    apply_verified_patches, build_judge_patch_prompt, build_propose_patches_prompt,
+    parse_judge_verdict, parse_patches,
+};
 pub use prompt::{PromptLibrary, PromptTemplate, Rendered, Substitutions};
+pub use semantic_judge::{
+    SEMANTIC_JUDGE_SYSTEM, SemanticVerdict, build_semantic_judge_user, judge_pair_semantic,
+    parse_semantic_verdict,
+};
+
+pub fn is_quota_exhausted_error(err: &LlmError) -> bool {
+    err.to_string().contains("QUOTA_EXHAUSTED:")
+}
 pub use provider::{
     AttemptPhase, CompletionRequest, CompletionResponse, FinishReason, LlmError, LlmProvider,
     MockMode, MockProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, ProviderCapabilities,

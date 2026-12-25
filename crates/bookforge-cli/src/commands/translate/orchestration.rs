@@ -267,6 +267,88 @@ pub(super) async fn run_openai_compatible_translation_with_store(
         settings.provider.json_mode,
     )?;
     provider_config.json_mode = settings.provider.json_mode;
+    if cli_args.gemini_key_pool && config.provider == "gemini" {
+        let keys = bookforge_llm::discover_gemini_keys_from_env();
+        if keys.is_empty() {
+            anyhow::bail!(
+                "--gemini-key-pool was set, but no GEMINI_API_KEYS or GEMINI_API_KEY* env vars were found"
+            );
+        }
+        let mut pool_providers = Vec::with_capacity(keys.len());
+        for ks in &keys {
+            let p = OpenAiCompatibleProvider::new_with_cancel(
+                provider_config.clone(),
+                cancel_token.clone(),
+            )?
+            .with_bearer_credential(Some(ks.expose().to_string()));
+            pool_providers.push(p);
+        }
+        let model = pool_providers[0].model().to_string();
+        tracing::info!(
+            key_count = pool_providers.len(),
+            model = %model,
+            "using opt-in Gemini multi-key rotator pool"
+        );
+        let pool_provider = bookforge_llm::MultiKeyProvider::new(
+            model.clone(),
+            pool_providers,
+            bookforge_llm::KeyPoolConfig::default(),
+        );
+        progress.emit(bookforge_core::ProgressEvent::RuntimeConfigResolved {
+            profile: format!("{:?}", settings.profile),
+            provider_preset: cli_args.provider_preset.map(|preset| format!("{preset:?}")),
+            provider: config.provider.clone(),
+            model: model.clone(),
+            concurrency: settings.scheduler.concurrency,
+            max_attempts: settings.scheduler.max_attempts,
+            provider_max_attempts: settings.provider.provider_max_attempts,
+            validation_max_attempts: settings.provider.validation_max_attempts,
+            retry_after_policy: format!("{:?}", settings.provider.retry_after_policy),
+            max_backoff_seconds: settings.provider.max_backoff_seconds,
+            timeout_seconds: settings.provider.timeout_seconds,
+            batch_enabled: settings.batch.enabled,
+            batch_target_tokens: settings.batch.target_tokens,
+            batch_max_items: settings.batch.max_items,
+            adaptive_batch_sizing: settings.batch.adaptive_sizing,
+            adaptive_concurrency: settings.adaptive_concurrency,
+            compact_prompts: settings.compact_prompts,
+            thinking_disabled: settings.provider.reasoning_mode.is_disabled(),
+            reasoning_mode: Some(settings.provider.reasoning_mode),
+            json_mode: format!("{:?}", settings.provider.json_mode),
+            model_context_tokens: settings.provider.model_context_tokens,
+            max_output_tokens: settings.provider.max_output_tokens,
+            batch_max_output_tokens: settings.provider.batch_max_output_tokens,
+            timestamp_ms: bookforge_core::progress::now_ms(),
+        });
+        return run_translation_with_store(
+            input,
+            config,
+            provider_args,
+            cli_args,
+            settings,
+            plan_application,
+            ProviderRun {
+                provider: pool_provider,
+                model,
+                prompt_version: if settings.batch.enabled {
+                    PromptVersion::BatchV5.as_str()
+                } else {
+                    PromptVersion::V3.as_str()
+                },
+                base_url: Some(provider_config.base_url),
+                api_key_env: Some("GEMINI_API_KEYS".to_string()),
+                model_context_tokens: settings.provider.model_context_tokens,
+                max_output_tokens: settings.provider.max_output_tokens,
+                batch_max_output_tokens: settings.provider.batch_max_output_tokens,
+                compact_prompts: settings.compact_prompts,
+                cancel_token: cancel_token.clone(),
+            },
+            progress,
+            store,
+        )
+        .await;
+    }
+
     let provider =
         OpenAiCompatibleProvider::new_with_cancel(provider_config.clone(), cancel_token.clone())?;
     let model = provider.model().to_string();

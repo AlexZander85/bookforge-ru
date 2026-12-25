@@ -32,3 +32,6 @@ merged_bookforge.txt
 # Isolated QA state and browser dependencies.
 /.qa/
 /qa/browser/node_modules/
+
+# Local downloaded syntax parser models (CC BY-SA 4.0, SergeyShk).
+/models/

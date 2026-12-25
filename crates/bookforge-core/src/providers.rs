@@ -411,6 +411,12 @@ pub const PROVIDER_ENDPOINT_DEFAULTS: &[ProviderDefaults] = &[
         default_model: Some("gemini-2.5-flash"),
     },
     ProviderDefaults {
+        id: "tokenharbor",
+        base_url: Some("https://tokenharbor.ai/v1"),
+        api_key_env: "TOKENHARBOR_API_KEY",
+        default_model: Some("deepseek-v4.1-flash-1214"),
+    },
+    ProviderDefaults {
         id: "openai-compatible",
         base_url: None,
         api_key_env: "OPENAI_API_KEY",
@@ -443,7 +449,7 @@ pub fn provider_defaults(id: &str) -> Option<&'static ProviderDefaults> {
 pub fn is_supported_cloud_provider(id: &str) -> bool {
     matches!(
         id,
-        "deepseek" | "openrouter" | "anthropic" | "gemini" | "openai-compatible"
+        "deepseek" | "openrouter" | "anthropic" | "gemini" | "tokenharbor" | "openai-compatible"
     )
 }
 

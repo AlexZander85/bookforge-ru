@@ -95,6 +95,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "anyseg"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1015903cd466339f77732fb9fae461155f5f80f5be4cb149213f85d10648f48a"
+dependencies = [
+ "unicode-normalization",
+]
+
+[[package]]
 name = "approx"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -274,6 +283,7 @@ dependencies = [
  "bookforge-epub",
  "bookforge-llm",
  "bookforge-pdf",
+ "bookforge-ru-qa",
  "bookforge-store",
  "clap",
  "console",
@@ -331,6 +341,7 @@ name = "bookforge-llm"
 version = "3.0.0"
 dependencies = [
  "bookforge-core",
+ "bookforge-ru-qa",
  "reqwest",
  "serde",
  "serde_json",
@@ -357,6 +368,23 @@ dependencies = [
  "thiserror",
  "tracing",
  "zip",
+]
+
+[[package]]
+name = "bookforge-ru-qa"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyseg",
+ "enmorph",
+ "ensyntax",
+ "regex",
+ "rumorph",
+ "rusyntax",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -414,6 +442,12 @@ name = "by_address"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "bytes"
@@ -579,9 +613,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.2"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -743,6 +777,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "enmorph"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d03a3bc1b1dea87d764bf3029140911f728b2b9db6ee7b4dceba592ae6b2cf6"
+dependencies = [
+ "bytemuck",
+ "crc32fast",
+ "enmorph-dict-en",
+ "fst",
+ "memmap2",
+ "once_cell",
+]
+
+[[package]]
+name = "enmorph-dict-en"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b6d2911de20f8623e30ba0e0d64592280f8c66aa2efcd9cd7b8cac7f6b3cff8"
+
+[[package]]
+name = "ensyntax"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad944a79baebf480cc5e573701b00f9a04f347a51e607016ea9d3046a9a340f"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -822,6 +885,12 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fst"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ab85b9b05e3978cc9a9cf8fea7f01b494e1a09ed3037e16ba39edc7a29eb61a"
 
 [[package]]
 name = "futures-channel"
@@ -1361,6 +1430,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1868,6 +1946,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rumorph"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e366d319daec1cdc9a6c7a602641aa905066158b86027a457546ada6bd6dc25"
+dependencies = [
+ "bytemuck",
+ "crc32fast",
+ "fst",
+ "memmap2",
+ "once_cell",
+ "rumorph-dict-ru",
+]
+
+[[package]]
+name = "rumorph-dict-ru"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f8de4e61f5500ab810a26db35799a5949724018a128350a803d1a5a4bf94f0e"
+dependencies = [
+ "ruzstd",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1950,6 +2051,21 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusyntax"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c161da80771ac6517caa12382024cdb743d9d3bded46038637868c2f309bea7"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "ryu"
@@ -2553,6 +2669,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

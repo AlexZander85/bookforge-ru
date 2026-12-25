@@ -6,6 +6,7 @@ members = [
     "crates/bookforge-epub",
     "crates/bookforge-llm",
     "crates/bookforge-pdf",
+    "crates/bookforge-ru-qa",
     "crates/bookforge-store",
 ]
 resolver = "3"

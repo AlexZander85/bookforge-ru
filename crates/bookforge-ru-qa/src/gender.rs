@@ -1,0 +1,311 @@
+//! Character gender agreement checking & preflight Bible verification,
+//! adapted from `NW15D/sunny-narrator` (`gender_check.py` + `dict_review.py`):
+//! - Slavic past-tense/short-adj ending cross-check (`сказал` vs `сказала`,
+//!   handling reflexive `-ся`/`-сь` and ignoring neuter impersonal forms)
+//! - Quote/colon clause barriers (prevents attribution across dialogue quotes)
+//! - Honorific preflight (`Mr./Sir/Lord/Мистер` → `he`, `Mrs./Miss/Ms./Леди` → `she`)
+//! - Optional `rusyntax` (`ru-syntax.bin`) / `ensyntax` (`en-syntax.bin`)
+//!   dependency-parser hooks (enabled with `--features syntax`).
+
+use crate::prompts_ru::normalize_gender;
+use regex::Regex;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+const SLAVIC_CONSONANTS: &[char] = &[
+    'б', 'в', 'г', 'д', 'ж', 'з', 'й', 'к', 'л', 'м', 'н', 'п', 'р', 'с', 'т', 'ф', 'х', 'ц', 'ч',
+    'ш', 'щ',
+];
+const BARRIER_CHARS: &[char] = &['"', '«', '»', '„', '“', '”', ':', ';'];
+const HONORIFIC_HE: &[&str] = &[
+    "mr", "sir", "lord", "master", "mister", "signor", "monsieur", "herr", "don", "господин",
+    "мистер", "сэр", "лорд",
+];
+const HONORIFIC_SHE: &[&str] = &[
+    "mrs", "miss", "ms", "lady", "madam", "madame", "mademoiselle", "frau", "signora", "госпожа",
+    "миссис", "мисс", "леди", "мадам",
+];
+
+static WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?u)[А-Яа-яЁё]+").expect("valid regex"));
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenderIssue {
+    pub character_ru: String,
+    pub expected_gender: String,
+    pub verb: String,
+    pub found_gender: String,
+}
+
+/// Infers `"Masc"` or `"Fem"` from a Russian past-tense verb or short adjective
+/// ending (after stripping reflexive `-ся`/`-сь`).
+pub fn slavic_form_gender(word: &str) -> Option<&'static str> {
+    let mut w = word.trim().to_lowercase();
+    if w.chars().count() < 3 {
+        return None;
+    }
+    if (w.ends_with("ся") || w.ends_with("сь")) && w.chars().count() > 3 {
+        let new_len = w.len() - "ся".len();
+        w.truncate(new_len);
+    }
+    if w.ends_with('а') {
+        return Some("Fem");
+    }
+    let last = w.chars().next_back()?;
+    if SLAVIC_CONSONANTS.contains(&last) {
+        return Some("Masc");
+    }
+    None
+}
+
+/// Reliable gender cue from an honorific title at the start of a name (`Miss Raby` → `"she"`).
+pub fn honorific_gender(name: &str) -> Option<&'static str> {
+    let mut parts = name.split_whitespace();
+    let first = parts.next()?.trim_matches('.').to_lowercase();
+    let _second = parts.next()?; // Must be at least two tokens (`Miss Raby`, not standalone `Miss`).
+    if HONORIFIC_HE.contains(&first.as_str()) {
+        Some("he")
+    } else if HONORIFIC_SHE.contains(&first.as_str()) {
+        Some("she")
+    } else {
+        None
+    }
+}
+
+/// Fast heuristic check for immediate `<Subject> <past-tense verb>` slips
+/// respecting quote/colon barriers (`«Привет», — спросил он` won't attribute
+/// across quotes). For full dependency-parsed checking across long clauses,
+/// supply `ru-syntax.bin` with `--features syntax`.
+pub fn check_adjacent_gender_slips(
+    text: &str,
+    characters: &[(String, String)],
+) -> Vec<GenderIssue> {
+    let mut char_map: HashMap<String, &'static str> = HashMap::new();
+    for (name, raw_g) in characters {
+        if let Some(g) = normalize_gender(raw_g) {
+            if matches!(g, "he" | "she") {
+                if let Some(head) = name.split_whitespace().last() {
+                    let key = head.to_lowercase();
+                    // Drop ambiguous surname shared by characters of different genders.
+                    if char_map.get(&key).is_some_and(|&prev| prev != g) {
+                        char_map.remove(&key);
+                    } else {
+                        char_map.insert(key, g);
+                    }
+                }
+            }
+        }
+    }
+    if char_map.is_empty() {
+        return Vec::new();
+    }
+
+    let mut issues = Vec::new();
+    for clause in text.split(|c: char| BARRIER_CHARS.contains(&c) || matches!(c, '.' | '!' | '?' | '…' | '\n')) {
+        let tokens: Vec<&str> = WORD_RE.find_iter(clause).map(|m| m.as_str()).collect();
+        for pair in tokens.windows(2) {
+            let subj = pair[0];
+            let verb = pair[1];
+            // Only treat capitalized subjects as proper names.
+            if !subj.chars().next().is_some_and(char::is_uppercase) {
+                continue;
+            }
+            let Some(&expected) = char_map.get(&subj.to_lowercase()) else {
+                continue;
+            };
+            // Only inspect Russian past-tense verbs ending in `-л`, `-ла`, `-лся`, `-лась`.
+            let v_low = verb.to_lowercase();
+            let looks_past = v_low.ends_with('л')
+                || v_low.ends_with("ла")
+                || v_low.ends_with("лся")
+                || v_low.ends_with("лась");
+            if !looks_past {
+                continue;
+            }
+            let Some(found) = slavic_form_gender(&v_low) else {
+                continue;
+            };
+            let wrong = (expected == "she" && found == "Masc")
+                || (expected == "he" && found == "Fem");
+            if wrong {
+                issues.push(GenderIssue {
+                    character_ru: subj.to_string(),
+                    expected_gender: expected.to_string(),
+                    verb: verb.to_string(),
+                    found_gender: found.to_string(),
+                });
+            }
+        }
+    }
+    issues
+}
+
+/// Full neural BiLSTM Russian dependency-parsed gender agreement checker
+/// (`SergeyShk/ruSyntax` + `rumorph` + `anyseg`, zero Python/spaCy).
+/// Catches both direct `nsubj`/`nsubj:pass` predicate mismatches AND
+/// coordinated `conj` verb mismatches across long multi-clause sentences.
+#[cfg(feature = "syntax")]
+pub struct RuSyntaxChecker {
+    parser: rusyntax::Parser,
+}
+
+#[cfg(feature = "syntax")]
+impl RuSyntaxChecker {
+    pub fn from_model_path(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let parser = rusyntax::Parser::from_path(path)
+            .map_err(|e| format!("rusyntax model load failed: {e}"))?;
+        Ok(Self { parser })
+    }
+
+    pub fn check_text(
+        &self,
+        text: &str,
+        characters: &[(String, String)],
+        morph: &crate::morph_qa::MorphEngine,
+    ) -> Vec<GenderIssue> {
+        let mut char_map: HashMap<String, &'static str> = HashMap::new();
+        for (name, raw_g) in characters {
+            if let Some(g) = normalize_gender(raw_g) {
+                if matches!(g, "he" | "she") {
+                    if let Some(head) = name.split_whitespace().last() {
+                        let key = head.to_lowercase();
+                        if char_map.get(&key).is_some_and(|&prev| prev != g) {
+                            char_map.remove(&key);
+                        } else {
+                            char_map.insert(key, g);
+                        }
+                    }
+                }
+            }
+        }
+        if char_map.is_empty() {
+            return Vec::new();
+        }
+
+        let mut issues = Vec::new();
+        for sent in morph.split_sentences_ru(text) {
+            for clause in sent.split(|c: char| BARRIER_CHARS.contains(&c)) {
+                let forms: Vec<String> = WORD_RE
+                    .find_iter(clause)
+                    .map(|m| m.as_str().to_string())
+                    .collect();
+                if forms.len() < 2 {
+                    continue;
+                }
+                let analyzed: Vec<(String, String, String)> = forms
+                    .iter()
+                    .map(|f| {
+                        let top = morph.ru_dict().analyze(f).into_iter().next();
+                        match top.and_then(|a| {
+                            let tag = morph.ru_dict().ud_tag(a.ud)?;
+                            Some((a.lemma, tag.pos().to_string(), tag.feats_string()))
+                        }) {
+                            Some(t) => t,
+                            None => (f.to_lowercase(), "X".to_string(), String::new()),
+                        }
+                    })
+                    .collect();
+
+                let words: Vec<rusyntax::Word<'_>> = forms
+                    .iter()
+                    .zip(analyzed.iter())
+                    .map(|(f, (lemma, upos, feats))| {
+                        rusyntax::Word::new(f.as_str(), upos.as_str(), feats.as_str())
+                            .with_lemma(lemma.as_str())
+                    })
+                    .collect();
+                let rels = self.parser.parse(&words);
+
+                // Map predicate index (1-based) -> expected character (name, gender)
+                let mut pred_owners: HashMap<usize, (String, &'static str)> = HashMap::new();
+                for (i, rel) in rels.iter().enumerate() {
+                    if !matches!(rel.deprel, "nsubj" | "nsubj:pass") || rel.head == 0 {
+                        continue;
+                    }
+                    let subj = &forms[i];
+                    if !subj.chars().next().is_some_and(char::is_uppercase) {
+                        continue;
+                    }
+                    if let Some(&expected) = char_map.get(&subj.to_lowercase()) {
+                        pred_owners.insert(rel.head, (subj.clone(), expected));
+                    }
+                }
+                // Propagate subject ownership across coordinated verbs (`conj`)
+                let base_owners: Vec<(usize, (String, &'static str))> =
+                    pred_owners.iter().map(|(&k, v)| (k, v.clone())).collect();
+                for (head_idx, owner) in base_owners {
+                    for (i, rel) in rels.iter().enumerate() {
+                        if rel.deprel == "conj" && rel.head == head_idx {
+                            pred_owners.entry(i + 1).or_insert_with(|| owner.clone());
+                        }
+                    }
+                }
+
+                for (pred_1based, (subj, expected)) in pred_owners {
+                    let i = pred_1based - 1;
+                    if i >= forms.len() {
+                        continue;
+                    }
+                    let (_, ref upos, ref feats) = analyzed[i];
+                    if !matches!(upos.as_str(), "VERB" | "AUX" | "ADJ") {
+                        continue;
+                    }
+                    if feats.contains("VerbForm=Conv") || feats.contains("VerbForm=Inf") {
+                        continue;
+                    }
+                    let verb = &forms[i];
+                    let v_low = verb.to_lowercase();
+                    let looks_past_or_short = v_low.ends_with('л')
+                        || v_low.ends_with("ла")
+                        || v_low.ends_with("лся")
+                        || v_low.ends_with("лась")
+                        || feats.contains("Variant=Short");
+                    if !looks_past_or_short {
+                        continue;
+                    }
+                    let Some(found) = slavic_form_gender(&v_low) else {
+                        continue;
+                    };
+                    let wrong = (expected == "she" && found == "Masc")
+                        || (expected == "he" && found == "Fem");
+                    if wrong {
+                        issues.push(GenderIssue {
+                            character_ru: subj,
+                            expected_gender: expected.to_string(),
+                            verb: verb.clone(),
+                            found_gender: found.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        issues
+    }
+}
+
+#[cfg(all(test, feature = "syntax"))]
+mod syntax_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn rusyntax_catches_long_clause_coordinated_gender_slip() {
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("models")
+            .join("ru-syntax.bin");
+        if !model_path.exists() {
+            return;
+        }
+        let morph = crate::morph_qa::MorphEngine::bundled().expect("bundled NLP");
+        let checker = RuSyntaxChecker::from_model_path(&model_path).expect("load ru-syntax.bin");
+        let chars = vec![("Вашти".to_string(), "she".to_string())];
+        let text = "Вашти посмотрела на дверь, подумала о плане и сказал тихо.";
+        let issues = checker.check_text(text, &chars, &morph);
+        assert!(
+            issues.iter().any(|i| i.verb == "сказал" && i.expected_gender == "she"),
+            "expected slip on `сказал`, got {issues:?}"
+        );
+    }
+}

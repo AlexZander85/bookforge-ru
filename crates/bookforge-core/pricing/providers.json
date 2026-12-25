@@ -158,6 +158,15 @@
         }
       }
     },
+    "tokenharbor": {
+      "models": {
+        "deepseek-v4.1-flash-1214": {
+          "input_per_million_usd": 0.15,
+          "output_per_million_usd": 0.60,
+          "input_cache_per_million_usd": 0.003
+        }
+      }
+    },
     "openai-compatible": {
       "models": {
         "gpt-4o-mini": {

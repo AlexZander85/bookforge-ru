@@ -1,0 +1,25 @@
+[package]
+name = "bookforge-ru-qa"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Optional BiLSTM dependency parsers (models `ru-syntax.bin` / `en-syntax.bin`
+# loaded at runtime from disk; CC BY-SA 4.0).
+syntax = ["dep:rusyntax", "dep:ensyntax"]
+
+[dependencies]
+aho-corasick = "1.1"
+anyseg = { version = "0.7", default-features = false, features = ["ru", "en"] }
+enmorph = "0.1"
+ensyntax = { version = "0.1", optional = true }
+regex = "1.11"
+rumorph = "0.8"
+rusyntax = { version = "0.3", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
