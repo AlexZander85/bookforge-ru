@@ -266,6 +266,8 @@ struct AppState {
     resume_launches: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     resume_child_environments: Option<Arc<Mutex<Vec<CapturedChildEnvironment>>>>,
+    #[cfg(test)]
+    resume_child_args: Option<Arc<Mutex<Vec<Vec<OsString>>>>>,
     /// Test hook mirroring [`Self::resume_launches`] for audiobook
     /// retry-failed relaunches: when set, endpoint tests record the launch
     /// count instead of exec'ing this binary as a child.
@@ -625,6 +627,8 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         resume_launches: None,
         #[cfg(test)]
         resume_child_environments: None,
+        #[cfg(test)]
+        resume_child_args: None,
         #[cfg(test)]
         retry_launches: None,
         #[cfg(test)]

@@ -892,28 +892,46 @@ fn build_book_digest(contexts: &[BlockReviewContext], budget_tokens: usize) -> S
         out.push_str(&format!("{}. {} ({} blocks)\n", idx + 1, title, count));
     }
 
-    // 2. Typography and quotation statistics
+    // 2. Typography and quotation statistics (Russian-aware, IT-03)
     let mut guillemets = 0usize;
     let mut straight_double = 0usize;
     let mut curly_double = 0usize;
+    let mut nested_quotes = 0usize;
     let mut straight_apos = 0usize;
     let mut curly_apos = 0usize;
     let mut em_dashes = 0usize;
+    let mut en_dashes = 0usize;
+    let mut hyphens = 0usize;
+    let mut yo = 0usize;
+    let mut ye = 0usize;
+    let mut ellipsis_char = 0usize;
+    let mut three_dots = 0usize;
     for ctx in contexts {
+        three_dots += ctx.translation.matches("...").count();
         for ch in ctx.translation.chars() {
             match ch {
                 '«' | '»' => guillemets += 1,
                 '"' => straight_double += 1,
-                '“' | '”' => curly_double += 1,
+                '“' => {
+                    curly_double += 1;
+                    nested_quotes += 1;
+                }
+                '”' => curly_double += 1,
+                '„' => nested_quotes += 1,
                 '\'' => straight_apos += 1,
                 '’' => curly_apos += 1,
                 '—' => em_dashes += 1,
+                '–' => en_dashes += 1,
+                '-' => hyphens += 1,
+                'ё' | 'Ё' => yo += 1,
+                'е' | 'Е' => ye += 1,
+                '…' => ellipsis_char += 1,
                 _ => {}
             }
         }
     }
     out.push_str(&format!(
-        "\n### Typography stats\nGuillemets («»): {guillemets}, Curly quotes (“”): {curly_double}, Straight quotes (\"): {straight_double}, Curly apostrophes (’): {curly_apos}, Straight apostrophes ('): {straight_apos}, Em-dashes (—): {em_dashes}\n"
+        "\n### Typography stats\nGuillemets («»): {guillemets}, Nested quotes („“): {nested_quotes}, Curly quotes (“”): {curly_double}, Straight quotes (\"): {straight_double}, Curly apostrophes (’): {curly_apos}, Straight apostrophes ('): {straight_apos}, Em-dashes (—): {em_dashes}, En-dashes (–): {en_dashes}, Hyphens (-): {hyphens}, Yo (ё): {yo}, Ye (е): {ye}, Ellipsis (…): {ellipsis_char}, Three dots (...): {three_dots}\n"
     ));
 
     // 3. Cross-chapter proper-noun / transliteration variant scan
@@ -1036,6 +1054,11 @@ fn transliteration_skeleton(word: &str) -> String {
         .replace(['í', 'ì', 'ï', 'î', 'y', 'j'], "i")
         .replace(['ó', 'ò', 'ö', 'ô'], "o")
         .replace(['ú', 'ù', 'ü', 'û'], "u")
+        // Cyrillic fold (IT-04): е/ё, э/е, и/й/ы, кс/x, ь/ъ.
+        .replace(['ё', 'э'], "е")
+        .replace(['й', 'ы'], "и")
+        .replace("кс", "ks")
+        .replace(['ь', 'ъ'], "")
         .replace("kh", "h")
         .replace("ch", "h")
         .replace("sh", "s")
@@ -1045,6 +1068,7 @@ fn transliteration_skeleton(word: &str) -> String {
         .replace("v", "w")
         .replace("f", "w");
 
+    let lower = strip_cyrillic_case_endings(&lower);
     let mut out = String::with_capacity(lower.len());
     let mut prev: Option<char> = None;
     for ch in lower.chars() {
@@ -1054,6 +1078,33 @@ fn transliteration_skeleton(word: &str) -> String {
         }
     }
     out
+}
+
+/// Chip basic Russian case endings so `Плеханов`/`Плеханова` share a skeleton
+/// without touching short stems.
+fn strip_cyrillic_case_endings(word: &str) -> String {
+    const ENDINGS: &[&str] = &[
+        "ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими", "ов", "ев", "ей", "ой", "ий", "ый",
+        "ом", "ем", "ам", "ям", "ах", "ях", "а", "я", "у", "ю", "ы", "и", "е", "о",
+    ];
+    let mut stem = word.to_string();
+    loop {
+        let mut changed = false;
+        for ending in ENDINGS {
+            if stem.ends_with(ending) {
+                let new_len = stem.len() - ending.len();
+                if stem[..new_len].chars().count() >= 4 {
+                    stem.truncate(new_len);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    stem
 }
 
 fn select_stratified_indices(
@@ -1542,6 +1593,47 @@ mod tests {
         assert!(digest.contains("Plechanov"));
         assert!(digest.contains("Guillemets («»): 2"));
         assert!(digest.contains("Straight quotes (\"): 2"));
+    }
+
+    #[test]
+    fn book_digest_reports_russian_typography_metrics() {
+        let segs = vec![sample_segment("seg_0", 0, "Гл 1", "b_1", "Ёлка тихо.", &[])];
+        let trans = vec![sample_translation(
+            "seg_0",
+            0,
+            "b_1",
+            "«Ёлка: „Привет...“ — тихо … – и - сказал.»",
+        )];
+        let contexts = collect_block_contexts(&segs, &trans);
+        let digest = build_book_digest(&contexts, 50_000);
+        assert!(digest.contains("Nested quotes („“): 2"), "{digest}");
+        assert!(digest.contains("Yo (ё): 1"), "{digest}");
+        assert!(digest.contains("Ye (е): 1"), "{digest}");
+        assert!(digest.contains("Ellipsis (…): 1"), "{digest}");
+        assert!(digest.contains("Three dots (...): 1"), "{digest}");
+        assert!(digest.contains("En-dashes (–): 1"), "{digest}");
+        assert!(digest.contains("Hyphens (-): 1"), "{digest}");
+        assert!(digest.contains("Em-dashes (—): 1"), "{digest}");
+    }
+
+    #[test]
+    fn transliteration_skeleton_folds_cyrillic_and_case_endings() {
+        assert_eq!(
+            transliteration_skeleton("Мэри"),
+            transliteration_skeleton("Мери")
+        );
+        assert_eq!(
+            transliteration_skeleton("Плеханов"),
+            transliteration_skeleton("Плеханова")
+        );
+        assert_eq!(
+            transliteration_skeleton("Илья"),
+            transliteration_skeleton("Иля")
+        );
+        assert_ne!(
+            transliteration_skeleton("Плеханов"),
+            transliteration_skeleton("Искра")
+        );
     }
 
     struct ScriptedEditorialProvider {

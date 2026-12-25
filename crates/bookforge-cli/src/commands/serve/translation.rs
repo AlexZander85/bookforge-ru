@@ -123,10 +123,19 @@ async fn launch_translate(
     let Some(target) = field_value(&fields, "target") else {
         return Ok(bad_request("target language is required"));
     };
-    let provider = field_value(&fields, "provider").unwrap_or_else(|| "mock".to_string());
+    // F58: saved dashboard defaults fill fields the launch request omits.
+    let saved_settings = settings::load_persisted_settings(&state.store_path)?;
+    let provider = field_value(&fields, "provider")
+        .or_else(|| saved_settings.default_provider.clone())
+        .unwrap_or_else(|| "mock".to_string());
     if !supported_provider(&provider) {
         return Ok(bad_request("unsupported provider"));
     }
+    let requested_model = field_value(&fields, "model").or_else(|| {
+        (saved_settings.default_provider.as_deref() == Some(provider.as_str()))
+            .then(|| saved_settings.default_model.clone())
+            .flatten()
+    });
     let openai_base_url = if provider == "openai-compatible" {
         let Some(base_url) = field_value(&fields, "base_url") else {
             return Ok(bad_request("base URL is required for openai-compatible"));
@@ -136,12 +145,16 @@ async fn launch_translate(
                 "base URL must use https:// for openai-compatible",
             ));
         }
-        if field_value(&fields, "model").is_none() {
+        if requested_model.is_none() {
             return Ok(bad_request("model is required for openai-compatible"));
         }
         Some(base_url)
     } else {
         None
+    };
+    let launch_policy = match resolve_translate_launch_policy(&fields, &saved_settings) {
+        Ok(policy) => policy,
+        Err(message) => return Ok(bad_request(&message)),
     };
 
     let profile = match field_value(&fields, "profile") {
@@ -340,11 +353,12 @@ async fn launch_translate(
         command.arg("--source").arg(source);
     }
     // Offline mock runs are identity translations unless told otherwise.
-    let model = field_value(&fields, "model")
-        .or_else(|| (provider == "mock").then(|| "mock-identity".to_string()));
+    let model =
+        requested_model.or_else(|| (provider == "mock").then(|| "mock-identity".to_string()));
     if let Some(model) = model {
         command.arg("--model").arg(model);
     }
+    append_translate_launch_policy(&mut command, launch_policy);
     if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
@@ -433,7 +447,7 @@ async fn launch_translate(
         api_key_env,
         key.is_some(),
         &provider,
-    );
+    )?;
     if let Some((env_name, val)) = reviewer_key_env.zip(reviewer_key.as_deref()) {
         command.env(env_name, val);
     }
@@ -586,7 +600,7 @@ async fn estimate_translate(
         };
         target
     } else {
-        "Italian".to_string()
+        "Russian".to_string()
     };
     let profile = match field_value(&fields, "profile") {
         Some(raw) => match parse_dashboard_profile(&raw) {
@@ -942,6 +956,9 @@ const DASHBOARD_CHILD_NETWORK_VARIABLES: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "RUST_LOG",
+    // Gemini pool/proxy configuration from saved settings (F55).
+    "GEMINI_API_KEYS",
+    "BOOKFORGE_GEMINI_PROXY",
 ];
 
 fn dashboard_child_environment_variable_allowed(name: &std::ffi::OsStr) -> bool {
@@ -1212,5 +1229,153 @@ async fn apply_book_bible_route(
         }))
         .into_response()),
         Err(err) => Ok(bad_request(&err.to_string())),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TranslateLaunchPolicy {
+    ru_full: bool,
+    decision_judge: bool,
+}
+
+fn parse_optional_bool(
+    fields: &HashMap<String, String>,
+    key: &str,
+    default: bool,
+) -> std::result::Result<bool, String> {
+    match field_value(fields, key) {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => Ok(true),
+            "false" | "0" | "off" => Ok(false),
+            _ => Err(format!("invalid {key} value")),
+        },
+        None => Ok(default),
+    }
+}
+
+fn resolve_translate_launch_policy(
+    fields: &HashMap<String, String>,
+    saved: &settings::PersistedSettings,
+) -> std::result::Result<TranslateLaunchPolicy, String> {
+    Ok(TranslateLaunchPolicy {
+        ru_full: parse_optional_bool(fields, "ru_full", saved.default_ru_full)?,
+        decision_judge: parse_optional_bool(
+            fields,
+            "decision_judge",
+            saved.default_decision_judge,
+        )?,
+    })
+}
+
+fn append_translate_launch_policy(
+    command: &mut tokio::process::Command,
+    policy: TranslateLaunchPolicy,
+) {
+    if policy.ru_full {
+        command.arg("--ru-full");
+    }
+    command
+        .arg("--decision-judge")
+        .arg(if policy.decision_judge {
+            "true"
+        } else {
+            "false"
+        });
+}
+
+#[cfg(test)]
+mod launch_policy_tests {
+    use super::*;
+
+    #[test]
+    fn saved_default_ru_full_enables_ru_full_on_translate_launch() {
+        let saved = settings::PersistedSettings {
+            default_provider: Some("gemini".to_string()),
+            default_model: Some("gemini-3.1-flash".to_string()),
+            default_ru_full: true,
+            default_decision_judge: false,
+            ..settings::PersistedSettings::default()
+        };
+        let fields = HashMap::new();
+        let policy = resolve_translate_launch_policy(&fields, &saved).expect("policy");
+        assert!(policy.ru_full);
+        assert!(!policy.decision_judge);
+
+        let mut command = tokio::process::Command::new("bookforge");
+        append_translate_launch_policy(&mut command, policy);
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--ru-full".to_string()));
+        assert_eq!(
+            args.windows(2)
+                .find(|pair| pair[0] == "--decision-judge")
+                .map(|pair| pair[1].as_str()),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn explicit_request_flags_override_saved_defaults() {
+        let saved = settings::PersistedSettings {
+            default_ru_full: true,
+            default_decision_judge: true,
+            ..settings::PersistedSettings::default()
+        };
+        let fields = HashMap::from([
+            ("ru_full".to_string(), "false".to_string()),
+            ("decision_judge".to_string(), "0".to_string()),
+        ]);
+        let policy = resolve_translate_launch_policy(&fields, &saved).expect("policy");
+        assert_eq!(
+            policy,
+            TranslateLaunchPolicy {
+                ru_full: false,
+                decision_judge: false,
+            }
+        );
+        let invalid = HashMap::from([("ru_full".to_string(), "maybe".to_string())]);
+        assert!(resolve_translate_launch_policy(&invalid, &saved).is_err());
+    }
+
+    #[test]
+    fn child_environment_allowlist_keeps_saved_gemini_pool_and_proxy() {
+        let mut command = tokio::process::Command::new("bookforge");
+        configure_dashboard_child_environment_from(
+            &mut command,
+            [
+                (
+                    OsString::from("GEMINI_API_KEYS"),
+                    OsString::from("key-one,key-two"),
+                ),
+                (
+                    OsString::from("BOOKFORGE_GEMINI_PROXY"),
+                    OsString::from("http://127.0.0.1:1080"),
+                ),
+                (
+                    OsString::from("SECRET_UNRELATED"),
+                    OsString::from("drop-me"),
+                ),
+            ],
+            None,
+        );
+        let envs: HashMap<OsString, OsString> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_os_string(), value?.to_os_string())))
+            .collect();
+        assert_eq!(
+            envs.get(&OsString::from("GEMINI_API_KEYS"))
+                .map(|v| v.to_string_lossy().into_owned()),
+            Some("key-one,key-two".to_string())
+        );
+        assert_eq!(
+            envs.get(&OsString::from("BOOKFORGE_GEMINI_PROXY"))
+                .map(|v| v.to_string_lossy().into_owned()),
+            Some("http://127.0.0.1:1080".to_string())
+        );
+        assert!(!envs.contains_key(&OsString::from("SECRET_UNRELATED")));
     }
 }

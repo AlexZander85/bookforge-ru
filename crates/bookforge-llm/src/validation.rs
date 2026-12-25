@@ -135,6 +135,9 @@ pub(crate) fn friendly_validation_error(raw: &str) -> String {
         .to_string()
 }
 
+/// Strict Toki Pona gate vocabulary (D3): consulted only after
+/// [`is_toki_pona_target`] accepts the target language, never for `ru` or any
+/// other non-Toki-Pona target.
 const TOKI_PONA_WORDS: &[&str] = &[
     "a",
     "akesi",
@@ -281,6 +284,9 @@ const TOKI_PONA_WORDS: &[&str] = &[
     "tonsi",
 ];
 
+/// Legacy Italian function words detected only inside the strict Toki Pona
+/// gate (`is_toki_pona_target`) to catch untranslated source prose; isolated
+/// from every other target language such as `ru` (D3).
 const ITALIAN_STOP_WORDS: &[&str] = &[
     "ad", "agli", "ai", "al", "alla", "alle", "allo", "anche", "avere", "che", "chi", "ci", "come",
     "con", "contro", "cui", "da", "dal", "dalla", "dalle", "dagli", "dei", "del", "della", "delle",
@@ -437,13 +443,17 @@ pub(crate) fn normalize_qa_verdict(raw: &str) -> (&'static str, Option<String>) 
 /// translation's politics or semantic choices: source-language leakage,
 /// invented lowercase vocabulary, invalid particle patterns, and runaway
 /// repetition. Proper names remain allowed when capitalized.
+fn is_toki_pona_target(target_language: &str) -> bool {
+    target_language.trim().eq_ignore_ascii_case("Toki Pona")
+}
+
 pub(crate) fn target_language_validation_error(
     target_language: &str,
     source: &str,
     translation: &str,
     protected_spans: &[String],
 ) -> Option<String> {
-    if !target_language.trim().eq_ignore_ascii_case("Toki Pona") {
+    if !is_toki_pona_target(target_language) {
         return None;
     }
 
@@ -1180,6 +1190,12 @@ fn is_reference_section(section_title: Option<&str>) -> bool {
         "references",
         "works cited",
         "index",
+        // Russian reference sections (IT-05)
+        "примечания",
+        "библиография",
+        "литература",
+        "указатель",
+        "комментарии",
     ]
     .iter()
     .any(|reference| {
@@ -1777,6 +1793,37 @@ mod tests {
                 "kulupu OPEC li toki e U.",
                 &[],
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn reference_section_titles_include_russian_headings() {
+        for title in [
+            "Примечания",
+            "Библиография",
+            "Литература",
+            "Указатель",
+            "Комментарии",
+        ] {
+            assert!(is_reference_section(Some(title)), "{title}");
+        }
+        assert!(is_reference_section(Some("Примечания к главе")));
+        assert!(!is_reference_section(Some("Глава первая")));
+    }
+
+    #[test]
+    fn toki_pona_word_lists_are_isolated_from_russian_target() {
+        assert!(is_toki_pona_target("Toki Pona"));
+        assert!(!is_toki_pona_target("ru"));
+        assert!(!is_toki_pona_target("Russian"));
+        let italian_like = "il mondo della nostra societa non cambia";
+        assert_eq!(
+            target_language_validation_error("ru", "", italian_like, &[]),
+            None
+        );
+        assert_eq!(
+            target_language_validation_error("Russian", italian_like, italian_like, &[]),
             None
         );
     }

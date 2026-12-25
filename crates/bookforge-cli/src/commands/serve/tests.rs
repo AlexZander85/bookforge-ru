@@ -32,6 +32,7 @@ fn test_state_opt(session: &str, auth_enabled: bool) -> AppState {
         launch_slots: Arc::new(Mutex::new(0)),
         resume_launches: None,
         resume_child_environments: None,
+        resume_child_args: None,
         retry_launches: None,
         retry_fail_spawns: None,
         provider_models_base_url_override: None,
@@ -7184,4 +7185,183 @@ async fn estimate_deepseek_off_peak_bilingual_validation_and_pdf_convert_cache()
     let pdf_est_body = response_json(pdf_est).await;
     assert_eq!(pdf_est_body["converted_from_pdf"], json!(true));
     assert!(pdf_est_body["segments"].as_u64().unwrap_or(0) > 0);
+}
+
+#[tokio::test]
+async fn settings_endpoint_is_atomic_concurrent_and_fails_on_corrupt_json() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store_path = temp.path().join("jobs.sqlite");
+    let router = dashboard_router(test_state_with_store("token-123", store_path.clone()));
+
+    let fresh = get_route(&router, "/api/settings").await;
+    assert_eq!(fresh.status(), StatusCode::OK);
+    let fresh_body = response_json(fresh).await;
+    assert_eq!(fresh_body["storage_path"], json!("ru_settings.json"));
+    assert!(
+        !fresh_body
+            .to_string()
+            .contains(&temp.path().display().to_string()),
+        "absolute settings path leaked"
+    );
+
+    let (s1, s2, s3, s4, s5) = tokio::join!(
+        post_json(
+            &router,
+            "/api/settings",
+            Some("token-123"),
+            json!({"default_provider": "deepseek"})
+        ),
+        post_json(
+            &router,
+            "/api/settings",
+            Some("token-123"),
+            json!({"default_model": "deepseek-chat"})
+        ),
+        post_json(
+            &router,
+            "/api/settings",
+            Some("token-123"),
+            json!({"gemini_api_keys": "key-one,key-two"})
+        ),
+        post_json(
+            &router,
+            "/api/settings",
+            Some("token-123"),
+            json!({"default_ru_full": true})
+        ),
+        post_json(
+            &router,
+            "/api/settings",
+            Some("token-123"),
+            json!({"gemini_proxy": "http://user:secret@host:8080"})
+        )
+    );
+    for response in [s1, s2, s3, s4, s5] {
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let saved = super::settings::load_persisted_settings(&store_path).expect("saved settings");
+    assert_eq!(saved.default_provider.as_deref(), Some("deepseek"));
+    assert_eq!(saved.default_model.as_deref(), Some("deepseek-chat"));
+    assert_eq!(saved.gemini_api_keys, vec!["key-one", "key-two"]);
+    assert!(saved.default_ru_full);
+    assert_eq!(
+        saved.gemini_proxy.as_deref(),
+        Some("http://user:secret@host:8080")
+    );
+
+    let get_resp = get_route(&router, "/api/settings").await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json = response_json(get_resp).await.to_string();
+    assert!(
+        !get_json.contains("secret"),
+        "masked proxy leaked: {get_json}"
+    );
+    assert!(
+        !get_json.contains("user:"),
+        "masked proxy user leaked: {get_json}"
+    );
+
+    let settings_path = super::settings::settings_path_for(&store_path);
+    std::fs::write(&settings_path, b"{ broken json").expect("write corrupt settings");
+    let get_corrupt = get_route(&router, "/api/settings").await;
+    assert_eq!(get_corrupt.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let post_corrupt = post_json(
+        &router,
+        "/api/settings",
+        Some("token-123"),
+        json!({"default_ru_full": false}),
+    )
+    .await;
+    assert_eq!(post_corrupt.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).expect("corrupt file still present"),
+        "{ broken json",
+        "corrupt settings must not be silently reset to defaults"
+    );
+}
+
+#[tokio::test]
+async fn resume_job_applies_saved_gemini_pool_proxy_and_key_pool_flag() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = build_mutation_fixture_for_provider(
+        "gemini",
+        "gemini-3.1-flash-lite",
+        Some("GEMINI_API_KEY"),
+    );
+    make_stopped_fixture_resumable(&fixture);
+    clean_runtime_files(&fixture.job_id);
+
+    let saved = super::settings::PersistedSettings {
+        gemini_api_keys: vec!["gemini-key-one".to_string(), "gemini-key-two".to_string()],
+        gemini_proxy: Some("http://127.0.0.1:18080".to_string()),
+        ..super::settings::PersistedSettings::default()
+    };
+    let _lock =
+        super::settings::lock_settings_for_write(&fixture.store_path).expect("settings lock");
+    super::settings::save_persisted_settings_locked(&fixture.store_path, &saved)
+        .expect("save settings");
+
+    let launches = Arc::new(AtomicUsize::new(0));
+    let environments = Arc::new(Mutex::new(Vec::new()));
+    let arguments = Arc::new(Mutex::new(Vec::new()));
+    let mut state = test_state_with_store(&fixture.session, fixture.store_path.clone());
+    lock_keys(&state)
+        .expect("key store should lock")
+        .insert("gemini".to_string(), "explicit-gemini-key".to_string());
+    state.resume_launches = Some(launches.clone());
+    state.resume_child_environments = Some(environments.clone());
+    state.resume_child_args = Some(arguments.clone());
+    let router = dashboard_router(state);
+
+    let response = post_json(
+        &router,
+        &format!("/api/jobs/{}/resume", fixture.job_id),
+        Some(&fixture.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+    let environments = environments.lock().expect("environments should lock");
+    let environment = environments
+        .first()
+        .expect("one resume environment should be captured");
+    assert_eq!(
+        environment
+            .get(std::ffi::OsStr::new("GEMINI_API_KEYS"))
+            .and_then(|value| value.as_deref()),
+        Some(std::ffi::OsStr::new("gemini-key-one,gemini-key-two"))
+    );
+    assert_eq!(
+        environment
+            .get(std::ffi::OsStr::new("BOOKFORGE_GEMINI_PROXY"))
+            .and_then(|value| value.as_deref()),
+        Some(std::ffi::OsStr::new("http://127.0.0.1:18080"))
+    );
+
+    let arguments = arguments.lock().expect("arguments should lock");
+    let args: Vec<String> = arguments
+        .first()
+        .expect("one resume command should be captured")
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let flag_index = args
+        .iter()
+        .position(|arg| arg == "--gemini-key-pool")
+        .expect("--gemini-key-pool must be passed for a saved multi-key pool");
+    let separator_index = args
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("job id must follow --");
+    assert!(
+        flag_index < separator_index,
+        "--gemini-key-pool must precede the -- job id separator: {args:?}"
+    );
+
+    drop(_lock);
+    clean_runtime_files(&fixture.job_id);
 }

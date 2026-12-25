@@ -324,6 +324,11 @@ pub struct TranslateArgs {
     /// or blind `--auto-correct` rewrites.
     #[arg(long, default_value_t = false)]
     pub ru_full: bool,
+
+    /// Enable the `gemini-decision-2` screener in the `--ru-full` review stage
+    /// (default on; `--decision-judge false` disables it).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub decision_judge: bool,
 }
 
 fn non_blank_revision(raw: &str) -> std::result::Result<String, String> {

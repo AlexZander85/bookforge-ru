@@ -521,8 +521,47 @@ fn is_month_name(word: &str) -> bool {
         "jänner",
         "märz",
         "dezember",
+        // Russian (nominative, genitive, and common abbreviations)
+        "январь",
+        "января",
+        "янв",
+        "февраль",
+        "февраля",
+        "фев",
+        "февр",
+        "март",
+        "марта",
+        "мар",
+        "апрель",
+        "апреля",
+        "апр",
+        "май",
+        "мая",
+        "июнь",
+        "июня",
+        "июн",
+        "июль",
+        "июля",
+        "июл",
+        "август",
+        "августа",
+        "авг",
+        "сентябрь",
+        "сентября",
+        "сен",
+        "сент",
+        "октябрь",
+        "октября",
+        "окт",
+        "ноябрь",
+        "ноября",
+        "ноя",
+        "нояб",
+        "декабрь",
+        "декабря",
+        "дек",
     ];
-    let folded = word.to_lowercase();
+    let folded = word.trim().trim_end_matches('.').to_lowercase();
     MONTHS.contains(&folded.as_str())
 }
 
@@ -2245,5 +2284,35 @@ mod lenient_response_decoding_tests {
         let result = parse_batch_response(&batch, response).expect("own IDs parse");
         assert_eq!(result.translations[0].item_id, "i2");
         assert_eq!(result.translations[0].text, "Ciao");
+    }
+}
+
+#[cfg(test)]
+mod month_name_tests {
+    use super::is_month_name;
+
+    #[test]
+    fn month_names_include_russian_forms_and_abbreviations() {
+        for word in [
+            "января",
+            "февраль",
+            "марта",
+            "апреля",
+            "мая",
+            "июня",
+            "июля",
+            "августа",
+            "сентября",
+            "октября",
+            "ноября",
+            "декабря",
+            "сент.",
+            "дек.",
+            "февраль",
+        ] {
+            assert!(is_month_name(word), "{word}");
+        }
+        assert!(!is_month_name("слово"));
+        assert!(!is_month_name("planet"));
     }
 }

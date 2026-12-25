@@ -122,7 +122,7 @@ const App = {
   selected: null,
   selectedJob: null,
   es: null,
-  options: { languages: ["English","Italian","Spanish","French","German"], providers: [], audio_providers: [], ffmpeg_available: false },
+  options: { languages: ["English","Russian","Italian","Spanish","French","German"], providers: [], audio_providers: [], ffmpeg_available: false },
   providerKeys: {},
   providerModels: {},
   providerModelsReq: 0,
@@ -183,7 +183,7 @@ function freshWizard() {
   const model = (opt && Array.isArray(opt.models) && opt.models.length)
     ? (opt.models.includes(rec.model) ? rec.model : (opt.default_model || opt.models[0]))
     : rec.model;
-  return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Italian", quality:rec.id,
+  return { step:0, file:null, fileName:"", fileSize:0, from:"", to:"Russian", quality:rec.id,
     provider:rec.provider, model, profile:rec.profile, reasoning:"auto",
     bilingualMode:"replace", bilingualStyle:"minimal", bilingualSeparator:" / ",
     pdfConvert:freshPdfConvertState(), scheduledLaunch:null,
@@ -864,7 +864,7 @@ function renderWizBody() {
         : `<div>Drop an <b>EPUB</b> or <b>PDF</b> file here, or click to browse.</div><div class="fmeta">PDFs are automatically converted and reflowed into clean EPUBs. Your book stays on this machine except for text sent to your chosen provider.</div>`}
     </button><input type="file" id="fileinput" accept=".epub,.pdf" hidden onchange="bfPickFile(this)">${buildWizardPdfStatusHtml(w)}`;
   } else if (w.step === 1) {
-    const chips = ["Italian","Spanish","French","German","Japanese","Korean","Portuguese","Chinese (Simplified)"];
+    const chips = ["Russian","English","Spanish","French","German","Italian","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">
         <div class="col"><label class="field-label" for="w_from">Translate from</label>
           <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}" oninput="App.wizard.from=this.value.trim();syncWizardSummary()"></div>
@@ -1697,8 +1697,8 @@ function buildWizardBookBibleHtml(w) {
       const st = b.style || {};
       tabBody = `<div class="bible-style-grid">
         <label class="bible-field"><span>Narration &amp; prose</span><input class="inp" value="${esc(st.narration || "")}" oninput="bfBibleStyleEdit('narration',this.value)" placeholder="e.g. Literary non-fiction"></label>
-        <label class="bible-field"><span>Narrative tense</span><input class="inp" value="${esc(st.narration_tense || "")}" oninput="bfBibleStyleEdit('narration_tense',this.value)" placeholder="e.g. passato prossimo"></label>
-        <label class="bible-field"><span>Dialogue &amp; quotes</span><input class="inp" value="${esc(st.dialogue_default || "")}" oninput="bfBibleStyleEdit('dialogue_default',this.value)" placeholder="e.g. Italian guillemets «...»"></label>
+        <label class="bible-field"><span>Narrative tense</span><input class="inp" value="${esc(st.narration_tense || "")}" oninput="bfBibleStyleEdit('narration_tense',this.value)" placeholder="e.g. прошедшее время (СВ/НСВ)"></label>
+        <label class="bible-field"><span>Dialogue &amp; quotes</span><input class="inp" value="${esc(st.dialogue_default || "")}" oninput="bfBibleStyleEdit('dialogue_default',this.value)" placeholder="e.g. «…» / „…“"></label>
         <label class="bible-field"><span>Loanword policy</span><input class="inp" value="${esc(st.loanword_policy || "")}" oninput="bfBibleStyleEdit('loanword_policy',this.value)" placeholder="e.g. Keep journal titles in italics"></label>
         <label class="bible-field"><span>Do not translate (comma-separated)</span><input class="inp" value="${esc((st.do_not_translate || []).join(", "))}" oninput="bfBibleStyleListEdit('do_not_translate',this.value)" placeholder="e.g. Iskra, Rabocheye Dyelo"></label>
         <label class="bible-field"><span>Typography / punctuation (comma-separated)</span><input class="inp" value="${esc((st.preserve_punctuation || []).join(", "))}" oninput="bfBibleStyleListEdit('preserve_punctuation',this.value)" placeholder="e.g. « », ’"></label>
@@ -1799,7 +1799,7 @@ async function bfGenerateBookBible() {
   renderReviewStep($("#wizbody"));
   const fd = new FormData();
   fd.append("file", w.file);
-  fd.append("target", w.to || "Italian");
+  fd.append("target", w.to || "Russian");
   if (w.from) fd.append("source", w.from);
   fd.append("provider", w.provider || "mock");
   if (w.model) fd.append("model", w.model);
@@ -1868,7 +1868,7 @@ async function bfApproveBookBible() {
         book_id: b.data.book_id,
         scope_kind: b.scope || "book",
         source_language: w.from || b.data.source_language || "auto",
-        target_language: w.to || b.data.target_language || "Italian",
+        target_language: w.to || b.data.target_language || "Russian",
         summary: b.data.proposal ? b.data.proposal.summary : null,
         entities,
         glossary_terms,
@@ -4576,7 +4576,7 @@ const GL_CATEGORIES = ["person","place","object","invented","style","phrase","ot
 function renderGlossary(stage) {
   if (!App.glossary) {
     const langs = App.options.languages || [];
-    const to = langs.includes("Italian") ? "Italian" : (langs.find(l => l !== "English") || "Italian");
+    const to = langs.includes("Russian") ? "Russian" : (langs.find(l => l !== "English") || "Russian");
     App.glossary = { from: "English", to, terms: [] };
   }
   const g = App.glossary;
@@ -4634,7 +4634,7 @@ function drawGlossaryTable() {
 function bfGlossaryReload() {
   const f = $("#gl_from"), t = $("#gl_to");
   if (f) App.glossary.from = f.value.trim() || "English";
-  if (t) App.glossary.to = t.value.trim() || "Italian";
+  if (t) App.glossary.to = t.value.trim() || "Russian";
   loadGlossary();
 }
 async function bfGlossaryAdd() {
@@ -4661,13 +4661,13 @@ async function bfGlossaryRemove(id) {
 const STYLE_SCOPE_KINDS = [["global","Global"],["series","Series"],["book","Book"]];
 const GL_GENDERS = ["", "m", "f", "n"];
 function freshStyleEditor(language) {
-  return { targetLanguage: language || "Italian", scope: "global", scopeId: "", content: "", editing: null };
+  return { targetLanguage: language || "Russian", scope: "global", scopeId: "", content: "", editing: null };
 }
 function styleContentTemplate(editor) {
   const lines = [
     "[meta]",
     "schema_version = 1",
-    `target_language = "${editor.targetLanguage || "Italian"}"`,
+    `target_language = "${editor.targetLanguage || "Russian"}"`,
     "",
     "[meta.scope]",
     `kind = "${editor.scope || "global"}"`,
@@ -4684,7 +4684,7 @@ function bfStyleInsertTemplate() {
 }
 function renderStyles(stage) {
   if (!App.styles) App.styles = { editor: null, items: [] };
-  if (!App.styles.editor) App.styles.editor = freshStyleEditor(App.options.languages?.includes("Italian") ? "Italian" : undefined);
+  if (!App.styles.editor) App.styles.editor = freshStyleEditor(App.options.languages?.includes("Russian") ? "Russian" : undefined);
   const ed = App.styles.editor;
   stage.innerHTML = `<div class="wrap">
     <div class="pagehead"><div><h1>Style sheets</h1><p>Per-language register, voice, and do-not rules folded into every translation run for that language.</p></div></div>
@@ -4694,13 +4694,13 @@ function renderStyles(stage) {
         <button type="button" class="btn btn-ghost btn-sm" onclick="bfStyleInsertTemplate()">Insert starter TOML template</button>
       </div>
       <div class="kb-form-grid" style="margin-bottom:12px">
-        <div><label class="field-label" for="st_target">Target language</label><input class="inp" id="st_target" list="langopts" placeholder="e.g. Italian" value="${esc(ed.targetLanguage)}"></div>
+        <div><label class="field-label" for="st_target">Target language</label><input class="inp" id="st_target" list="langopts" placeholder="e.g. Russian" value="${esc(ed.targetLanguage)}"></div>
         <div><label class="field-label" for="st_scope">Scope</label><select class="inp" id="st_scope" onchange="bfStylePickScope(this.value)" ${ed.editing ? "disabled" : ""}>${STYLE_SCOPE_KINDS.map(([k, l]) => `<option value="${k}" ${ed.scope === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
         ${ed.scope !== "global" ? `<div><label class="field-label" for="st_scope_id">${ed.scope === "book" ? "Book ID" : "Series ID"}</label><input class="inp" id="st_scope_id" placeholder="Required scope identifier" value="${esc(ed.scopeId)}" ${ed.editing ? "disabled" : ""}></div>` : ""}
       </div>
       <div>
         <label class="field-label" for="st_content">Style TOML</label>
-        <textarea class="inp toml-editor" id="st_content" rows="8" spellcheck="false" placeholder="[meta]&#10;schema_version = 1&#10;target_language = &quot;Italian&quot;">${esc(ed.content)}</textarea>
+        <textarea class="inp toml-editor" id="st_content" rows="8" spellcheck="false" placeholder="[meta]&#10;schema_version = 1&#10;target_language = &quot;Russian&quot;">${esc(ed.content)}</textarea>
       </div>
       <div class="kb-form-foot">
         <span class="gl-status" id="st_status" style="margin:0"></span>
@@ -4829,7 +4829,7 @@ function freshEntityEditor() {
     editing: null, scope: "global", scopeId: "",
     source: "", target: "", gender: "", role: "", notes: "",
     sourceLang: langs.includes("English") ? "English" : "",
-    targetLang: langs.includes("Italian") ? "Italian" : "",
+    targetLang: langs.includes("Russian") ? "Russian" : "",
   };
 }
 function syncEntityEditor() {

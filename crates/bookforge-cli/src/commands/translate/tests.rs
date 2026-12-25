@@ -1421,6 +1421,7 @@ fn translate_args_with_preset(
         gemini_key_pool: false,
         gemini_proxy: None,
         ru_full: false,
+        decision_judge: true,
     }
 }
 

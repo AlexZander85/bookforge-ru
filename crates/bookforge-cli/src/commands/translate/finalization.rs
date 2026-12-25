@@ -344,7 +344,7 @@ pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
         ru_syntax_model: None,
         do_semantic: true,
         do_patch: true,
-        do_decision: run_config.provider != "mock",
+        do_decision: run_config.provider != "mock" && cli_args.decision_judge,
         gemini_proxy: cli_args.gemini_proxy.as_deref(),
         min_confidence: 0.65,
         min_risk: 0.55,

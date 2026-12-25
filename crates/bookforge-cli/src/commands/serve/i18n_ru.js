@@ -260,6 +260,30 @@
   const origAttrMap = new WeakMap();
   let observer = null;
   let applying = false;
+  let pendingNodes = [];
+  let rafPending = false;
+
+  function flushPendingNodes() {
+    rafPending = false;
+    const nodes = pendingNodes;
+    pendingNodes = [];
+    if (applying || !nodes.length) return;
+    const curLang = getLang();
+    if (curLang !== "ru") return;
+    applying = true;
+    try {
+      for (let i = 0; i < nodes.length; i++) walkAndApply(nodes[i], curLang);
+    } finally {
+      applying = false;
+    }
+  }
+
+  function scheduleFlush() {
+    if (rafPending) return;
+    rafPending = true;
+    const raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 16); };
+    raf(flushPendingNodes);
+  }
 
   function getLang() {
     try {
@@ -425,21 +449,18 @@
     if (observer) observer.disconnect();
     observer = new MutationObserver(function (mutations) {
       if (applying) return;
-      const curLang = getLang();
-      if (curLang !== "ru") return;
-      applying = true;
-      try {
-        for (let i = 0; i < mutations.length; i++) {
-          const m = mutations[i];
-          if (m.type === "childList") {
-            m.addedNodes.forEach(function (n) { walkAndApply(n, curLang); });
-          } else if (m.type === "characterData") {
-            processTextNode(m.target, curLang);
-          }
+      if (getLang() !== "ru") return;
+      let queued = false;
+      for (let i = 0; i < mutations.length; i++) {
+        const m = mutations[i];
+        if (m.type === "childList") {
+          m.addedNodes.forEach(function (n) { pendingNodes.push(n); queued = true; });
+        } else if (m.type === "characterData") {
+          pendingNodes.push(m.target);
+          queued = true;
         }
-      } finally {
-        applying = false;
       }
+      if (queued) scheduleFlush();
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   }

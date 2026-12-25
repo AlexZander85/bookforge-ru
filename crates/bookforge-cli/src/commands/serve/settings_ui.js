@@ -126,8 +126,13 @@
     const proxyInput = el("input", {
       type: "text",
       autocomplete: "off",
-      value: data.gemini_proxy || "",
-      placeholder: "http://127.0.0.1:<PORT>",
+      value: "",
+      placeholder: data.gemini_proxy
+        ? T(
+            `Сохранён: ${data.gemini_proxy} (введите новый, чтобы заменить)`,
+            `Saved: ${data.gemini_proxy} (type a new one to replace)`
+          )
+        : "http://127.0.0.1:<PORT>",
     });
     const providerSel = el(
       "select",
@@ -330,6 +335,16 @@
   } else {
     mountButton();
   }
-  const obs = new MutationObserver(mountButton);
+  let mountRafPending = false;
+  const scheduleMountButton = () => {
+    if (mountRafPending || document.getElementById("bf-settings-btn")) return;
+    mountRafPending = true;
+    const raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 16); };
+    raf(() => {
+      mountRafPending = false;
+      mountButton();
+    });
+  };
+  const obs = new MutationObserver(scheduleMountButton);
   obs.observe(document.documentElement, { childList: true, subtree: true });
 })();

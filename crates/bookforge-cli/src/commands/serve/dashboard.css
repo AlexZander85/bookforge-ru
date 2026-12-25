@@ -96,7 +96,7 @@ a{color:var(--accent)}
 .tab-pill{font:600 10.5px/1 var(--mono);padding:3px 6px;border-radius:10px;background:var(--chip);color:var(--muted)}
 .tab-pill.warn{background:var(--warnbg);color:var(--warn)}
 
-.sidebar-foot{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:flex;align-items:center;gap:8px;justify-content:space-between}
+.sidebar-foot{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:space-between}
 .themetoggle{display:flex;background:var(--chip);border:1px solid var(--line);border-radius:20px;padding:2px;gap:2px;cursor:pointer;user-select:none}
 .themetoggle span{font:600 11px/1 var(--sans);padding:5px 9px;border-radius:16px;color:var(--faint);white-space:nowrap}
 .themetoggle span.on{background:var(--card);color:var(--ink);box-shadow:var(--shadow-sm)}

@@ -836,21 +836,28 @@ async fn resume_job(
         // replacement must use the CLI's explicit dead-worker escape hatch.
         command.arg("--force");
     }
-    // The child gets the id the store returned, last and after `--`: the
-    // allowlist admits a leading `-`, and an id must never be read as an
-    // option of the child command.
-    command.arg("--").arg(&action.job_id);
+    configure_dashboard_child_environment(&mut command, api_key_env.as_deref().zip(key.as_deref()));
+    settings::apply_saved_env_to_child(
+        &mut command,
+        &state.store_path,
+        api_key_env.as_deref(),
+        key.is_some(),
+        &action.provider,
+    )?;
+    // The scrubber above clears the child's environment, so the claim identity
+    // is declared AFTER it: the child must adopt - not re-acquire - our claim.
+    for (name, value) in launch_claim.handoff_to_child_env() {
+        command.env(name, value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.as_std_mut().creation_flags(0x0800_0000);
     }
-    configure_dashboard_child_environment(&mut command, api_key_env.as_deref().zip(key.as_deref()));
-    // The scrubber above clears the child's environment, so the claim identity
-    // is declared AFTER it: the child must adopt — not re-acquire — our claim.
-    for (name, value) in launch_claim.handoff_to_child_env() {
-        command.env(name, value);
-    }
+    // Added after `--gemini-key-pool`-capable saved-env args: the child gets
+    // the id the store returned last and after `--`, the allowlist admits a
+    // leading `-`, and an id must never be read as an option of the child.
+    command.arg("--").arg(&action.job_id);
     #[cfg(test)]
     if let Some(launches) = &state.resume_launches {
         launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -864,6 +871,17 @@ async fn resume_job(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("resume environment recorder is unavailable"))?
                 .push(environment);
+        }
+        if let Some(arguments) = &state.resume_child_args {
+            let args = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_os_string())
+                .collect();
+            arguments
+                .lock()
+                .map_err(|_| anyhow::anyhow!("resume argument recorder is unavailable"))?
+                .push(args);
         }
         // The hook path never spawns a real child, so the claim stays
         // persisted: a second concurrent request must see "launching", which

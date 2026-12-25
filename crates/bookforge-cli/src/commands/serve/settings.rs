@@ -6,6 +6,8 @@
 //! masked status metadata (`set`, `len`, `last4`, `source`).
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub(super) const SETTINGS_FILENAME: &str = "ru_settings.json";
 
@@ -13,7 +15,7 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new().route("/api/settings", get(get_settings).post(update_settings))
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct PersistedSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tokenharbor_api_key: Option<String>,
@@ -33,6 +35,20 @@ pub(super) struct PersistedSettings {
 
 fn default_true() -> bool {
     true
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            tokenharbor_api_key: None,
+            gemini_api_keys: Vec::new(),
+            gemini_proxy: None,
+            default_provider: None,
+            default_model: None,
+            default_ru_full: false,
+            default_decision_judge: default_true(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -89,33 +105,233 @@ pub(super) fn settings_path_for(store_path: &Path) -> PathBuf {
         .join(SETTINGS_FILENAME)
 }
 
-pub(super) fn load_persisted_settings(store_path: &Path) -> PersistedSettings {
+pub(super) fn load_persisted_settings(store_path: &Path) -> Result<PersistedSettings> {
     let path = settings_path_for(store_path);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return PersistedSettings::default();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedSettings::default());
+        }
+        Err(error) => return Err(error).context("reading saved settings file"),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes).context("parsing saved settings file as JSON")
 }
 
-fn save_persisted_settings(store_path: &Path, settings: &PersistedSettings) -> Result<()> {
+fn settings_lock_path(store_path: &Path) -> PathBuf {
+    let mut name = settings_path_for(store_path).into_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Kernel-backed advisory lock held across a settings read-modify-write so
+/// concurrent `POST /api/settings` requests cannot lose each other's keys.
+pub(super) fn lock_settings_for_write(
+    store_path: &Path,
+) -> Result<crate::control::ProcessFileLock> {
+    let lock_path = settings_lock_path(store_path);
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_dir_all(parent).context("creating settings lock directory")?;
+    }
+    crate::control::ProcessFileLock::acquire(&lock_path, Duration::from_secs(10))
+        .context("locking settings file")
+}
+
+pub(super) fn save_persisted_settings_locked(
+    store_path: &Path,
+    settings: &PersistedSettings,
+) -> Result<()> {
     let path = settings_path_for(store_path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        create_private_dir_all(parent)
-            .with_context(|| format!("creating private settings dir {}", parent.display()))?;
+        create_private_dir_all(parent).context("creating private settings directory")?;
     }
     let bytes = serde_json::to_vec_pretty(settings)?;
-    write_private_file(&path, &bytes)
-        .with_context(|| format!("writing private settings file {}", path.display()))?;
+    write_settings_atomically(&path, &bytes).context("writing private settings file")
+}
+
+#[cfg(test)]
+fn save_persisted_settings(store_path: &Path, settings: &PersistedSettings) -> Result<()> {
+    let _lock = lock_settings_for_write(store_path)?;
+    save_persisted_settings_locked(store_path, settings)
+}
+
+static SETTINGS_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_settings_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let (staged, mut file) = create_staged_settings_file(path)?;
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error).context("writing temporary settings file");
+    }
+    let publish_result = publish_settings(&staged, path);
+    if publish_result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    } else {
+        sync_settings_parent(path);
+    }
+    publish_result
+}
+
+fn create_staged_settings_file(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(SETTINGS_FILENAME);
+    for _ in 0..64 {
+        let seq = SETTINGS_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+        match create_private_new_file(&candidate) {
+            Ok(file) => {
+                if let Err(error) = apply_owner_only_dacl(&candidate) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error).context("securing temporary settings file");
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("creating temporary settings file"),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "could not allocate a temporary settings file"
+    ))
+}
+
+fn create_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+#[cfg(unix)]
+fn apply_owner_only_dacl(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(windows)]
+fn apply_owner_only_dacl(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
+    };
+
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)\0".encode_utf16().collect();
+    let mut descriptor = std::ptr::null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let applied = unsafe {
+        SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    };
+    let result = if applied != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    };
+    unsafe {
+        LocalFree(descriptor as _);
+    }
+    result
+}
+
+#[cfg(not(any(unix, windows)))]
+fn apply_owner_only_dacl(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn publish_settings(staged: &Path, path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let from: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let replaced = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        return Err(std::io::Error::last_os_error()).context("replacing settings file");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_settings(staged: &Path, path: &Path) -> Result<()> {
+    std::fs::rename(staged, path).context("replacing settings file")
+}
+
+fn sync_settings_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Populate `state.keys` from persisted settings at startup / after save so
 /// `/api/providers` and `resolve_dashboard_provider_key()` pick up saved keys
 /// across server restarts.
 pub(super) fn hydrate_state_keys(state: &AppState) {
-    let saved = load_persisted_settings(&state.store_path);
+    let saved = match load_persisted_settings(&state.store_path) {
+        Ok(saved) => saved,
+        Err(error) => {
+            tracing::warn!(
+                surface = "serve",
+                "ignoring unreadable saved settings: {error:#}"
+            );
+            return;
+        }
+    };
     let Ok(mut keys) = lock_keys(state) else {
         return;
     };
@@ -147,8 +363,9 @@ pub(super) fn apply_saved_env_to_child(
     primary_env: Option<&str>,
     explicit_key_present: bool,
     provider: &str,
-) {
-    let saved = load_persisted_settings(store_path);
+) -> Result<()> {
+    let saved = load_persisted_settings(store_path)
+        .context("loading saved settings for child environment")?;
     if let Some(th) = saved
         .tokenharbor_api_key
         .as_deref()
@@ -191,6 +408,25 @@ pub(super) fn apply_saved_env_to_child(
     if provider == "gemini" && saved.gemini_api_keys.len() > 1 {
         command.arg("--gemini-key-pool");
     }
+    Ok(())
+}
+
+/// Hide `user:pass@` credentials in a proxy URL before returning it to the UI.
+fn mask_proxy_credentials(proxy: &str) -> String {
+    let Some(scheme_end) = proxy.find("://") else {
+        let authority_end = proxy.find('/').unwrap_or(proxy.len());
+        return match proxy[..authority_end].rfind('@') {
+            Some(at) => format!("***@{}", &proxy[at + 1..]),
+            None => proxy.to_string(),
+        };
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &proxy[authority_start..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{}***@{}", &proxy[..authority_start], &rest[at + 1..]),
+        None => proxy.to_string(),
+    }
 }
 
 fn mask_last4(secret: &str) -> String {
@@ -213,9 +449,9 @@ fn parse_gemini_keys_input(raw: &str) -> Vec<String> {
     out
 }
 
-fn build_response(store_path: &Path) -> SettingsResponse {
-    let saved = load_persisted_settings(store_path);
-    let path_str = settings_path_for(store_path).display().to_string();
+fn build_response(store_path: &Path) -> Result<SettingsResponse> {
+    let saved = load_persisted_settings(store_path)?;
+    let path_str = SETTINGS_FILENAME.to_string();
 
     let tokenharbor = if let Some(val) = saved
         .tokenharbor_api_key
@@ -272,16 +508,16 @@ fn build_response(store_path: &Path) -> SettingsResponse {
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        (Some(p.to_string()), "file")
+        (Some(mask_proxy_credentials(p)), "file")
     } else if let Ok(env_p) = std::env::var("BOOKFORGE_GEMINI_PROXY")
         && !env_p.trim().is_empty()
     {
-        (Some(env_p.trim().to_string()), "env")
+        (Some(mask_proxy_credentials(env_p.trim())), "env")
     } else {
         (None, "none")
     };
 
-    SettingsResponse {
+    Ok(SettingsResponse {
         storage_path: path_str,
         tokenharbor,
         gemini_pool: GeminiPoolStatus {
@@ -296,15 +532,28 @@ fn build_response(store_path: &Path) -> SettingsResponse {
         default_model: saved.default_model,
         default_ru_full: saved.default_ru_full,
         default_decision_judge: saved.default_decision_judge,
+    })
+}
+
+async fn get_settings(State(state): State<AppState>) -> Response {
+    let store_path = state.store_path.clone();
+    match tokio::task::spawn_blocking(move || build_response(&store_path)).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(error)) => settings_load_failed(&error),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("settings worker failed: {error}") })),
+        )
+            .into_response(),
     }
 }
 
-async fn get_settings(State(state): State<AppState>) -> Json<SettingsResponse> {
-    let store_path = state.store_path.clone();
-    let resp = tokio::task::spawn_blocking(move || build_response(&store_path))
-        .await
-        .unwrap_or_else(|_| build_response(&state.store_path));
-    Json(resp)
+fn settings_load_failed(error: &anyhow::Error) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": format!("failed to load settings: {error}") })),
+    )
+        .into_response()
 }
 
 async fn update_settings(
@@ -317,7 +566,8 @@ async fn update_settings(
     }
     let store_path = state.store_path.clone();
     let save_res = tokio::task::spawn_blocking(move || -> Result<SettingsResponse> {
-        let mut saved = load_persisted_settings(&store_path);
+        let _lock = lock_settings_for_write(&store_path)?;
+        let mut saved = load_persisted_settings(&store_path)?;
 
         if req.clear_tokenharbor_key {
             saved.tokenharbor_api_key = None;
@@ -361,8 +611,8 @@ async fn update_settings(
             saved.default_decision_judge = v;
         }
 
-        save_persisted_settings(&store_path, &saved)?;
-        Ok(build_response(&store_path))
+        save_persisted_settings_locked(&store_path, &saved)?;
+        build_response(&store_path)
     })
     .await;
 
@@ -414,7 +664,7 @@ mod tests {
             default_decision_judge: true,
         };
         save_persisted_settings(&store_path, &saved).expect("save settings");
-        let resp = build_response(&store_path);
+        let resp = build_response(&store_path).expect("build response");
         let json = serde_json::to_string(&resp).expect("serialize");
         assert!(!json.contains(raw_th), "raw Token Harbor key leaked!");
         assert!(
@@ -426,6 +676,141 @@ mod tests {
         assert_eq!(resp.tokenharbor.source, "file");
         assert_eq!(resp.gemini_pool.file_count, 2);
         assert_eq!(resp.gemini_pool.last4s, vec!["1111", "2222"]);
+        assert_eq!(resp.storage_path, SETTINGS_FILENAME);
+        assert!(!json.contains(&dir.path().display().to_string()));
+    }
+
+    #[test]
+    fn response_masks_proxy_credentials_and_hides_absolute_storage_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_path = dir.path().join("jobs.db");
+        let saved = PersistedSettings {
+            gemini_proxy: Some("http://user:secret@host:8080".to_string()),
+            ..PersistedSettings::default()
+        };
+        save_persisted_settings(&store_path, &saved).expect("save settings");
+        let resp = build_response(&store_path).expect("build response");
+        let json = serde_json::to_string(&resp).expect("serialize");
+        assert!(!json.contains("secret"), "proxy password leaked: {json}");
+        assert!(!json.contains("user:"), "proxy username leaked: {json}");
+        assert_eq!(resp.gemini_proxy.as_deref(), Some("http://***@host:8080"));
+        assert_eq!(resp.storage_path, SETTINGS_FILENAME);
+        assert!(
+            !json.contains(&dir.path().display().to_string()),
+            "absolute storage path leaked: {json}"
+        );
+        assert_eq!(
+            mask_proxy_credentials("socks5://alice:pw@proxy.local:1080/path"),
+            "socks5://***@proxy.local:1080/path"
+        );
+        assert_eq!(
+            mask_proxy_credentials("http://127.0.0.1:1080"),
+            "http://127.0.0.1:1080"
+        );
+    }
+
+    #[test]
+    fn corrupt_saved_settings_return_error_instead_of_silent_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_path = dir.path().join("jobs.db");
+        let path = settings_path_for(&store_path);
+        std::fs::write(&path, b"{ not valid json").expect("write corrupt settings");
+        assert!(load_persisted_settings(&store_path).is_err());
+        assert!(build_response(&store_path).is_err());
+        let mut cmd = tokio::process::Command::new("bookforge");
+        assert!(apply_saved_env_to_child(&mut cmd, &store_path, None, false, "gemini").is_err());
+    }
+
+    #[test]
+    fn atomic_save_leaves_no_temp_file_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_path = dir.path().join("jobs.db");
+        let saved = PersistedSettings {
+            gemini_api_keys: vec!["gkey-one".to_string(), "gkey-two".to_string()],
+            ..PersistedSettings::default()
+        };
+        save_persisted_settings(&store_path, &saved).expect("save settings");
+        let loaded = load_persisted_settings(&store_path).expect("load settings");
+        assert_eq!(loaded.gemini_api_keys, vec!["gkey-one", "gkey-two"]);
+        let leftover_temp: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftover_temp.is_empty(),
+            "temp files left behind: {leftover_temp:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_settings_file_has_protected_owner_only_dacl() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_path = dir.path().join("jobs.db");
+        save_persisted_settings(&store_path, &PersistedSettings::default()).expect("save settings");
+        let path = settings_path_for(&store_path);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut dacl = std::ptr::null_mut();
+        let info: OBJECT_SECURITY_INFORMATION = DACL_SECURITY_INFORMATION;
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                info,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, 0, "GetNamedSecurityInfoW failed with {status}");
+        let mut sddl_ptr = std::ptr::null_mut();
+        let mut sddl_len = 0u32;
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                1,
+                info,
+                &mut sddl_ptr,
+                &mut sddl_len,
+            )
+        };
+        assert_ne!(converted, 0, "SDDL conversion failed");
+        let sddl = String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(sddl_ptr, sddl_len as usize)
+        });
+        unsafe {
+            LocalFree(sddl_ptr as _);
+            LocalFree(descriptor as _);
+        }
+        assert!(
+            sddl.starts_with("D:P"),
+            "DACL must be inheritance-protected: {sddl}"
+        );
+        assert!(
+            sddl.contains(";OW)"),
+            "DACL must grant the owner rights: {sddl}"
+        );
+        for broad in [";BU)", ";BA)", ";WD)", ";AU)"] {
+            assert!(
+                !sddl.contains(broad),
+                "broad ACE {broad} unexpectedly present: {sddl}"
+            );
+        }
     }
 
     #[test]
@@ -440,7 +825,8 @@ mod tests {
         };
         save_persisted_settings(&store_path, &saved).expect("save");
         let mut cmd = tokio::process::Command::new("bookforge");
-        apply_saved_env_to_child(&mut cmd, &store_path, None, false, "gemini");
+        apply_saved_env_to_child(&mut cmd, &store_path, None, false, "gemini")
+            .expect("apply saved env");
         let std_cmd = cmd.as_std();
         let envs: HashMap<String, String> = std_cmd
             .get_envs()
