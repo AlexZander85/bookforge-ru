@@ -10,12 +10,15 @@ default = []
 # Optional BiLSTM dependency parsers (models `ru-syntax.bin` / `en-syntax.bin`
 # loaded at runtime from disk; CC BY-SA 4.0).
 syntax = ["dep:rusyntax", "dep:ensyntax"]
+# Optional embedded pre-cleaned & gzipped master glossary (`models/master_glossary.tsv.gz`).
+embed-glossary = []
 
 [dependencies]
 aho-corasick = "1.1"
 anyseg = { version = "0.7", default-features = false, features = ["ru", "en"] }
 enmorph = "0.1"
 ensyntax = { version = "0.1", optional = true }
+flate2 = "1.1.9"
 regex = "1.11"
 rumorph = "0.8"
 rusyntax = { version = "0.3", optional = true }

@@ -24,7 +24,10 @@ pub use gender::{GenderIssue, check_adjacent_gender_slips, honorific_gender, sla
 pub use ensyntax;
 #[cfg(feature = "syntax")]
 pub use gender::RuSyntaxChecker;
-pub use glossary_master::{MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, select_best_term};
+pub use glossary_master::{
+    MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, embedded_glossary_byte_len,
+    has_embedded_glossary, select_best_term,
+};
 pub use morph_qa::{GlossaryCheckResult, MorphEngine, RhythmStats};
 pub use numbers::missing_numbers;
 pub use prompts_ru::{

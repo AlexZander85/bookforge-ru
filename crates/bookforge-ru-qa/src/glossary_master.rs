@@ -9,12 +9,34 @@
 //!   verified via `rumorph`.
 
 use crate::morph_qa::MorphEngine;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::LazyLock;
+
+#[cfg(feature = "embed-glossary")]
+const EMBEDDED_MASTER_GLOSSARY_GZ: &[u8] =
+    include_bytes!("../../../models/master_glossary.tsv.gz");
+
+pub fn has_embedded_glossary() -> bool {
+    cfg!(feature = "embed-glossary")
+}
+
+pub fn embedded_glossary_byte_len() -> usize {
+    #[cfg(feature = "embed-glossary")]
+    {
+        EMBEDDED_MASTER_GLOSSARY_GZ.len()
+    }
+    #[cfg(not(feature = "embed-glossary"))]
+    {
+        0
+    }
+}
 
 static CYR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[А-Яа-яЁё]").expect("regex"));
 static DATE_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -121,6 +143,73 @@ impl MasterGlossary {
     pub fn iter(&self) -> impl Iterator<Item = &MasterGlossaryEntry> {
         self.entries.values()
     }
+
+    /// Write a pre-cleaned glossary as sorted, compact, gzip-compressed TSV
+    /// (`en_term\tru_options\tscore`), keeping all genre tags intact.
+    pub fn write_tsv_gz(&self, out_path: &Path) -> Result<usize, std::io::Error> {
+        let mut rows: Vec<&MasterGlossaryEntry> = self.entries.values().collect();
+        rows.sort_by(|a, b| a.en_term.to_lowercase().cmp(&b.en_term.to_lowercase()));
+        let file = File::create(out_path)?;
+        let mut encoder = GzEncoder::new(file, Compression::best());
+        for row in &rows {
+            let en = row.en_term.replace(['\t', '\r', '\n'], " ");
+            let ru = row.ru_options.replace(['\t', '\r', '\n'], " ");
+            writeln!(encoder, "{en}\t{ru}\t{:.3}", row.score)?;
+        }
+        encoder.finish()?;
+        Ok(rows.len())
+    }
+
+    /// Load a pre-cleaned gzip-compressed TSV produced by [`Self::write_tsv_gz`].
+    pub fn load_tsv_gz_bytes(
+        bytes: &[u8],
+        min_score: f64,
+        genre_tag: &str,
+        morph: Option<&MorphEngine>,
+    ) -> Result<Self, std::io::Error> {
+        let reader = BufReader::new(GzDecoder::new(bytes));
+        let mut entries = HashMap::new();
+        let mut stats = MasterGlossaryStats::default();
+        for line_res in reader.lines() {
+            let line = line_res?;
+            if line.is_empty() {
+                continue;
+            }
+            stats.total_rows += 1;
+            let mut parts = line.splitn(3, '\t');
+            let (Some(en), Some(ru_opts), Some(score_str)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let score = score_str.trim().parse::<f64>().unwrap_or(0.0);
+            if score < min_score {
+                continue;
+            }
+            if let Some(m) = morph {
+                let best = select_best_term(ru_opts, genre_tag);
+                if !best.is_empty() && !m.ru_phrase_has_valid_agreement(&best) {
+                    stats.dropped_bad_agreement += 1;
+                    continue;
+                }
+            }
+            entries.insert(
+                en.to_lowercase(),
+                MasterGlossaryEntry {
+                    en_term: en.to_string(),
+                    ru_options: ru_opts.to_string(),
+                    score,
+                },
+            );
+            stats.kept_rows += 1;
+        }
+        Ok(Self { entries, stats })
+    }
+
+    #[cfg(feature = "embed-glossary")]
+    pub fn load_embedded(min_score: f64, genre_tag: &str) -> Result<Self, std::io::Error> {
+        Self::load_tsv_gz_bytes(EMBEDDED_MASTER_GLOSSARY_GZ, min_score, genre_tag, None)
+    }
 }
 
 /// Port of `GlossaryManager._select_best_term` (`glossary_manager.py`).
@@ -183,4 +272,46 @@ fn parse_csv_row3(line: &str) -> Option<(String, String, String)> {
         return None;
     }
     Some((fields[0].clone(), fields[1].clone(), fields[2].clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsv_gz_roundtrip_preserves_genre_tags_and_filters_by_score() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            "airlock".to_string(),
+            MasterGlossaryEntry {
+                en_term: "airlock".to_string(),
+                ru_options: "шлюзовая камера::sci || шлюз::lit || тамбур::gen".to_string(),
+                score: 0.92,
+            },
+        );
+        entries.insert(
+            "weak".to_string(),
+            MasterGlossaryEntry {
+                en_term: "weak".to_string(),
+                ru_options: "слабый::gen".to_string(),
+                score: 0.72,
+            },
+        );
+        let original = MasterGlossary {
+            entries,
+            stats: MasterGlossaryStats::default(),
+        };
+        let tmp = std::env::temp_dir().join("bookforge_glossary_roundtrip_test.tsv.gz");
+        let written = original.write_tsv_gz(&tmp).expect("write tsv gz");
+        assert_eq!(written, 2);
+        let bytes = std::fs::read(&tmp).expect("read tsv gz");
+        let _ = std::fs::remove_file(&tmp);
+
+        let loaded = MasterGlossary::load_tsv_gz_bytes(&bytes, 0.85, "lit", None)
+            .expect("load tsv gz");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.lookup("airlock", "lit").as_deref(), Some("шлюз"));
+        assert_eq!(loaded.lookup("airlock", "sci").as_deref(), Some("шлюзовая камера"));
+        assert_eq!(loaded.lookup("weak", "lit"), None);
+    }
 }

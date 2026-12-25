@@ -72,10 +72,10 @@ pub enum RuQaAction {
         #[arg(long, default_value_t = 0.70)]
         min_score: f64,
     },
-    /// Import rumorph-validated terms from ULTIMATE_GLOSSARY.csv into BookForge SQLite glossary.
+    /// Import rumorph-validated terms from ULTIMATE_GLOSSARY.csv (or embedded master_glossary.tsv.gz) into BookForge SQLite glossary.
     ImportMasterGlossary {
         #[arg(long)]
-        csv: PathBuf,
+        csv: Option<PathBuf>,
         #[arg(long)]
         book_id: String,
         #[arg(long)]
@@ -219,7 +219,7 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             min_score,
             limit,
         } => run_import_master_glossary(
-            &csv,
+            csv.as_deref(),
             &book_id,
             source.as_deref(),
             db.as_deref(),
@@ -333,6 +333,16 @@ fn run_keys_status() -> Result<()> {
             None => println!("OCR models (ocrs): MISSING (place text-detection.onnx + text-recognition.onnx in models/)"),
         }
     }
+    if bookforge_ru_qa::has_embedded_glossary() {
+        println!(
+            "Master glossary: <embedded: master_glossary.tsv.gz ({:.2} MB)>",
+            bookforge_ru_qa::embedded_glossary_byte_len() as f64 / (1024.0 * 1024.0)
+        );
+    } else if let Some(p) = resolve_model_path(None, "master_glossary.tsv.gz") {
+        println!("Master glossary: {}", p.display());
+    } else {
+        println!("Master glossary: external (--csv required)");
+    }
     let proxy = resolve_gemini_proxy(None)
         .or_else(|| std::env::var("HTTPS_PROXY").ok().filter(|s| !s.trim().is_empty()));
     println!(
@@ -429,7 +439,7 @@ fn run_index_bible(
 }
 
 fn run_import_master_glossary(
-    csv: &Path,
+    csv: Option<&Path>,
     book_id: &str,
     source_epub: Option<&Path>,
     db: Option<&Path>,
@@ -437,9 +447,28 @@ fn run_import_master_glossary(
     min_score: f64,
     limit: usize,
 ) -> Result<()> {
-    let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
-    let mg = MasterGlossary::load_csv(csv, min_score, tag, Some(&morph))
-        .with_context(|| format!("loading glossary CSV {}", csv.display()))?;
+    let mg = if let Some(csv_path) = csv {
+        let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
+        MasterGlossary::load_csv(csv_path, min_score, tag, Some(&morph))
+            .with_context(|| format!("loading glossary CSV {}", csv_path.display()))?
+    } else if let Some(gz_path) = resolve_model_path(None, "master_glossary.tsv.gz") {
+        let bytes = fs::read(&gz_path)
+            .with_context(|| format!("reading glossary archive {}", gz_path.display()))?;
+        MasterGlossary::load_tsv_gz_bytes(&bytes, min_score, tag, None)
+            .with_context(|| format!("decoding glossary archive {}", gz_path.display()))?
+    } else {
+        #[cfg(feature = "embed-glossary")]
+        {
+            MasterGlossary::load_embedded(min_score, tag)
+                .context("decoding embedded master_glossary.tsv.gz")?
+        }
+        #[cfg(not(feature = "embed-glossary"))]
+        {
+            anyhow::bail!(
+                "no glossary provided: pass --csv <ULTIMATE_GLOSSARY.csv>, place master_glossary.tsv.gz in models/, or rebuild with --features embed-glossary"
+            );
+        }
+    };
 
     let book_text_lower = if let Some(src) = source_epub {
         let book = read_epub(src).with_context(|| format!("reading {}", src.display()))?;
