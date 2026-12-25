@@ -193,6 +193,15 @@ where
     let chunk_size = double_check_config.batch_target_tokens.max(1);
     let chunks = chunk_double_check_items(&items, chunk_size);
 
+    // F07: `consistency_pass` controls the whole-book consistency pre-pass.
+    // When disabled this makes zero consistency requests.
+    let consistency_block = if double_check_config.consistency_pass {
+        run_consistency_pass(&provider, library, &items, config).await?
+    } else {
+        String::new()
+    };
+    let shared_consistency: Arc<String> = Arc::new(consistency_block);
+
     // Audit LLM-9: `DoubleCheckConfig.concurrency` is now honored — chunks
     // run as bounded concurrent tasks instead of one strictly sequential
     // pipeline, which previously made the configured concurrency a no-op.
@@ -205,11 +214,19 @@ where
         let provider = shared_provider.clone();
         let config = shared_config.clone();
         let double_check_config = shared_double_check.clone();
+        let consistency_block = shared_consistency.clone();
         let in_flight = in_flight.clone();
         audit_tasks.spawn(async move {
             let _permit = in_flight.acquire_owned().await.ok();
-            run_audit_chunk_resilient(&*provider, library, &chunk, &config, &double_check_config)
-                .await
+            run_audit_chunk_resilient(
+                &*provider,
+                library,
+                &chunk,
+                &config,
+                &double_check_config,
+                &consistency_block,
+            )
+            .await
         });
     }
     let mut all_issues = deterministic_issues;
@@ -541,12 +558,218 @@ fn audit_omitted_issue() -> DoubleCheckIssue {
     }
 }
 
+fn double_check_mode_rules(mode: bookforge_core::config::DoubleCheckMode) -> &'static str {
+    use bookforge_core::config::DoubleCheckMode;
+    match mode {
+        DoubleCheckMode::Off => "",
+        DoubleCheckMode::Formatting => {
+            "For formatting mode, focus on:\n\
+- missing, duplicated, renamed, malformed, or misplaced markers;\n\
+- broken protected spans;\n\
+- changed URLs, emails, filenames, citations, numbers;\n\
+- suspiciously empty or truncated translation;\n\
+- visible model commentary;\n\
+- text that appears corrupted by JSON/XML escaping."
+        }
+        DoubleCheckMode::Semantic => {
+            "For semantic mode, focus on:\n\
+- omitted source meaning;\n\
+- added meaning;\n\
+- mistranslation;\n\
+- untranslated source-language prose;\n\
+- terminology inconsistency;\n\
+- severe unnaturalness that damages meaning."
+        }
+        DoubleCheckMode::Full => {
+            "For formatting mode, focus on:\n\
+- missing, duplicated, renamed, malformed, or misplaced markers;\n\
+- broken protected spans;\n\
+- changed URLs, emails, filenames, citations, numbers;\n\
+- suspiciously empty or truncated translation;\n\
+- visible model commentary;\n\
+- text that appears corrupted by JSON/XML escaping.\n\n\
+For semantic mode, focus on:\n\
+- omitted source meaning;\n\
+- added meaning;\n\
+- mistranslation;\n\
+- untranslated source-language prose;\n\
+- terminology inconsistency;\n\
+- severe unnaturalness that damages meaning."
+        }
+    }
+}
+
+fn render_double_check_context_blocks(config: &TranslationRunConfig) -> (String, String, String) {
+    let style = config
+        .style
+        .as_ref()
+        .map(|style| style.rendered_block.trim())
+        .filter(|block| !block.is_empty())
+        .map(|block| format!("\nActive style guide:\n{block}\n"))
+        .unwrap_or_default();
+    let entities = config
+        .entities
+        .as_ref()
+        .map(|entities| entities.rendered_block.trim())
+        .filter(|block| !block.is_empty())
+        .map(|block| format!("\nActive named entities:\n{block}\n"))
+        .unwrap_or_default();
+    let mut terms: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for entry in config.glossary.entries_by_segment.values().flatten() {
+        terms
+            .entry(entry.source.clone())
+            .or_insert_with(|| entry.target.clone());
+    }
+    let mut lines = Vec::new();
+    for (source, target) in terms.into_iter().take(150) {
+        if target.trim().is_empty() {
+            lines.push(format!("- {source} => (keep as written)"));
+        } else {
+            lines.push(format!("- {source} => {target}"));
+        }
+    }
+    if let Some(extra) = config
+        .glossary
+        .prompt_extra
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Extra guidance: {extra}"));
+    }
+    let glossary = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\nActive glossary:\n{}\n", lines.join("\n"))
+    };
+    (style, entities, glossary)
+}
+
+#[derive(Deserialize, Default)]
+struct ConsistencyPrepass {
+    #[serde(default)]
+    consistency_rules: Vec<crate::editorial_review::ConsistencyRule>,
+}
+
+fn build_consistency_digest(items: &[DoubleCheckItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        let entry = format!(
+            "[{}:{}]\nEN: {}\nRU: {}\n",
+            item.segment_id, item.block_id, item.source, item.translation
+        );
+        if out.len() + entry.len() > 60_000 {
+            break;
+        }
+        out.push_str(&entry);
+    }
+    out
+}
+
+fn render_consistency_rules(rules: &[crate::editorial_review::ConsistencyRule]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nBook-wide consistency sheet (ENFORCE THESE CANONICAL CONVENTIONS across every block):\n",
+    );
+    for rule in rules {
+        let guidance = if rule.guidance.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", rule.guidance.trim())
+        };
+        out.push_str(&format!(
+            "- {}: {}{}\n",
+            rule.topic.trim(),
+            rule.canonical_form.trim(),
+            guidance
+        ));
+    }
+    out
+}
+
+async fn run_consistency_pass<P>(
+    provider: &P,
+    library: &PromptLibrary,
+    items: &[DoubleCheckItem],
+    config: &TranslationRunConfig,
+) -> Result<String, LlmError>
+where
+    P: LlmProvider,
+{
+    if items.is_empty() {
+        return Ok(String::new());
+    }
+    wait_for_double_check_pause(config, "double-check consistency").await?;
+    let (style_block, entities_block, glossary_block) = render_double_check_context_blocks(config);
+    let review_language = if crate::ru_prompts::is_russian_target(&config.target_language) {
+        "Russian".to_string()
+    } else {
+        bookforge_core::language::prompt_language_name(&config.target_language)
+    };
+    let mut vars = Substitutions::new();
+    vars.string("book_title", "Untitled book")
+        .string(
+            "source_language",
+            config.source_language.as_deref().unwrap_or("auto"),
+        )
+        .string("target_language", &config.target_language)
+        .string("review_language", &review_language)
+        .raw("glossary_block", glossary_block)
+        .raw("style_block", style_block)
+        .raw("entities_block", entities_block)
+        .raw("book_digest", build_consistency_digest(items));
+    let mut rendered = library
+        .editorial_consistency
+        .render(&vars)
+        .map_err(|err| LlmError::InvalidResponse(err.to_string()))?;
+    crate::ru_prompts::inject_ru_system_addendum_for_genre(
+        &mut rendered.system,
+        &config.target_language,
+        config
+            .style
+            .as_ref()
+            .map(|s| s.rendered_block.as_str())
+            .unwrap_or(""),
+        config.style.as_ref().and_then(|s| s.genre),
+    );
+    let (runtime_config_revision, provider_max_attempts) = config.request_runtime_metadata();
+    let response = provider
+        .complete(CompletionRequest {
+            system: rendered.system,
+            user: rendered.user,
+            response_format: ResponseFormat::Json,
+            temperature: 0.1,
+            max_output_tokens: None,
+            metadata: RequestMetadata {
+                prompt_template: Some(library.editorial_consistency.name.clone()),
+                prompt_version: Some(library.editorial_consistency.version.clone()),
+                provider: Some(config.provider.clone()),
+                model: Some(config.model.clone()),
+                runtime_config_revision,
+                provider_max_attempts,
+                phase: Some(crate::AttemptPhase::DoubleCheck),
+                ..RequestMetadata::default()
+            },
+        })
+        .await?;
+    let parsed: ConsistencyPrepass = serde_json::from_str(&response.content).unwrap_or_default();
+    let rules: Vec<_> = parsed
+        .consistency_rules
+        .into_iter()
+        .filter(|rule| !rule.topic.trim().is_empty() && !rule.canonical_form.trim().is_empty())
+        .collect();
+    Ok(render_consistency_rules(&rules))
+}
+
 async fn run_audit_chunk_resilient<P>(
     provider: &P,
     library: &PromptLibrary,
     items: &[DoubleCheckItem],
     config: &TranslationRunConfig,
     double_check_config: &DoubleCheckConfig,
+    consistency_block: &str,
 ) -> Result<Vec<CorrectionItem>, LlmError>
 where
     P: LlmProvider,
@@ -555,7 +778,16 @@ where
     let mut corrections = Vec::new();
 
     while let Some(chunk) = queue.pop_front() {
-        match run_audit_chunk(provider, library, &chunk, config, double_check_config).await {
+        match run_audit_chunk(
+            provider,
+            library,
+            &chunk,
+            config,
+            double_check_config,
+            consistency_block,
+        )
+        .await
+        {
             Ok(mut result) => corrections.append(&mut result),
             Err(error) if is_json_shape_error(&error) && chunk.len() > 1 => {
                 let mid = chunk.len() / 2;
@@ -588,10 +820,12 @@ async fn run_audit_chunk<P>(
     items: &[DoubleCheckItem],
     config: &TranslationRunConfig,
     double_check_config: &DoubleCheckConfig,
+    consistency_block: &str,
 ) -> Result<Vec<CorrectionItem>, LlmError>
 where
     P: LlmProvider,
 {
+    let (style_block, entities_block, glossary_block) = render_double_check_context_blocks(config);
     let mut vars = Substitutions::new();
     vars.string(
         "source_language",
@@ -610,6 +844,14 @@ where
         "double_check_mode",
         double_check_mode_str(double_check_config.mode),
     )
+    .raw(
+        "mode_rules",
+        double_check_mode_rules(double_check_config.mode),
+    )
+    .raw("style_guide_block", style_block)
+    .raw("entity_agreement_block", entities_block)
+    .raw("glossary_block", glossary_block)
+    .raw("consistency_block", consistency_block.to_string())
     .json_compact("items_json", &items);
 
     let mut rendered = library
@@ -760,6 +1002,7 @@ where
         })
         .collect();
 
+    let (style_block, entities_block, glossary_block) = render_double_check_context_blocks(config);
     let mut vars = Substitutions::new();
     vars.string(
         "source_language",
@@ -774,6 +1017,9 @@ where
         "target_language",
         bookforge_core::language::prompt_language_name(&config.target_language),
     )
+    .raw("style_guide_block", style_block)
+    .raw("entity_agreement_block", entities_block)
+    .raw("glossary_block", glossary_block)
     .json_compact("items_json", &item_inputs)
     .json_compact("issues_json", &issue_inputs);
 
@@ -1252,7 +1498,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: false,
@@ -1264,6 +1510,7 @@ mod tests {
             std::slice::from_ref(&item),
             &run_config(),
             &config,
+            "",
         )
         .await
         .unwrap();
@@ -1279,6 +1526,7 @@ mod tests {
             std::slice::from_ref(&item),
             &run_config(),
             &config,
+            "",
         )
         .await
         .unwrap();
@@ -1326,7 +1574,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1364,7 +1612,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: false,
@@ -1402,7 +1650,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1442,7 +1690,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: false,
@@ -1484,7 +1732,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1526,7 +1774,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1568,7 +1816,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1602,7 +1850,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1638,7 +1886,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: false,
@@ -1679,7 +1927,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: false,
@@ -1715,7 +1963,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1818,7 +2066,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency,
             batch_target_tokens: 1,
             auto_correct: false,
@@ -1890,7 +2138,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1933,7 +2181,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             reasoning_mode: None,
-            consistency_pass: true,
+            consistency_pass: false,
             concurrency: 1,
             batch_target_tokens: 8_000,
             auto_correct: true,
@@ -1958,6 +2206,205 @@ mod tests {
         let captured = requests.lock().unwrap();
         assert_eq!(captured.len(), 2);
         for request in captured.iter() {
+            assert!(
+                request
+                    .system
+                    .contains("[RU LITERARY & EDITORIAL CONTRACT]")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn consistency_pass_false_makes_zero_consistency_calls() {
+        let provider = SequenceProvider::new(vec![
+            r#"{"items":[{"id":"seg:b","verdict":"pass","issues":[]}]}"#.to_string(),
+        ]);
+        let requests = provider.requests.clone();
+        let double_check = DoubleCheckConfig {
+            mode: DoubleCheckMode::Formatting,
+            model: None,
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+            reasoning_mode: None,
+            consistency_pass: false,
+            concurrency: 1,
+            batch_target_tokens: 8_000,
+            auto_correct: false,
+            correction_rounds: 1,
+        };
+        run_double_check(
+            provider,
+            &[segment()],
+            &[translation()],
+            &run_config(),
+            &double_check,
+        )
+        .await
+        .expect("double-check should succeed");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured
+                .iter()
+                .all(|request| request.metadata.prompt_template.as_deref()
+                    != Some("editorial_consistency")),
+            "consistency_pass=false must not issue consistency requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn consistency_pass_true_runs_one_prepass_and_feeds_audit() {
+        let provider = SequenceProvider::new(vec![
+            r#"{"consistency_rules":[{"topic":"Name","canonical_form":"Мари","variants_found":[],"guidance":"Keep Мари."}]}"#.to_string(),
+            r#"{"items":[{"id":"seg:b","verdict":"pass","issues":[]}]}"#.to_string(),
+        ]);
+        let requests = provider.requests.clone();
+        let double_check = DoubleCheckConfig {
+            mode: DoubleCheckMode::Semantic,
+            model: None,
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+            reasoning_mode: None,
+            consistency_pass: true,
+            concurrency: 1,
+            batch_target_tokens: 8_000,
+            auto_correct: false,
+            correction_rounds: 1,
+        };
+        run_double_check(
+            provider,
+            &[segment()],
+            &[translation()],
+            &run_config(),
+            &double_check,
+        )
+        .await
+        .expect("double-check should succeed");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0].metadata.prompt_template.as_deref(),
+            Some("editorial_consistency")
+        );
+        assert!(captured[1].system.contains("Book-wide consistency sheet"));
+        assert!(captured[1].system.contains("Мари"));
+    }
+
+    #[tokio::test]
+    async fn formatting_and_semantic_modes_render_distinct_rule_sets() {
+        for (mode, expect_formatting, expect_semantic) in [
+            (DoubleCheckMode::Formatting, true, false),
+            (DoubleCheckMode::Semantic, false, true),
+            (DoubleCheckMode::Full, true, true),
+        ] {
+            let provider = SequenceProvider::new(vec![
+                r#"{"items":[{"id":"seg:b","verdict":"pass","issues":[]}]}"#.to_string(),
+            ]);
+            let requests = provider.requests.clone();
+            let double_check = DoubleCheckConfig {
+                mode,
+                model: None,
+                provider: None,
+                base_url: None,
+                api_key_env: None,
+                reasoning_mode: None,
+                consistency_pass: false,
+                concurrency: 1,
+                batch_target_tokens: 8_000,
+                auto_correct: false,
+                correction_rounds: 1,
+            };
+            run_double_check(
+                provider,
+                &[segment()],
+                &[translation()],
+                &run_config(),
+                &double_check,
+            )
+            .await
+            .expect("double-check should succeed");
+            let captured = requests.lock().unwrap();
+            let system = &captured[0].system;
+            assert_eq!(
+                system.contains("For formatting mode"),
+                expect_formatting,
+                "{mode:?}"
+            );
+            assert_eq!(
+                system.contains("omitted source meaning"),
+                expect_semantic,
+                "{mode:?}"
+            );
+            assert_eq!(
+                system.contains("broken protected spans"),
+                expect_formatting,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn double_check_and_correct_batch_render_style_entities_and_glossary() {
+        use bookforge_core::{GlossaryCategory, GlossaryPromptTerm};
+        let provider = SequenceProvider::new(vec![
+            r#"{"items":[{"id":"seg:b","verdict":"fail","issues":[{"severity":"major","kind":"style","message":"fix","source_excerpt":null,"translation_excerpt":null,"needs_correction":true}]}]}"#.to_string(),
+            r#"{"items":[{"id":"seg:b","corrected_translation":"Вашти сказала да"}]}"#.to_string(),
+        ]);
+        let requests = provider.requests.clone();
+        let double_check = DoubleCheckConfig {
+            mode: DoubleCheckMode::Full,
+            model: None,
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+            reasoning_mode: None,
+            consistency_pass: false,
+            concurrency: 1,
+            batch_target_tokens: 8_000,
+            auto_correct: true,
+            correction_rounds: 1,
+        };
+        let mut config = run_config();
+        config.target_language = "Russian".to_string();
+        config.style = Some(crate::StyleRunConfig {
+            rendered_block: "STYLE-MARKER живой слог".to_string(),
+            fingerprint: "style".to_string(),
+            genre: Some(crate::ru_prompts::BookGenre::Fiction),
+        });
+        config.entities = Some(crate::EntityRunConfig {
+            rendered_block: "ENTITY-MARKER Мари — она (сказала)".to_string(),
+            fingerprint: "entities".to_string(),
+        });
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "seg".to_string(),
+            vec![GlossaryPromptTerm {
+                source: "alien".to_string(),
+                target: "чужой".to_string(),
+                category: GlossaryCategory::Phrase,
+                note: None,
+                term_id: None,
+                case_sensitive: false,
+            }],
+        );
+        config.glossary.entries_by_segment = entries;
+        run_double_check(
+            provider,
+            &[segment()],
+            &[translation()],
+            &config,
+            &double_check,
+        )
+        .await
+        .expect("double-check should succeed");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for request in captured.iter() {
+            assert!(request.system.contains("STYLE-MARKER"));
+            assert!(request.system.contains("ENTITY-MARKER"));
+            assert!(request.system.contains("alien => чужой"));
             assert!(
                 request
                     .system

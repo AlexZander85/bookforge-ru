@@ -311,10 +311,12 @@ pub struct TranslateArgs {
     #[arg(long, default_value_t = false)]
     pub gemini_key_pool: bool,
 
-    /// Russian full editorial preset: automatically enables `--auto-bible`,
-    /// `--qa all`, `--double-check full`, `--auto-correct`, `--validate-output`,
-    /// and runs `bookforge ru-qa review-job --semantic-judge --patch-judge`
-    /// after translation completes.
+    /// Russian full editorial preset (requires `--target ru`): enables
+    /// `--auto-bible`, `--validate-output`, and runs one coherent editorial
+    /// pipeline before EPUB publication: pure-Rust RU QA -> screener
+    /// (`gemini-decision-2` or `semantic_judge` fallback) -> surgical
+    /// `patch_judge` -> EPUB. It does not enable the duplicate `--qa all` pass
+    /// or blind `--auto-correct` rewrites.
     #[arg(long, default_value_t = false)]
     pub ru_full: bool,
 }

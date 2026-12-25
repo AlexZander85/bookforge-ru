@@ -6,14 +6,21 @@ pub(super) fn apply_ru_full_preset(args: &mut TranslateArgs) {
         return;
     }
     args.auto_bible = true;
-    if args.qa == QaMode::Off {
-        args.qa = QaMode::All;
-    }
-    if args.double_check == DoubleCheckMode::Off {
-        args.double_check = DoubleCheckMode::Full;
-    }
-    args.auto_correct = true;
     args.validate_output = true;
+    // D1/F04: RU full runs one coherent pipeline (Book Bible -> Draft ->
+    // Pure-Rust QA -> Screener -> surgical patch_judge -> EPUB). Do not enable
+    // the duplicate LLM `--qa all` pass or the blind `correct_batch` rewrite;
+    // explicit user overrides for --qa/--double-check/--auto-correct are kept.
+}
+
+pub(super) fn validate_ru_full_target(args: &TranslateArgs) -> Result<()> {
+    if args.ru_full && !bookforge_llm::is_russian_target(&args.language.target) {
+        anyhow::bail!(
+            "--ru-full requires a Russian target (--target ru); got '{}'. RU QA and patch_judge checks are Russian-only",
+            args.language.target
+        );
+    }
+    Ok(())
 }
 
 pub async fn run(
@@ -21,6 +28,7 @@ pub async fn run(
     cancel_token: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     apply_ru_full_preset(&mut args);
+    validate_ru_full_target(&args)?;
     // Apply provider preset if specified (before explicit CLI overrides)
     let effective_provider = apply_provider_preset(&args.provider, args.provider_preset);
     let (settings, plan_application) = resolve_settings_and_plan(&args, &effective_provider)?;
@@ -202,7 +210,8 @@ pub(super) async fn run_mock_translation_with_store(
         .model
         .clone()
         .unwrap_or_else(|| bookforge_core::providers::MOCK_DEFAULT_MODEL.to_string());
-    let provider = MockProvider::new(mock_mode(&model), &config.target_language);
+    let provider = MockProvider::new(mock_mode(&model), &config.target_language)
+        .with_cancel(cancel_token.clone());
     run_translation_with_store(
         input,
         config,
@@ -820,40 +829,6 @@ where
         return Ok(());
     }
 
-    if cli_args.ru_full {
-        if human_stdout_enabled(cli_args.ui) {
-            println!(
-                "Running post-translation RU QA review-job (rusyntax + semantic_judge + patch_judge)..."
-            );
-        }
-        let review_provider = if config.provider == "mock" {
-            None
-        } else {
-            Some(config.provider.as_str())
-        };
-        if let Err(err) = crate::commands::ru_qa::run_review_job(
-            &job.id,
-            None,
-            None,
-            None,
-            config.provider != "mock",
-            config.provider != "mock",
-            config.provider != "mock",
-            None,
-            review_provider,
-            config.model.as_deref(),
-            cli_args.gemini_key_pool,
-            0.65,
-        )
-        .await
-        {
-            eprintln!(
-                "warn: automatic ru-qa review-job failed for job {}: {err}",
-                job.id
-            );
-        }
-    }
-
     Ok(())
 }
 
@@ -873,9 +848,9 @@ mod ru_full_tests {
             Wrapper::parse_from(["test", "book.epub", "--target", "ru", "--ru-full"]).args;
         apply_ru_full_preset(&mut parsed);
         assert!(parsed.auto_bible);
-        assert_eq!(parsed.qa, QaMode::All);
-        assert_eq!(parsed.double_check, DoubleCheckMode::Full);
-        assert!(parsed.auto_correct);
+        assert_eq!(parsed.qa, QaMode::Off);
+        assert_eq!(parsed.double_check, DoubleCheckMode::Off);
+        assert!(!parsed.auto_correct);
         assert!(parsed.validate_output);
 
         let mut custom = Wrapper::parse_from([
@@ -888,10 +863,31 @@ mod ru_full_tests {
             "suspicious",
             "--double-check",
             "semantic",
+            "--auto-correct",
         ])
         .args;
         apply_ru_full_preset(&mut custom);
         assert_eq!(custom.qa, QaMode::Suspicious);
         assert_eq!(custom.double_check, DoubleCheckMode::Semantic);
+        assert!(custom.auto_correct);
+    }
+
+    #[test]
+    fn ru_full_rejects_non_russian_target_with_clear_reason() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: TranslateArgs,
+        }
+        let mut parsed =
+            Wrapper::parse_from(["test", "book.epub", "--target", "fr", "--ru-full"]).args;
+        apply_ru_full_preset(&mut parsed);
+        let error = validate_ru_full_target(&parsed).expect_err("fr must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("--ru-full requires a Russian target"),
+            "{message}"
+        );
+        assert!(message.contains("fr"), "{message}");
     }
 }

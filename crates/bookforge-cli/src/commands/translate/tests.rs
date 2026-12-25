@@ -1744,3 +1744,128 @@ fn explicit_reasoning_flag_overrides_v1_fast_preset_and_plan() {
         ReasoningMode::Off
     );
 }
+
+#[tokio::test]
+async fn ru_full_mock_pipeline_runs_single_editorial_stage_before_epub() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let input = temp.path().join("ru-full.epub");
+    build_translation_fixture(&input);
+    let output = temp.path().join("ru-full.out.epub");
+    let store_path = temp.path().join("ru-full.sqlite");
+    let mut settings = TranslationProfile::V1Fast.resolve();
+    settings.batch.enabled = false;
+    settings.scheduler.concurrency = 1;
+    settings.scheduler.max_attempts = 1;
+    settings.provider.provider_max_attempts = 1;
+    settings.provider.json_mode = bookforge_core::JsonMode::PromptOnly;
+    let mut args = translate_args_with_preset(None);
+    args.input = input.clone();
+    args.out = Some(output.clone());
+    args.language.target = "Russian".to_string();
+    args.provider.provider = "mock".to_string();
+    args.provider.model = Some("mock-prefix-target".to_string());
+    args.ru_full = true;
+    args.ui = crate::progress::UiMode::Quiet;
+    let config = TranslationConfig {
+        source_language: Some("English".to_string()),
+        target_language: "Russian".to_string(),
+        provider: "mock".to_string(),
+        model: Some("mock-prefix-target".to_string()),
+        concurrency: 1,
+        max_attempts: 1,
+        output: output.clone(),
+    };
+    let progress = Arc::new(RecordingProgressSink::default());
+    orchestration::run_mock_translation_with_store(
+        &input,
+        &config,
+        &args.provider,
+        &args,
+        &settings,
+        None,
+        &tokio_util::sync::CancellationToken::new(),
+        progress.clone(),
+        Some(JobStore::open(&store_path).unwrap()),
+    )
+    .await
+    .expect("ru-full mock pipeline should finish");
+
+    assert!(
+        output.is_file(),
+        "final EPUB must be published after the review stage"
+    );
+    let store = JobStore::open(&store_path).unwrap();
+    let job_id = progress
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            bookforge_core::ProgressEvent::JobCreated { job_id, .. } => Some(job_id.clone()),
+            _ => None,
+        })
+        .expect("job id recorded");
+    let findings = store.segment_qa_findings(&job_id).unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.kind.starts_with("editorial_ruqa_")),
+        "review stage must persist editorial_ruqa findings: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .all(|finding| !finding.kind.starts_with("editorial_dc_")),
+        "ru-full preset must not run double_check/correct_batch by default: {findings:?}"
+    );
+    let passport_path = output.with_extension("passport.json");
+    let passport: serde_json::Value =
+        serde_json::from_slice(&fs::read(&passport_path).expect("passport written after EPUB"))
+            .expect("passport JSON");
+    let criteria: Vec<&str> = passport["criteria"]
+        .as_array()
+        .expect("criteria array")
+        .iter()
+        .filter_map(|criterion| criterion["id"].as_str())
+        .collect();
+    assert_eq!(criteria.first().copied(), Some("AC-01"));
+    assert_eq!(criteria.last().copied(), Some("AC-09"));
+    assert_eq!(criteria.len(), 9);
+}
+
+#[test]
+fn f64_ru_full_json_ui_emits_no_human_stdout_lines() {
+    let report = crate::commands::ru_qa::ReviewJobReport {
+        blocks_audited: 2,
+        findings_saved: 1,
+        patches_applied: 1,
+        decision_status: "skipped (no Gemini key)".into(),
+        semantic_status: "ran".into(),
+        patch_status: "ran".into(),
+    };
+    let json_lines = super::finalization::ru_full_review_stdout_lines(
+        crate::progress::UiMode::Json,
+        "job_1",
+        &report,
+        true,
+    );
+    assert!(
+        json_lines.is_empty(),
+        "--ui json must not emit raw println lines: {json_lines:?}"
+    );
+    // Every line the JSON UI owns is serialized by the JSONL machinery.
+    for kind in ["stage_started", "warning"] {
+        let envelope = serde_json::json!({"event": kind, "message": "review-job completed"});
+        let line = serde_json::to_string(&envelope).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line)
+            .expect("stdout JSONL line must parse as JSON");
+    }
+    let human_lines = super::finalization::ru_full_review_stdout_lines(
+        crate::progress::UiMode::Auto,
+        "job_1",
+        &report,
+        true,
+    );
+    assert_eq!(human_lines.len(), 1);
+    assert!(human_lines[0].contains("skipped (no Gemini key)"));
+}

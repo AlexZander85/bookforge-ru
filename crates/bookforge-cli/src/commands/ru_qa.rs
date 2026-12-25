@@ -7,10 +7,11 @@ use bookforge_core::providers::provider_defaults;
 use bookforge_epub::read_epub;
 use bookforge_llm::{
     CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyPoolConfig, LlmProvider,
-    MultiKeyProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, RequestMetadata,
-    ResponseFormat, SemanticVerdict, apply_verified_patches, build_judge_patch_prompt,
-    build_propose_patches_prompt, discover_gemini_keys_from_env, judge_pair_semantic,
-    parse_judge_verdict, parse_patches, resolve_gemini_proxy,
+    MockMode, MockProvider, MultiKeyProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
+    RequestMetadata, ResponseFormat, SemanticVerdict, apply_verified_patches_with_verdicts,
+    build_judge_patch_prompt_with_context, build_propose_patches_prompt,
+    discover_gemini_keys_from_env, is_russian_target, judge_pair_semantic, parse_judge_verdict,
+    parse_patches, resolve_gemini_proxy,
 };
 use bookforge_ru_qa::{
     LegacyBible, MasterGlossary, MorphEngine, RuSyntaxChecker, Severity, audit_pair,
@@ -576,27 +577,130 @@ fn run_import_master_glossary(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReviewJobReport {
+    pub blocks_audited: usize,
+    pub findings_saved: usize,
+    pub patches_applied: usize,
+    pub decision_status: String,
+    pub semantic_status: String,
+    pub patch_status: String,
+}
+
+impl ReviewJobReport {
+    pub(crate) fn summary_line(&self, job_id: &str, rusyntax_on: bool) -> String {
+        format!(
+            "ReviewJob {job_id}: audited {} blocks (rusyntax={}, decision={}, semantic={}, patch={}) -> saved {} findings ({} patches applied) into Review Studio v2",
+            self.blocks_audited,
+            if rusyntax_on { "ON" } else { "OFF" },
+            self.decision_status,
+            self.semantic_status,
+            self.patch_status,
+            self.findings_saved,
+            self.patches_applied
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AppliedBlockPatch {
+    pub segment_id: String,
+    pub block_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewJobOutcome {
+    pub report: ReviewJobReport,
+    pub applied_patches: Vec<AppliedBlockPatch>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewJobOptions<'a> {
+    pub bible_path: Option<&'a Path>,
+    pub ru_syntax_model: Option<&'a Path>,
+    pub do_semantic: bool,
+    pub do_patch: bool,
+    pub do_decision: bool,
+    pub gemini_proxy: Option<&'a str>,
+    pub min_confidence: f64,
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+    pub human_stdout: bool,
+    /// Test seam: bypass real env key discovery without mutating process env.
+    pub gemini_keys_override: Option<Vec<bookforge_llm::KeySecret>>,
+}
+
+struct ReviewBlock {
+    segment_id: String,
+    block_id: String,
+    source: String,
+    target: String,
+}
+
+struct ReviewFinding {
+    segment_id: String,
+    block_id: String,
+    kind: String,
+    severity: String,
+    message: String,
+    snippet: String,
+    suggested_translation: Option<String>,
+    reviewer_model: String,
+}
+
+#[derive(Default)]
+struct BibleContext {
+    glossary: Vec<(String, String)>,
+    characters: Vec<(String, String)>,
+    speech: Vec<(String, String, String)>,
+    narrative_voice: String,
+    style_note: String,
+    style_sheet_block: String,
+    entity_notes: Vec<String>,
+}
+
+pub(crate) fn build_protected_latin(glossary: &[(String, String)]) -> HashSet<String> {
+    let mut protected_latin = HashSet::new();
+    for (en, _ru) in glossary {
+        for word in en.split_whitespace() {
+            let normalized = word
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if !normalized.is_empty() {
+                protected_latin.insert(normalized);
+            }
+        }
+    }
+    protected_latin
+}
+
 fn build_openai_config(
     provider_name: &str,
     model_override: Option<&str>,
+    base_url_override: Option<&str>,
+    api_key_env_override: Option<&str>,
+    reasoning_mode: ReasoningMode,
 ) -> Result<OpenAiCompatibleConfig> {
     let defaults = provider_defaults(provider_name)
         .with_context(|| format!("unknown provider '{provider_name}'"))?;
-    let base_url = defaults
-        .base_url
-        .with_context(|| format!("provider '{provider_name}' requires explicit base_url"))?
-        .to_string();
+    let base_url = base_url_override
+        .map(str::to_string)
+        .or_else(|| defaults.base_url.map(str::to_string))
+        .with_context(|| format!("provider '{provider_name}' requires explicit base_url"))?;
     let model = model_override
         .or(defaults.default_model)
         .with_context(|| format!("provider '{provider_name}' requires --model"))?
         .to_string();
+    let api_key_env = api_key_env_override
+        .unwrap_or(defaults.api_key_env)
+        .to_string();
     Ok(OpenAiCompatibleConfig {
         base_url,
-        api_key_env: defaults.api_key_env.to_string(),
+        api_key_env,
         model,
         timeout_seconds: 120,
         provider_max_attempts: 3,
-        reasoning_mode: ReasoningMode::Off,
+        reasoning_mode,
         retry_after_policy: RetryAfterPolicy::RespectHeader,
         max_backoff_seconds: 30,
         max_idle_per_host: 4,
@@ -604,43 +708,326 @@ fn build_openai_config(
     })
 }
 
+fn push_unique_pair(
+    out: &mut Vec<(String, String)>,
+    seen: &mut HashSet<String>,
+    source: String,
+    target: String,
+) {
+    let key = source.trim().to_lowercase();
+    if key.is_empty() || target.trim().is_empty() || !seen.insert(key) {
+        return;
+    }
+    out.push((source, target));
+}
+
+fn load_bible_context(
+    store: &JobStore,
+    job: &bookforge_store::JobRecord,
+    bible_path: Option<&Path>,
+) -> Result<BibleContext> {
+    let mut ctx = BibleContext::default();
+    let mut seen_glossary = HashSet::new();
+
+    if let Some(bp) = bible_path {
+        let bible = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
+        ctx.narrative_voice = bible.narrative_voice.clone();
+        ctx.style_note = bible.style_note.clone();
+        for (en, ru) in bible.glossary_pairs() {
+            push_unique_pair(&mut ctx.glossary, &mut seen_glossary, en, ru);
+        }
+        for c in &bible.characters {
+            if let Some(gender) = c.gender.as_deref()
+                && !c.name_ru.trim().is_empty()
+            {
+                ctx.characters.push((c.name_ru.clone(), gender.to_string()));
+            }
+            if !c.speech.trim().is_empty() {
+                ctx.speech
+                    .push((c.name_en.clone(), c.name_ru.clone(), c.speech.clone()));
+            }
+        }
+    }
+
+    let Some(book_id) = job.book_id.as_deref() else {
+        return Ok(ctx);
+    };
+    let effective_source = job
+        .source_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+
+    let mut terms = store.load_active_glossary_terms(
+        effective_source,
+        &job.target_lang,
+        Some(book_id),
+        job.series_id.as_deref(),
+    )?;
+    if effective_source != "auto" {
+        let auto_book: Vec<_> = store
+            .load_active_glossary_terms("auto", &job.target_lang, Some(book_id), None)?
+            .into_iter()
+            .filter(|term| term.scope_kind == GlossaryScopeKind::Book)
+            .collect();
+        terms.extend(auto_book);
+    }
+    for term in terms {
+        push_unique_pair(
+            &mut ctx.glossary,
+            &mut seen_glossary,
+            term.source_text,
+            term.target_text,
+        );
+    }
+
+    let mut stored_entities = store.load_active_entities(
+        effective_source,
+        &job.target_lang,
+        Some(book_id),
+        job.series_id.as_deref(),
+    )?;
+    if effective_source != "auto" {
+        let auto_book: Vec<_> = store
+            .load_active_entities("auto", &job.target_lang, Some(book_id), None)?
+            .into_iter()
+            .filter(|entity| entity.scope_kind == GlossaryScopeKind::Book)
+            .collect();
+        stored_entities.extend(auto_book);
+    }
+    let active: Vec<bookforge_core::entity::Entity> = stored_entities
+        .into_iter()
+        .map(|r| bookforge_core::entity::Entity {
+            id: Some(r.id),
+            scope_kind: r.scope_kind,
+            scope_id: r.scope_id,
+            source_name: r.source_name,
+            target_name: r.target_name,
+            gender_target: r.gender_target,
+            role: r.role,
+            notes: r.notes,
+            source_language: r.source_language,
+            target_language: r.target_language,
+        })
+        .collect();
+    for entity in bookforge_core::entity::merge_scope_entities(&active) {
+        if let Some(gender) = entity.gender_target {
+            ctx.characters
+                .push((entity.target_name.clone(), gender.as_short().to_string()));
+        }
+        if let Some(notes) = entity
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            ctx.entity_notes
+                .push(format!("{} — {notes}", entity.target_name));
+        }
+    }
+
+    let sheets = store.load_active_style_sheets(
+        &job.target_lang,
+        Some(book_id),
+        job.series_id.as_deref(),
+    )?;
+    let mut parsed = Vec::new();
+    for record in sheets {
+        match crate::commands::style::parse_style_toml(&record.content_toml) {
+            Ok(sheet) => parsed.push(sheet),
+            Err(err) => tracing::warn!(
+                style_id = record.id,
+                "skipping stored style sheet that failed to parse: {err}"
+            ),
+        }
+    }
+    if let Some(merged) = bookforge_core::style::merge_style_sheets(&parsed) {
+        ctx.style_sheet_block = bookforge_core::style::render_style_block(Some(&merged));
+    }
+    Ok(ctx)
+}
+
+fn render_glossary_block(glossary: &[(String, String)]) -> String {
+    glossary
+        .iter()
+        .map(|(en, ru)| format!("{en} → {ru}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_style_card(ctx: &BibleContext, source: &str, target: &str) -> String {
+    let mut lines = Vec::new();
+    if !ctx.narrative_voice.trim().is_empty() {
+        lines.push(format!("Narrative voice: {}", ctx.narrative_voice.trim()));
+    }
+    if !ctx.style_note.trim().is_empty() {
+        lines.push(format!("Style note: {}", ctx.style_note.trim()));
+    }
+    if !ctx.style_sheet_block.trim().is_empty() {
+        lines.push(format!("Style sheet:\n{}", ctx.style_sheet_block.trim()));
+    }
+    if !ctx.entity_notes.is_empty() {
+        lines.push(format!("Character notes:\n{}", ctx.entity_notes.join("\n")));
+    }
+    let haystack = format!("{}\n{}", source.to_lowercase(), target.to_lowercase());
+    let mut active: Vec<&(String, String, String)> = ctx
+        .speech
+        .iter()
+        .filter(|(en, ru, speech)| {
+            !speech.trim().is_empty()
+                && [en.as_str(), ru.as_str()]
+                    .iter()
+                    .any(|name| !name.trim().is_empty() && haystack.contains(&name.to_lowercase()))
+        })
+        .collect();
+    if active.is_empty() {
+        active = ctx
+            .speech
+            .iter()
+            .filter(|(_, _, speech)| !speech.trim().is_empty())
+            .collect();
+    }
+    for (en, ru, speech) in active {
+        let name = if ru.trim().is_empty() { en } else { ru };
+        lines.push(format!(
+            "Character speech — {}: {}",
+            name.trim(),
+            speech.trim()
+        ));
+    }
+    lines.join("\n")
+}
+
+fn build_judge_context(glossary_block: &str, style_card: &str) -> String {
+    let mut parts = Vec::new();
+    if !glossary_block.trim().is_empty() {
+        parts.push(format!("GLOSSARY:\n{}", glossary_block.trim()));
+    }
+    if !style_card.trim().is_empty() {
+        parts.push(format!("STYLE CARD:\n{}", style_card.trim()));
+    }
+    parts.join("\n\n")
+}
+
+fn is_fatal_review_error(err: &bookforge_llm::LlmError) -> bool {
+    matches!(err, bookforge_llm::LlmError::BudgetExceeded(_))
+        || err
+            .to_string()
+            .to_lowercase()
+            .contains("interrupted by user")
+}
+
+fn check_review_cancel(options: &ReviewJobOptions<'_>) -> Result<()> {
+    if options
+        .cancel_token
+        .as_ref()
+        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    {
+        anyhow::bail!("ru-qa review-job cancelled");
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal orchestration function forwarding QA layer dependencies"
 )]
-async fn run_review_job_with_llm<P: LlmProvider>(
+pub(crate) async fn run_review_job_with_provider<P: LlmProvider>(
+    store: &JobStore,
+    job_id: &str,
     provider: &P,
     reviewer_label: &str,
-    morph: &MorphEngine,
-    ru_syntax: Option<&RuSyntaxChecker>,
-    decision_client: Option<&GeminiDecisionClient>,
-    glossary: &[(String, String)],
-    characters: &[(String, String)],
-    protected_latin: &HashSet<String>,
-    segments: &[(String, String, String)], // (segment_id, src_text, tgt_text)
-    do_semantic: bool,
-    do_patch: bool,
-    min_confidence: f64,
-) -> Vec<(
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-)> {
-    // Returns (segment_id, kind, severity, message, snippet, suggested_translation, reviewer_model)
-    let mut out = Vec::new();
-    let glossary_block = glossary
-        .iter()
-        .map(|(en, ru)| format!("{en} → {ru}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    options: ReviewJobOptions<'_>,
+) -> Result<ReviewJobOutcome> {
+    let job = store
+        .get_job(job_id)?
+        .with_context(|| format!("job '{job_id}' not found"))?;
+    if !is_russian_target(&job.target_lang) {
+        anyhow::bail!(
+            "ru-qa review-job requires a Russian target job (job '{job_id}' targets '{}'); RU QA checks are Russian-only",
+            job.target_lang
+        );
+    }
+    let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
+    let ru_syntax = load_ru_syntax(options.ru_syntax_model);
+    let bible = load_bible_context(store, &job, options.bible_path)?;
+    let protected_latin = build_protected_latin(&bible.glossary);
+    let glossary_block = render_glossary_block(&bible.glossary);
 
-    for (seg_id, src, tgt) in segments {
-        let rep = audit_pair(src, tgt, glossary, protected_latin, morph);
+    let src_book = read_epub(&job.input_path)
+        .with_context(|| format!("reading job input {}", job.input_path.display()))?;
+    let src_by_block: HashMap<String, String> = src_book
+        .blocks
+        .iter()
+        .map(|b| (b.id.0.clone(), block_text(b)))
+        .collect();
+    let mut blocks = Vec::new();
+    for segment in store.load_terminal_segment_translations(job_id)? {
+        for block in segment.blocks {
+            let source = src_by_block
+                .get(&block.block_id.0)
+                .cloned()
+                .unwrap_or_default();
+            if source.trim().is_empty() && block.text.trim().is_empty() {
+                continue;
+            }
+            blocks.push(ReviewBlock {
+                segment_id: segment.segment_id.clone(),
+                block_id: block.block_id.0,
+                source,
+                target: block.text,
+            });
+        }
+    }
+
+    let keys = options
+        .gemini_keys_override
+        .clone()
+        .unwrap_or_else(discover_gemini_keys_from_env);
+    let (decision_client, decision_status) = if options.do_decision {
+        if keys.is_empty() {
+            (None, "skipped (no Gemini key)".to_string())
+        } else {
+            (
+                Some(GeminiDecisionClient::new(
+                    keys,
+                    DEFAULT_DECISION_MODEL,
+                    options.gemini_proxy,
+                )?),
+                "ran".to_string(),
+            )
+        }
+    } else {
+        (None, "disabled".to_string())
+    };
+    let semantic_active = options.do_semantic && decision_client.is_none();
+    let semantic_status = if !options.do_semantic {
+        "disabled".to_string()
+    } else if semantic_active {
+        "ran".to_string()
+    } else {
+        "skipped (decision active)".to_string()
+    };
+    let patch_status = if options.do_patch {
+        "ran".to_string()
+    } else {
+        "disabled".to_string()
+    };
+
+    let mut findings: Vec<ReviewFinding> = Vec::new();
+    let mut applied_patches: Vec<AppliedBlockPatch> = Vec::new();
+    for block in &blocks {
+        check_review_cancel(&options)?;
         let mut issues_summary = Vec::new();
+
+        let rep = audit_pair(
+            &block.source,
+            &block.target,
+            &bible.glossary,
+            &protected_latin,
+            &morph,
+        );
         for f in rep.findings {
             if f.severity == Severity::Hint {
                 continue;
@@ -651,22 +1038,23 @@ async fn run_review_job_with_llm<P: LlmProvider>(
                 Severity::Hint => "low",
             };
             issues_summary.push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
-            out.push((
-                seg_id.clone(),
-                f.code,
-                sev.to_string(),
-                f.message,
-                f.snippet,
-                None,
-                "bookforge-ru-qa".to_string(),
-            ));
+            findings.push(ReviewFinding {
+                segment_id: block.segment_id.clone(),
+                block_id: block.block_id.clone(),
+                kind: f.code,
+                severity: sev.to_string(),
+                message: f.message,
+                snippet: f.snippet,
+                suggested_translation: None,
+                reviewer_model: "bookforge-ru-qa".to_string(),
+            });
         }
 
-        if !characters.is_empty() {
-            let slips = if let Some(checker) = ru_syntax {
-                checker.check_text(tgt, characters, morph)
+        if !bible.characters.is_empty() {
+            let slips = if let Some(checker) = ru_syntax.as_ref() {
+                checker.check_text(&block.target, &bible.characters, &morph)
             } else {
-                check_adjacent_gender_slips(tgt, characters)
+                check_adjacent_gender_slips(&block.target, &bible.characters)
             };
             for s in slips {
                 let msg = format!(
@@ -674,77 +1062,91 @@ async fn run_review_job_with_llm<P: LlmProvider>(
                     s.character_ru, s.expected_gender, s.verb
                 );
                 issues_summary.push(msg.clone());
-                out.push((
-                    seg_id.clone(),
-                    "gender_slip".to_string(),
-                    "high".to_string(),
-                    msg,
-                    s.verb,
-                    None,
-                    if ru_syntax.is_some() {
+                findings.push(ReviewFinding {
+                    segment_id: block.segment_id.clone(),
+                    block_id: block.block_id.clone(),
+                    kind: "gender_slip".to_string(),
+                    severity: "high".to_string(),
+                    message: msg,
+                    snippet: s.verb,
+                    suggested_translation: None,
+                    reviewer_model: if ru_syntax.is_some() {
                         "bookforge-ru-qa/rusyntax".to_string()
                     } else {
                         "bookforge-ru-qa".to_string()
                     },
-                ));
+                });
             }
         }
 
-        if do_semantic
-            && !src.trim().is_empty()
-            && !tgt.trim().is_empty()
-            && let Ok(SemanticVerdict::No) = judge_pair_semantic(provider, morph, src, tgt).await
-        {
-            issues_summary.push("semantic-judge: RU may omit or distort EN meaning".into());
-            out.push((
-                seg_id.clone(),
-                "semantic_mismatch".to_string(),
-                "high".to_string(),
-                "Count-guided semantic judge answered 'no'".to_string(),
-                String::new(),
-                None,
-                reviewer_label.to_string(),
-            ));
-        }
+        let style_card = build_style_card(&bible, &block.source, &block.target);
+        let judge_context = build_judge_context(&glossary_block, &style_card);
+        let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
 
-        if let Some(dc) = decision_client
-            && !src.trim().is_empty()
-            && !tgt.trim().is_empty()
-            && let Ok(drep) = dc
-                .evaluate_translation_pair(src, tgt, &glossary_block)
-                .await
-            && drep.has_issue(0.55, 2.2)
-        {
-            let summary = drep.summary();
-            issues_summary.push(format!("gemini-decision-2: {summary}"));
-            let sev =
-                if drep.style_score < 1.5 || drep.has_omission >= 0.75 || drep.gender_error >= 0.75
+        if let Some(dc) = decision_client.as_ref() {
+            if has_src_tgt {
+                check_review_cancel(&options)?;
+                match dc
+                    .evaluate_translation_pair(&block.source, &block.target, &judge_context)
+                    .await
                 {
-                    "high"
-                } else {
-                    "medium"
-                };
-            out.push((
-                seg_id.clone(),
-                "decision_review".to_string(),
-                sev.to_string(),
-                format!("gemini-decision-2 calibrated flag: {summary}"),
-                String::new(),
-                None,
-                DEFAULT_DECISION_MODEL.to_string(),
-            ));
+                    Ok(drep) if drep.has_issue(0.55, 2.2) => {
+                        let summary = drep.summary();
+                        issues_summary.push(format!("gemini-decision-2: {summary}"));
+                        let sev = if drep.style_score < 1.5
+                            || drep.has_omission >= 0.75
+                            || drep.gender_error >= 0.75
+                        {
+                            "high"
+                        } else {
+                            "medium"
+                        };
+                        findings.push(ReviewFinding {
+                            segment_id: block.segment_id.clone(),
+                            block_id: block.block_id.clone(),
+                            kind: "decision_review".to_string(),
+                            severity: sev.to_string(),
+                            message: format!("gemini-decision-2 calibrated flag: {summary}"),
+                            snippet: String::new(),
+                            suggested_translation: None,
+                            reviewer_model: DEFAULT_DECISION_MODEL.to_string(),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+                    Err(_) => {}
+                }
+            }
+        } else if semantic_active && has_src_tgt {
+            check_review_cancel(&options)?;
+            match judge_pair_semantic(provider, &morph, &block.source, &block.target).await {
+                Ok(SemanticVerdict::No) => {
+                    let message = "Count-guided semantic judge answered 'no'".to_string();
+                    issues_summary.push("semantic-judge: RU may omit or distort EN meaning".into());
+                    findings.push(ReviewFinding {
+                        segment_id: block.segment_id.clone(),
+                        block_id: block.block_id.clone(),
+                        kind: "semantic_mismatch".to_string(),
+                        severity: "high".to_string(),
+                        message,
+                        snippet: String::new(),
+                        suggested_translation: None,
+                        reviewer_model: reviewer_label.to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+                Err(_) => {}
+            }
         }
 
-        if do_patch
-            && !issues_summary.is_empty()
-            && !src.trim().is_empty()
-            && !tgt.trim().is_empty()
-        {
+        if options.do_patch && !issues_summary.is_empty() && has_src_tgt {
+            check_review_cancel(&options)?;
             let prompt = build_propose_patches_prompt(
-                src,
-                tgt,
+                &block.source,
+                &block.target,
                 &issues_summary.join("\n"),
-                &glossary_block,
+                &judge_context,
                 6,
             );
             let req = CompletionRequest {
@@ -753,81 +1155,169 @@ async fn run_review_job_with_llm<P: LlmProvider>(
                 response_format: ResponseFormat::Json,
                 temperature: 0.1,
                 max_output_tokens: Some(1024),
-                metadata: RequestMetadata::default(),
+                metadata: RequestMetadata {
+                    prompt_template: Some("patch_propose".to_string()),
+                    segment_id: Some(block.segment_id.clone()),
+                    segment_ids: vec![block.segment_id.clone()],
+                    block_ids: vec![block.block_id.clone()],
+                    phase: Some(bookforge_llm::AttemptPhase::Qa),
+                    ..RequestMetadata::default()
+                },
             };
-            if let Ok(resp) = provider.complete(req).await {
-                let patches = parse_patches(&resp.content, 6);
-                if !patches.is_empty() {
-                    let mut approved_patches = Vec::new();
-                    for p in patches {
-                        let verdict = if let Some(dc) = decision_client {
-                            match dc
-                                .judge_patch_calibrated(src, &p.bad_ru, &p.fixed_ru, &p.reason)
-                                .await
-                            {
-                                Ok((approved, prob)) => bookforge_llm::JudgeVerdict {
-                                    approved,
-                                    reason: format!("gemini-decision-2 calibrated p={prob:.3}"),
-                                    confidence: prob,
-                                },
-                                Err(_) => continue,
-                            }
-                        } else {
-                            let jp = build_judge_patch_prompt(src, &p, &glossary_block);
-                            let jreq = CompletionRequest {
-                                system: "Return strict JSON verdict only.".to_string(),
-                                user: jp,
-                                response_format: ResponseFormat::Json,
-                                temperature: 0.0,
-                                max_output_tokens: Some(256),
-                                metadata: RequestMetadata::default(),
+            match provider.complete(req).await {
+                Ok(resp) => {
+                    let patches = parse_patches(&resp.content, 6);
+                    if !patches.is_empty() {
+                        let mut verdicts: HashMap<(String, String), bookforge_llm::JudgeVerdict> =
+                            HashMap::new();
+                        for p in &patches {
+                            check_review_cancel(&options)?;
+                            let verdict = if let Some(dc) = decision_client.as_ref() {
+                                match dc
+                                    .judge_patch_calibrated_with_context(
+                                        &block.source,
+                                        &p.bad_ru,
+                                        &p.fixed_ru,
+                                        &p.reason,
+                                        &judge_context,
+                                    )
+                                    .await
+                                {
+                                    Ok((approved, prob)) => bookforge_llm::JudgeVerdict {
+                                        approved,
+                                        reason: format!("gemini-decision-2 calibrated p={prob:.3}"),
+                                        confidence: prob,
+                                    },
+                                    Err(err) if is_fatal_review_error(&err) => {
+                                        return Err(err.into());
+                                    }
+                                    Err(_) => bookforge_llm::JudgeVerdict {
+                                        approved: false,
+                                        reason: "decision_error".into(),
+                                        confidence: 0.0,
+                                    },
+                                }
+                            } else {
+                                let jp = build_judge_patch_prompt_with_context(
+                                    &block.source,
+                                    Some(&block.target),
+                                    p,
+                                    &judge_context,
+                                );
+                                let jreq = CompletionRequest {
+                                    system: "Return strict JSON verdict only.".to_string(),
+                                    user: jp,
+                                    response_format: ResponseFormat::Json,
+                                    temperature: 0.0,
+                                    max_output_tokens: Some(256),
+                                    metadata: RequestMetadata {
+                                        prompt_template: Some("patch_judge".to_string()),
+                                        segment_id: Some(block.segment_id.clone()),
+                                        segment_ids: vec![block.segment_id.clone()],
+                                        block_ids: vec![block.block_id.clone()],
+                                        phase: Some(bookforge_llm::AttemptPhase::Qa),
+                                        ..RequestMetadata::default()
+                                    },
+                                };
+                                match provider.complete(jreq).await {
+                                    Ok(jr) => parse_judge_verdict(&jr.content),
+                                    Err(err) if is_fatal_review_error(&err) => {
+                                        return Err(err.into());
+                                    }
+                                    Err(_) => bookforge_llm::JudgeVerdict {
+                                        approved: false,
+                                        reason: "judge_error".into(),
+                                        confidence: 0.0,
+                                    },
+                                }
                             };
-                            match provider.complete(jreq).await {
-                                Ok(jr) => parse_judge_verdict(&jr.content),
-                                Err(_) => continue,
-                            }
-                        };
-                        if verdict.approved && verdict.confidence >= min_confidence {
-                            approved_patches.push((p, verdict));
+                            verdicts.insert((p.bad_ru.clone(), p.fixed_ru.clone()), verdict);
                         }
-                    }
-                    if !approved_patches.is_empty() {
-                        let only_patches: Vec<_> =
-                            approved_patches.iter().map(|(p, _)| p.clone()).collect();
-                        let mut idx = 0usize;
-                        let applied = apply_verified_patches(
-                            tgt,
-                            only_patches,
-                            |_| {
-                                let v = approved_patches[idx].1.clone();
-                                idx += 1;
-                                v
-                            },
-                            min_confidence,
+                        let applied = apply_verified_patches_with_verdicts(
+                            &block.target,
+                            patches,
+                            &verdicts,
+                            options.min_confidence,
                         );
                         if applied.applied > 0 {
-                            out.push((
-                                seg_id.clone(),
-                                "patch_suggestion".to_string(),
-                                "medium".to_string(),
-                                format!(
+                            findings.push(ReviewFinding {
+                                segment_id: block.segment_id.clone(),
+                                block_id: block.block_id.clone(),
+                                kind: "patch_suggestion".to_string(),
+                                severity: "medium".to_string(),
+                                message: format!(
                                     "Patch-judge applied {} verified surgical fix(es)",
                                     applied.applied
                                 ),
-                                String::new(),
-                                Some(applied.text),
-                                reviewer_label.to_string(),
-                            ));
+                                snippet: String::new(),
+                                suggested_translation: Some(applied.text.clone()),
+                                reviewer_model: reviewer_label.to_string(),
+                            });
+                            applied_patches.push(AppliedBlockPatch {
+                                segment_id: block.segment_id.clone(),
+                                block_id: block.block_id.clone(),
+                                text: applied.text,
+                            });
                         }
                     }
                 }
+                Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
+                Err(_) => {}
             }
         }
     }
-    out
+
+    let inputs: Vec<EditorialQaFindingInput<'_>> = findings
+        .iter()
+        .map(|f| EditorialQaFindingInput {
+            segment_id: &f.segment_id,
+            block_id: Some(&f.block_id),
+            kind: &f.kind,
+            severity: &f.severity,
+            message: &f.message,
+            source_excerpt: None,
+            translation_excerpt: if f.snippet.is_empty() {
+                None
+            } else {
+                Some(f.snippet.as_str())
+            },
+            suggested_translation: f.suggested_translation.as_deref(),
+            reviewer_model: Some(f.reviewer_model.as_str()),
+        })
+        .collect();
+    let saved = store.replace_editorial_findings_in_namespace(job_id, "editorial_ruqa", &inputs)?;
+    let report = ReviewJobReport {
+        blocks_audited: blocks.len(),
+        findings_saved: saved,
+        patches_applied: applied_patches.len(),
+        decision_status,
+        semantic_status,
+        patch_status,
+    };
+    if options.human_stdout {
+        println!("{}", report.summary_line(job_id, ru_syntax.is_some()));
+    } else {
+        tracing::info!(
+            target: "bookforge::ru_qa",
+            job_id = %job_id,
+            blocks = report.blocks_audited,
+            findings = report.findings_saved,
+            decision = %report.decision_status,
+            semantic = %report.semantic_status,
+            patch = %report.patch_status,
+            "review-job completed"
+        );
+    }
+    Ok(ReviewJobOutcome {
+        report,
+        applied_patches,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal CLI review-job forwarding flat clap flags directly"
+)]
 pub(crate) async fn run_review_job(
     job_id: &str,
     db: Option<&Path>,
@@ -846,163 +1336,70 @@ pub(crate) async fn run_review_job(
     let job = store
         .get_job(job_id)?
         .with_context(|| format!("job '{job_id}' not found"))?;
-    let term_rows = store.load_terminal_segment_translations(job_id)?;
-    let block_rows = store.load_block_translations(job_id)?;
-    let src_book = read_epub(&job.input_path)
-        .with_context(|| format!("reading job input {}", job.input_path.display()))?;
-    let src_by_block: HashMap<String, String> = src_book
-        .blocks
-        .iter()
-        .map(|b| (b.id.0.clone(), block_text(b)))
-        .collect();
-
-    let mut seg_src: HashMap<String, String> = HashMap::new();
-    for br in &block_rows {
-        if let Some(s) = src_by_block.get(&br.block_id) {
-            let entry = seg_src.entry(br.segment_id.clone()).or_default();
-            if !entry.is_empty() {
-                entry.push('\n');
-            }
-            entry.push_str(s);
-        }
+    if !is_russian_target(&job.target_lang) {
+        anyhow::bail!(
+            "ru-qa review-job requires a Russian target job (job '{job_id}' targets '{}'); RU QA checks are Russian-only",
+            job.target_lang
+        );
     }
-    let segments: Vec<(String, String, String)> = term_rows
-        .into_iter()
-        .map(|r| {
-            let src = seg_src.remove(&r.segment_id).unwrap_or_default();
-            (r.segment_id, src, r.translated_text)
-        })
-        .collect();
-
-    let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
-    let ru_syntax = load_ru_syntax(ru_syntax_model);
-
-    let (glossary, characters) = if let Some(bp) = bible_path {
-        let b = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
-        let chars: Vec<(String, String)> = b
-            .characters
-            .iter()
-            .filter_map(|c| Some((c.name_ru.clone(), c.gender.clone()?)))
-            .collect();
-        (b.glossary_pairs(), chars)
-    } else {
-        (Vec::new(), Vec::new())
+    let options = ReviewJobOptions {
+        bible_path,
+        ru_syntax_model,
+        do_semantic,
+        do_patch,
+        do_decision,
+        gemini_proxy,
+        min_confidence,
+        cancel_token: None,
+        human_stdout: true,
+        gemini_keys_override: None,
     };
-    let protected_latin = HashSet::new();
-
-    let decision_client = if do_decision {
+    if !(do_semantic || do_patch) {
+        let dummy = MockProvider::new(MockMode::Identity, "Russian");
+        run_review_job_with_provider(&store, job_id, &dummy, "bookforge-ru-qa", options).await?;
+        return Ok(());
+    }
+    let prov_name = provider_override.unwrap_or(&job.provider);
+    if prov_name == "mock" {
+        let dummy = MockProvider::new(MockMode::PrefixTarget, &job.target_lang);
+        run_review_job_with_provider(
+            &store,
+            job_id,
+            &dummy,
+            &format!("mock/{}", job.model),
+            options,
+        )
+        .await?;
+        return Ok(());
+    }
+    let cfg = build_openai_config(
+        prov_name,
+        model_override.or(Some(&job.model)),
+        job.base_url.as_deref(),
+        job.api_key_env.as_deref(),
+        ReasoningMode::Off,
+    )?;
+    let label = format!("{prov_name}/{}", cfg.model);
+    if gemini_key_pool && prov_name == "gemini" {
         let keys = discover_gemini_keys_from_env();
         if keys.is_empty() {
-            anyhow::bail!("--decision-judge set but no GEMINI_API_KEY* env vars found");
+            anyhow::bail!("--gemini-key-pool set but no GEMINI_API_KEY* env vars found");
         }
-        Some(GeminiDecisionClient::new(
-            keys,
-            DEFAULT_DECISION_MODEL,
-            gemini_proxy,
-        )?)
-    } else {
-        None
-    };
-
-    let raw_findings = if do_semantic || do_patch {
-        let prov_name = provider_override.unwrap_or(&job.provider);
-        let cfg = build_openai_config(prov_name, model_override.or(Some(&job.model)))?;
-        let label = format!("{prov_name}/{}", cfg.model);
-        if gemini_key_pool && prov_name == "gemini" {
-            let keys = discover_gemini_keys_from_env();
-            if keys.is_empty() {
-                anyhow::bail!("--gemini-key-pool set but no GEMINI_API_KEY* env vars found");
-            }
-            let mut ps = Vec::with_capacity(keys.len());
-            for k in &keys {
-                ps.push(
-                    OpenAiCompatibleProvider::new(cfg.clone())?
-                        .with_bearer_credential(Some(k.expose().to_string())),
-                );
-            }
-            let pool = MultiKeyProvider::new(cfg.model.clone(), ps, KeyPoolConfig::default());
-            run_review_job_with_llm(
-                &pool,
-                &label,
-                &morph,
-                ru_syntax.as_ref(),
-                decision_client.as_ref(),
-                &glossary,
-                &characters,
-                &protected_latin,
-                &segments,
-                do_semantic,
-                do_patch,
-                min_confidence,
-            )
-            .await
-        } else {
-            let prov = OpenAiCompatibleProvider::new(cfg)?;
-            run_review_job_with_llm(
-                &prov,
-                &label,
-                &morph,
-                ru_syntax.as_ref(),
-                decision_client.as_ref(),
-                &glossary,
-                &characters,
-                &protected_latin,
-                &segments,
-                do_semantic,
-                do_patch,
-                min_confidence,
-            )
-            .await
+        let mut ps = Vec::with_capacity(keys.len());
+        for k in &keys {
+            ps.push(
+                OpenAiCompatibleProvider::new(cfg.clone())?
+                    .with_bearer_credential(Some(k.expose().to_string())),
+            );
         }
+        let pool = MultiKeyProvider::new(cfg.model.clone(), ps, KeyPoolConfig::default());
+        run_review_job_with_provider(&store, job_id, &pool, &label, options).await?;
     } else {
-        // Offline pure-Rust (+ optional free-tier gemini-decision-2) review.
-        let dummy = bookforge_llm::MockProvider::new(bookforge_llm::MockMode::Identity, "Russian");
-        run_review_job_with_llm(
-            &dummy,
-            "bookforge-ru-qa",
-            &morph,
-            ru_syntax.as_ref(),
-            decision_client.as_ref(),
-            &glossary,
-            &characters,
-            &protected_latin,
-            &segments,
-            false,
-            false,
-            min_confidence,
-        )
-        .await
-    };
-
-    let inputs: Vec<EditorialQaFindingInput<'_>> = raw_findings
-        .iter()
-        .map(
-            |(seg_id, kind, sev, msg, snip, sug, model)| EditorialQaFindingInput {
-                segment_id: seg_id,
-                block_id: None,
-                kind,
-                severity: sev,
-                message: msg,
-                source_excerpt: None,
-                translation_excerpt: if snip.is_empty() {
-                    None
-                } else {
-                    Some(snip.as_str())
-                },
-                suggested_translation: sug.as_deref(),
-                reviewer_model: Some(model.as_str()),
-            },
-        )
-        .collect();
-    let saved = store.replace_editorial_findings(job_id, &inputs)?;
-    println!(
-        "ReviewJob {job_id}: audited {} segments (rusyntax={}, semantic_judge={do_semantic}, patch_judge={do_patch}) -> saved {saved} findings into Review Studio v2",
-        segments.len(),
-        if ru_syntax.is_some() { "ON" } else { "OFF" }
-    );
+        let prov = OpenAiCompatibleProvider::new(cfg)?;
+        run_review_job_with_provider(&store, job_id, &prov, &label, options).await?;
+    }
     Ok(())
 }
-
 fn run_epub_audit(
     source: &Path,
     target: &Path,
@@ -1028,14 +1425,7 @@ fn run_epub_audit(
         (Vec::new(), Vec::new())
     };
 
-    let mut protected_latin = HashSet::new();
-    for (en, ru) in &glossary {
-        for w in en.split_whitespace() {
-            if ru.to_lowercase().contains(&w.to_lowercase()) {
-                protected_latin.insert(w.to_lowercase());
-            }
-        }
-    }
+    let protected_latin = build_protected_latin(&glossary);
 
     let aligned = src_book.blocks.len() == tgt_book.blocks.len();
     let pairs = tgt_book.blocks.len();
@@ -1167,4 +1557,860 @@ fn run_epub_audit(
         println!("  passport saved to {}", out_path.display());
     }
     Ok(())
+}
+
+/// D1 final pipeline step: write the AC-01..AC-09 acceptance passport bound to
+/// the published EPUB without printing anything to stdout.
+pub(crate) fn write_epub_passport(
+    source: &Path,
+    artifact: &Path,
+    out_path: &Path,
+) -> Result<bookforge_ru_qa::AcceptancePassport> {
+    let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
+    let src_book = read_epub(source).with_context(|| format!("reading {}", source.display()))?;
+    let tgt_book =
+        read_epub(artifact).with_context(|| format!("reading {}", artifact.display()))?;
+    let aligned = src_book.blocks.len() == tgt_book.blocks.len();
+    let protected = HashSet::new();
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    let mut glossary_expected = 0usize;
+    let mut glossary_matched = 0usize;
+    for (idx, tgt_block) in tgt_book.blocks.iter().enumerate() {
+        let src = if aligned {
+            block_text(&src_book.blocks[idx])
+        } else {
+            String::new()
+        };
+        let tgt = block_text(tgt_block);
+        if src.trim().is_empty() && tgt.trim().is_empty() {
+            continue;
+        }
+        let rep = audit_pair(&src, &tgt, &[], &protected, &morph);
+        glossary_expected += rep.glossary_expected;
+        glossary_matched += rep.glossary_matched;
+        for finding in rep.findings {
+            match finding.severity {
+                Severity::Error => errors += 1,
+                Severity::Warning => warnings += 1,
+                Severity::Hint => {}
+            }
+        }
+    }
+    let passport = build_passport(
+        source,
+        artifact,
+        tgt_book.blocks.len(),
+        errors,
+        warnings,
+        glossary_expected,
+        glossary_matched,
+    )?;
+    let payload = serde_json::to_string_pretty(&passport)?;
+    fs::write(out_path, payload)?;
+    Ok(passport)
+}
+
+#[cfg(test)]
+mod review_job_tests {
+    use super::*;
+    use bookforge_core::entity::EntityGender;
+    use bookforge_core::ir::{BlockId, SectionId};
+    use bookforge_core::segment::{
+        BlockTranslation, Segment, SegmentBlock, SegmentConstraints, SegmentContext, SegmentId,
+        SegmentMetadata, SegmentSource, SegmentTextRun,
+    };
+    use bookforge_llm::{
+        CompletionResponse, FinishReason, ProviderCapabilities, WireAttemptFinish,
+        WireAttemptObserver, WireAttemptOutcome, WireAttemptStart,
+    };
+    use bookforge_store::{CreateJob, NewEntity, SaveTranslation};
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct ScriptedReviewProvider {
+        requests: Arc<Mutex<Vec<CompletionRequest>>>,
+        semantic: String,
+        proposal: Option<String>,
+        verdict: Option<String>,
+        observer: Option<Arc<dyn WireAttemptObserver>>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    }
+
+    impl ScriptedReviewProvider {
+        fn new(semantic: &str) -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                semantic: semantic.to_string(),
+                proposal: None,
+                verdict: None,
+                observer: None,
+                cancel: None,
+            }
+        }
+
+        fn with_proposal(mut self, proposal: &str) -> Self {
+            self.proposal = Some(proposal.to_string());
+            self
+        }
+
+        fn with_verdict(mut self, verdict: &str) -> Self {
+            self.verdict = Some(verdict.to_string());
+            self
+        }
+
+        fn with_observer(mut self, observer: Arc<dyn WireAttemptObserver>) -> Self {
+            self.observer = Some(observer);
+            self
+        }
+
+        fn with_cancel(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+            self.cancel = Some(cancel);
+            self
+        }
+    }
+
+    impl LlmProvider for ScriptedReviewProvider {
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> std::result::Result<CompletionResponse, bookforge_llm::LlmError> {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(bookforge_llm::LlmError::Provider(
+                    "interrupted by user".to_string(),
+                ));
+            }
+            let attempt_uid = if let Some(observer) = self.observer.as_ref() {
+                Some(
+                    observer
+                        .begin_attempt(WireAttemptStart {
+                            provider: "scripted".to_string(),
+                            model: "scripted".to_string(),
+                            phase: request.metadata.phase,
+                            batch_id: request.metadata.batch_id.clone(),
+                            segment_ids: request.metadata.segment_ids.clone(),
+                            attempt_in_call: 1,
+                            retry_reason: None,
+                            estimated_input_tokens: 64,
+                            max_output_tokens: request.max_output_tokens,
+                        })
+                        .await?,
+                )
+            } else {
+                None
+            };
+            self.requests
+                .lock()
+                .expect("requests mutex")
+                .push(request.clone());
+            let system = &request.system;
+            let content = if system.contains("compare an English passage") {
+                self.semantic.clone()
+            } else if system.contains("Return strict JSON patches only") {
+                self.proposal
+                    .clone()
+                    .unwrap_or_else(|| r#"{"patches":[]}"#.to_string())
+            } else if system.contains("Return strict JSON verdict only") {
+                self.verdict.clone().unwrap_or_else(|| {
+                    r#"{"approved":true,"confidence":0.95,"reason":"ok"}"#.to_string()
+                })
+            } else {
+                "yes".to_string()
+            };
+            if let Some(observer) = self.observer.as_ref()
+                && let Some(uid) = attempt_uid.as_deref()
+            {
+                observer.finish_attempt(
+                    uid,
+                    WireAttemptFinish {
+                        outcome: WireAttemptOutcome::Success,
+                        http_status: None,
+                        finish_reason: Some(FinishReason::Stop),
+                        retry_reason: None,
+                        latency_ms: 0,
+                        error_summary: None,
+                        input_tokens: Some(1),
+                        input_cached_tokens: Some(0),
+                        output_tokens: Some(1),
+                    },
+                );
+            }
+            Ok(CompletionResponse {
+                content,
+                input_tokens: Some(1),
+                input_cached_tokens: Some(0),
+                output_tokens: Some(1),
+                finish_reason: FinishReason::Stop,
+                provider_latency_ms: 0,
+                raw: serde_json::json!({}),
+            })
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                supports_json_response_format: true,
+                supports_usage_tokens: true,
+            }
+        }
+    }
+
+    struct ReviewFixture {
+        _dir: tempfile::TempDir,
+        db_path: PathBuf,
+        job_id: String,
+        input_path: PathBuf,
+        block_ids: Vec<String>,
+        segment_ids: Vec<String>,
+    }
+
+    fn build_epub(path: &Path, language: &str, paragraphs: &[&str]) {
+        let body = paragraphs
+            .iter()
+            .map(|paragraph| format!("<p>{paragraph}</p>"))
+            .collect::<String>();
+        let file = fs::File::create(path).expect("fixture EPUB creatable");
+        let mut zip = zip::ZipWriter::new(file);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+        zip.start_file("META-INF/container.xml", deflated).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+        zip.start_file("content.opf", deflated).unwrap();
+        zip.write_all(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">review-fixture</dc:identifier>
+    <dc:title></dc:title>
+    <dc:language>{language}</dc:language>
+  </metadata>
+  <manifest>
+    <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="chapter"/></spine>
+</package>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("chapter.xhtml", deflated).unwrap();
+        zip.write_all(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head></head>
+<body>{body}</body>
+</html>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn setup_job(
+        target: &str,
+        book_id: Option<&str>,
+        paragraphs: &[&str],
+        translations: &[&str],
+    ) -> (ReviewFixture, JobStore) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let input_path = dir.path().join("input.epub");
+        let output_path = dir.path().join("output.epub");
+        let db_path = dir.path().join("jobs.sqlite");
+        build_epub(&input_path, "en", paragraphs);
+        let store = JobStore::open(&db_path).expect("store opens");
+        let job = store
+            .create_job(CreateJob {
+                input: &input_path,
+                output: &output_path,
+                source_lang: Some("English"),
+                target_lang: target,
+                provider: "mock",
+                model: "mock",
+                base_url: None,
+                api_key_env: None,
+                book_id,
+                series_id: None,
+            })
+            .expect("job created");
+        let book = read_epub(&input_path).expect("fixture read");
+        assert_eq!(book.blocks.len(), paragraphs.len());
+        let mut segments = Vec::new();
+        let mut block_ids = Vec::new();
+        let mut segment_ids = Vec::new();
+        for (ordinal, block) in book.blocks.iter().enumerate() {
+            let seg_id = format!("seg_{ordinal:06}");
+            let block_id = block.id.0.clone();
+            let source_text = block_text(block);
+            segments.push(Segment {
+                id: SegmentId(seg_id.clone()),
+                section_id: SectionId("sec_000000".to_string()),
+                ordinal,
+                block_ids: vec![BlockId(block_id.clone())],
+                source: SegmentSource {
+                    text: source_text.clone(),
+                    blocks: vec![SegmentBlock {
+                        block_id: BlockId(block_id.clone()),
+                        kind: "paragraph".to_string(),
+                        text: source_text,
+                        text_runs: vec![SegmentTextRun {
+                            id: format!("run_{ordinal}"),
+                            text: String::new(),
+                        }],
+                        protected_spans: Vec::new(),
+                    }],
+                    token_estimate: 16,
+                },
+                context: SegmentContext::default(),
+                metadata: SegmentMetadata::default(),
+                constraints: SegmentConstraints::default(),
+                checksum: format!("checksum_{ordinal}"),
+            });
+            block_ids.push(block_id);
+            segment_ids.push(seg_id);
+        }
+        store
+            .insert_segments(&job.id, &segments, "v3", "mock", "mock", "cache")
+            .expect("segments inserted");
+        for (idx, (seg_id, block_id)) in segment_ids.iter().zip(block_ids.iter()).enumerate() {
+            let text = translations[idx];
+            let blocks = [BlockTranslation {
+                block_id: BlockId(block_id.clone()),
+                text: text.to_string(),
+            }];
+            store
+                .save_translation(SaveTranslation {
+                    job_id: &job.id,
+                    segment_id: seg_id,
+                    translated_text: text,
+                    blocks: &blocks,
+                    provider: "mock",
+                    model: "mock",
+                    prompt_version: "v3",
+                    input_tokens: Some(1),
+                    input_cached_tokens: Some(0),
+                    output_tokens: Some(1),
+                    tokens_estimated: false,
+                })
+                .expect("translation saved");
+        }
+        (
+            ReviewFixture {
+                _dir: dir,
+                db_path,
+                job_id: job.id,
+                input_path,
+                block_ids,
+                segment_ids,
+            },
+            store,
+        )
+    }
+
+    fn add_book_entity(
+        store: &JobStore,
+        book_id: &str,
+        source: &str,
+        target: &str,
+        gender: EntityGender,
+    ) {
+        store
+            .upsert_entities(&[NewEntity {
+                scope_kind: GlossaryScopeKind::Book,
+                scope_id: Some(book_id),
+                source_name: source,
+                target_name: target,
+                gender_target: Some(gender),
+                role: None,
+                notes: None,
+                source_language: "English",
+                target_language: "Russian",
+            }])
+            .expect("entity inserted");
+    }
+
+    fn add_book_glossary(store: &JobStore, book_id: &str, source: &str, target: &str) {
+        store
+            .upsert_glossary_terms(&[GlossaryTerm {
+                id: None,
+                scope_kind: GlossaryScopeKind::Book,
+                scope_id: Some(book_id.to_string()),
+                source_text: source.to_string(),
+                target_text: target.to_string(),
+                category: GlossaryCategory::Phrase,
+                notes: None,
+                case_sensitive: false,
+                always_active: false,
+                status: GlossaryStatus::Accepted,
+                source_language: "English".to_string(),
+                target_language: "Russian".to_string(),
+                source_count: 1,
+            }])
+            .expect("glossary inserted");
+    }
+
+    fn options<'a>() -> ReviewJobOptions<'a> {
+        ReviewJobOptions {
+            bible_path: None,
+            ru_syntax_model: None,
+            do_semantic: true,
+            do_patch: true,
+            do_decision: false,
+            gemini_proxy: None,
+            min_confidence: 0.65,
+            cancel_token: None,
+            human_stdout: false,
+            gemini_keys_override: Some(Vec::new()),
+        }
+    }
+
+    fn findings(store: &JobStore, job_id: &str) -> Vec<bookforge_store::StoredQaFinding> {
+        store
+            .segment_qa_findings(job_id)
+            .expect("findings readable")
+    }
+
+    #[tokio::test]
+    async fn f01_review_job_loads_sqlite_bible_and_emits_findings_and_patch() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-f01"),
+            &["Vashti met the alien."],
+            &["Вашти сказал да."],
+        );
+        add_book_entity(
+            &store,
+            "book-f01",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
+        add_book_glossary(&store, "book-f01", "alien", "чужой");
+        let provider = ScriptedReviewProvider::new("yes")
+            .with_proposal(
+                r#"{"patches":[{"bad_ru":"сказал","fixed_ru":"сказала","reason":"female gender agreement","src_quote":"Vashti said","category":"grammar","severity":"HIGH"}]}"#,
+            )
+            .with_verdict(r#"{"approved":true,"confidence":0.95,"reason":"fixes gender"}"#);
+        let outcome = run_review_job_with_provider(
+            &store,
+            &fixture.job_id,
+            &provider,
+            "scripted/test",
+            options(),
+        )
+        .await
+        .expect("review stage succeeds");
+
+        assert_eq!(outcome.report.blocks_audited, 1);
+        assert_eq!(outcome.report.patches_applied, 1);
+        assert_eq!(outcome.applied_patches[0].text, "Вашти сказала да.");
+
+        let saved = findings(&store, &fixture.job_id);
+        let kinds: Vec<String> = saved.iter().map(|f| f.kind.clone()).collect();
+        assert!(
+            kinds.contains(&"editorial_ruqa_gender_slip".to_string()),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|kind| kind.contains("glossary")),
+            "expected GLOSSARY-* finding, got {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"editorial_ruqa_patch_suggestion".to_string()),
+            "{kinds:?}"
+        );
+        // The approved patch text is what the final EPUB rebuild consumes.
+        let book = read_epub(&fixture.input_path).expect("fixture read");
+        let blocks = [BlockTranslation {
+            block_id: BlockId(fixture.block_ids[0].clone()),
+            text: outcome.applied_patches[0].text.clone(),
+        }];
+        let output = fixture._dir.path().join("patched.epub");
+        bookforge_epub::rebuild_epub_with_report(
+            &book,
+            &blocks,
+            &output,
+            &bookforge_epub::RebuildOptions {
+                target_language: Some("Russian".to_string()),
+                ..bookforge_epub::RebuildOptions::default()
+            },
+        )
+        .expect("patched EPUB rebuilds");
+        let rebuilt = read_epub(&output).expect("patched EPUB read");
+        let text = block_text(&rebuilt.blocks[0]);
+        assert!(text.contains("Вашти сказала да."), "{text}");
+    }
+
+    #[tokio::test]
+    async fn f02_decision_skipped_without_gemini_keys_runs_semantic_and_patch() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["Vashti said yes."],
+            &["Вашти сказала да."],
+        );
+        let provider = ScriptedReviewProvider::new("no")
+            .with_proposal(
+                r#"{"patches":[{"bad_ru":"сказала","fixed_ru":"ответила","reason":"style variant","src_quote":"","category":"style","severity":"LOW"}]}"#,
+            )
+            .with_verdict(r#"{"approved":true,"confidence":0.91,"reason":"natural"}"#);
+        let mut opts = options();
+        opts.do_decision = true;
+        opts.gemini_keys_override = Some(Vec::new());
+        let outcome =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+                .await
+                .expect("review stage succeeds without Gemini keys");
+
+        assert_eq!(outcome.report.decision_status, "skipped (no Gemini key)");
+        assert_eq!(outcome.report.semantic_status, "ran");
+        assert_eq!(outcome.report.patch_status, "ran");
+        assert_eq!(outcome.report.patches_applied, 1);
+        let kinds: Vec<String> = findings(&store, &fixture.job_id)
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert!(
+            kinds.contains(&"editorial_ruqa_semantic_mismatch".to_string()),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"editorial_ruqa_patch_suggestion".to_string()),
+            "{kinds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn f03_review_job_preserves_editorial_dc_findings() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-f03"),
+            &["Vashti met the alien."],
+            &["Вашти сказал да."],
+        );
+        add_book_entity(
+            &store,
+            "book-f03",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
+        let block_id = fixture.block_ids[0].as_str();
+        let seg_id = fixture.segment_ids[0].as_str();
+        store
+            .replace_editorial_findings_in_namespace(
+                &fixture.job_id,
+                "editorial_dc",
+                &[EditorialQaFindingInput {
+                    segment_id: seg_id,
+                    block_id: Some(block_id),
+                    kind: "mistranslation",
+                    severity: "high",
+                    message: "double-check finding",
+                    source_excerpt: None,
+                    translation_excerpt: None,
+                    suggested_translation: None,
+                    reviewer_model: Some("double-check"),
+                }],
+            )
+            .expect("dc finding inserted");
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_patch = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+            .await
+            .expect("review stage succeeds");
+        let kinds: Vec<String> = findings(&store, &fixture.job_id)
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert!(
+            kinds.contains(&"editorial_dc_mistranslation".to_string()),
+            "double-check finding was wiped: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"editorial_ruqa_gender_slip".to_string()),
+            "{kinds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn f04_semantic_fallback_calls_provider_once_per_block_without_duplicates() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["Vashti said hello.", "Vashti said goodbye."],
+            &["Вашти сказала привет.", "Вашти сказала пока."],
+        );
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_patch = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+            .await
+            .expect("review stage succeeds");
+        let requests = provider.requests.lock().expect("requests mutex").clone();
+        let semantic_calls = requests
+            .iter()
+            .filter(|request| request.system.contains("compare an English passage"))
+            .count();
+        assert_eq!(
+            semantic_calls, 2,
+            "one semantic call per block, no duplicates"
+        );
+        assert!(
+            requests.iter().all(|request| !request
+                .system
+                .contains("correcting translations that failed audit")),
+            "ru-full path must not call blind correct_batch"
+        );
+        assert!(
+            requests.len() <= 2,
+            "no extra duplicate QA pass: {}",
+            requests.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn f05_review_job_findings_carry_real_block_id() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-f05"),
+            &["Vashti met the alien."],
+            &["Вашти сказал да."],
+        );
+        add_book_entity(
+            &store,
+            "book-f05",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_patch = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+            .await
+            .expect("review stage succeeds");
+        let saved: Vec<_> = findings(&store, &fixture.job_id)
+            .into_iter()
+            .filter(|f| f.kind.starts_with("editorial_ruqa_"))
+            .collect();
+        assert!(!saved.is_empty());
+        for finding in saved {
+            assert_eq!(
+                finding.block_id.as_deref(),
+                Some(fixture.block_ids[0].as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f06_review_stage_honors_request_budget_and_cancel_token() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["Vashti said hello.", "Vashti said goodbye."],
+            &["Вашти сказала привет.", "Вашти сказала пока."],
+        );
+        let prior = store
+            .job_attempt_ledger_summary(&fixture.job_id)
+            .expect("prior ledger");
+        let ledger = crate::accounting::JobLedgerHandle::new_with_budget(
+            store.path().to_path_buf(),
+            fixture.job_id.clone(),
+            bookforge_core::JobBudgetSnapshot {
+                max_requests: Some(1),
+                max_tokens: None,
+                max_cost_micros: None,
+            },
+            &prior,
+            None,
+            Arc::new(bookforge_core::NullProgressSink),
+        );
+        let provider = ScriptedReviewProvider::new("yes")
+            .with_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
+        let mut opts = options();
+        opts.do_patch = false;
+        let error =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+                .await
+                .expect_err("budget should stop the review stage");
+        assert!(
+            error.to_string().to_lowercase().contains("budget"),
+            "{error:#}"
+        );
+        let calls = provider.requests.lock().expect("requests mutex").len();
+        assert!(calls <= 1, "budget allowed more than 1 request: {calls}");
+
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let cancel_provider = ScriptedReviewProvider::new("yes").with_cancel(token.clone());
+        let mut cancel_opts = options();
+        cancel_opts.do_patch = false;
+        cancel_opts.cancel_token = Some(token);
+        let cancelled = run_review_job_with_provider(
+            &store,
+            &fixture.job_id,
+            &cancel_provider,
+            "scripted/test",
+            cancel_opts,
+        )
+        .await
+        .expect_err("cancelled review stage must stop");
+        assert!(cancelled.to_string().contains("cancelled"), "{cancelled:#}");
+        assert!(
+            cancel_provider
+                .requests
+                .lock()
+                .expect("requests mutex")
+                .is_empty(),
+            "cancel token must prevent provider calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn f16_shared_protected_latin_suppresses_false_latin_findings() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-f16"),
+            &["alien clay."],
+            &["alien глина."],
+        );
+        add_book_glossary(&store, "book-f16", "alien", "чужой");
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+            .await
+            .expect("review stage succeeds");
+        let kinds: Vec<String> = findings(&store, &fixture.job_id)
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert!(
+            kinds
+                .iter()
+                .all(|kind| !kind.to_lowercase().contains("script")),
+            "protected_latin term alien must not raise SCRIPT-LATIN: {kinds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lit22_style_card_speech_reaches_patch_judge_prompts() {
+        let (fixture, store) = setup_job("Russian", None, &["Mary spoke."], &["Мари сказала да."]);
+        let dir = tempfile::tempdir().expect("bible dir");
+        let bible_path = dir.path().join("bible.json");
+        fs::write(
+            &bible_path,
+            serde_json::to_string(&serde_json::json!({
+                "narrative_voice": "первое лицо, сухой ритм",
+                "style_note": "короткие реплики",
+                "characters": [{
+                    "name_en": "Mary",
+                    "name_ru": "Мари",
+                    "gender": "f",
+                    "speech": "говорит отрывисто, с героем на вы"
+                }]
+            }))
+            .expect("bible json"),
+        )
+        .expect("bible written");
+        let provider = ScriptedReviewProvider::new("no")
+            .with_proposal(
+                r#"{"patches":[{"bad_ru":"сказала","fixed_ru":"ответила","reason":"voice","src_quote":"","category":"style","severity":"LOW"}]}"#,
+            )
+            .with_verdict(r#"{"approved":true,"confidence":0.9,"reason":"keeps voice"}"#);
+        let mut opts = options();
+        opts.bible_path = Some(&bible_path);
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "scripted/test", opts)
+            .await
+            .expect("review stage succeeds");
+        let requests = provider.requests.lock().expect("requests mutex").clone();
+        let patch_requests: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request.system.contains("Return strict JSON patches only")
+                    || request.system.contains("Return strict JSON verdict only")
+            })
+            .collect();
+        assert!(
+            !patch_requests.is_empty(),
+            "expected patch propose + judge calls"
+        );
+        for request in patch_requests {
+            assert!(
+                request.user.contains("говорит отрывисто, с героем на вы"),
+                "style card speech missing from patch_judge prompt: {}",
+                request.user
+            );
+        }
+        // Decision request serialization is covered by build_decision_input test
+        // in bookforge-llm; here the same style card flows into both judge paths.
+        let style_card = build_style_card(
+            &load_bible_context(
+                &store,
+                &store.get_job(&fixture.job_id).unwrap().unwrap(),
+                Some(&bible_path),
+            )
+            .expect("bible context"),
+            "Mary spoke.",
+            "Мари сказала да.",
+        );
+        let decision_input = bookforge_llm::gemini_decisions::build_decision_input(
+            "Mary spoke.",
+            "Мари сказала да.",
+            &style_card,
+        );
+        assert!(decision_input.contains("говорит отрывисто, с героем на вы"));
+    }
+
+    #[test]
+    fn f63_review_job_rejects_non_russian_job() {
+        let (fixture, store) = setup_job("French", None, &["Bonjour."], &["Bonjour."]);
+        drop(store);
+        let error = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(run_review_job(
+                &fixture.job_id,
+                Some(&fixture.db_path),
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                false,
+                0.65,
+            ))
+            .expect_err("non-Russian job must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("requires a Russian target job"),
+            "{message}"
+        );
+        assert!(message.contains("French"), "{message}");
+    }
 }

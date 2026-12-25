@@ -29,7 +29,7 @@ pub(super) async fn finish_translation_pipeline<P>(
     >,
 ) -> Result<()>
 where
-    P: LlmProvider + Clone,
+    P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
 {
     translations.sort_by_key(|t| t.ordinal);
 
@@ -185,6 +185,60 @@ where
         return Ok(());
     }
 
+    // D1/F01/F64: the coherent `--ru-full` editorial stage runs BEFORE the
+    // final EPUB publication, with ledger observer + cancellation attached.
+    if cli_args.ru_full {
+        let review_provider = provider
+            .clone()
+            .attach_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Qa));
+        match apply_ru_full_review_stage(
+            &review_provider,
+            cancel_token,
+            cli_args,
+            translations,
+            store,
+            job,
+            run_config,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(err) => {
+                if let Some(reason) = ledger.budget_exceeded_reason() {
+                    crate::accounting::finalize_budget_exceeded_stop(
+                        store,
+                        &job.id,
+                        &reason,
+                        human_stdout_enabled(cli_args.ui),
+                    )?;
+                    return Ok(());
+                }
+                if cancel_token.is_cancelled() {
+                    let _ = store.mark_job_interrupted(&job.id);
+                    if human_stdout_enabled(cli_args.ui) {
+                        eprintln!();
+                        eprintln!("Interrupted by user.");
+                        eprintln!("Your progress has been saved to job: {}", job.id);
+                    }
+                    crate::exit_code::request(crate::exit_code::INTERRUPTED);
+                    return Ok(());
+                }
+                if human_stdout_enabled(cli_args.ui) {
+                    eprintln!(
+                        "warn: automatic ru-qa review-job failed for job {}: {err}",
+                        job.id
+                    );
+                } else {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        error = %err,
+                        "automatic ru-qa review-job failed"
+                    );
+                }
+            }
+        }
+    }
+
     // The performance report reads the JSONL log while the reporter is still running.
     progress.flush().await?;
     let _publication = crate::commands::output::lock_job(store, &job.id)?;
@@ -218,6 +272,20 @@ where
             return Ok(());
         }
     }
+    if cli_args.ru_full {
+        let passport_path = config.output.with_extension("passport.json");
+        if let Err(err) = crate::commands::ru_qa::write_epub_passport(
+            &job.input_path,
+            &config.output,
+            &passport_path,
+        ) {
+            tracing::warn!(
+                job_id = %job.id,
+                error = %err,
+                "ru-full acceptance passport write failed"
+            );
+        }
+    }
     let summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' summary unavailable", job.id))?;
@@ -244,6 +312,88 @@ where
     }
 
     Ok(())
+}
+
+/// D1/F01: run the coherent RU editorial stage (pure-Rust QA + screener +
+/// surgical patch_judge) against the job store and apply approved patches to
+/// the in-memory translations used by the final EPUB rebuild.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_ru_full_review_stage<P: LlmProvider>(
+    provider: &P,
+    cancel_token: &tokio_util::sync::CancellationToken,
+    cli_args: &TranslateArgs,
+    translations: &mut [SegmentTranslation],
+    store: &JobStore,
+    job: &JobRecord,
+    run_config: &TranslationRunConfig,
+) -> Result<crate::commands::ru_qa::ReviewJobReport> {
+    let options = crate::commands::ru_qa::ReviewJobOptions {
+        bible_path: None,
+        ru_syntax_model: None,
+        do_semantic: true,
+        do_patch: true,
+        do_decision: run_config.provider != "mock",
+        gemini_proxy: None,
+        min_confidence: 0.65,
+        cancel_token: Some(cancel_token.clone()),
+        human_stdout: false,
+        gemini_keys_override: None,
+    };
+    let label = format!("{}/{}", run_config.provider, run_config.model);
+    let outcome = crate::commands::ru_qa::run_review_job_with_provider(
+        store, &job.id, provider, &label, options,
+    )
+    .await?;
+    let changed = apply_review_patches_to_translations(translations, &outcome.applied_patches);
+    if !changed.is_empty() {
+        persist_corrected_translations(store, &job.id, run_config, translations, &changed)?;
+    }
+    for line in ru_full_review_stdout_lines(cli_args.ui, &job.id, &outcome.report, true) {
+        println!("{line}");
+    }
+    Ok(outcome.report)
+}
+
+/// F64: `--ui json` must keep stdout as pure JSONL, so the automatic review
+/// stage emits its human summary line only for human-facing UIs.
+pub(crate) fn ru_full_review_stdout_lines(
+    ui: crate::progress::UiMode,
+    job_id: &str,
+    report: &crate::commands::ru_qa::ReviewJobReport,
+    rusyntax_on: bool,
+) -> Vec<String> {
+    if human_stdout_enabled(ui) {
+        vec![report.summary_line(job_id, rusyntax_on)]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn apply_review_patches_to_translations(
+    translations: &mut [SegmentTranslation],
+    patches: &[crate::commands::ru_qa::AppliedBlockPatch],
+) -> Vec<String> {
+    let mut changed = std::collections::BTreeSet::new();
+    for patch in patches {
+        let Some(translation) = translations
+            .iter_mut()
+            .find(|translation| translation.segment_id.0 == patch.segment_id)
+        else {
+            continue;
+        };
+        let Some(block) = translation
+            .blocks
+            .iter_mut()
+            .find(|block| block.block_id.0 == patch.block_id)
+        else {
+            continue;
+        };
+        if block.text != patch.text {
+            block.text = patch.text.clone();
+            changed.insert(translation.segment_id.0.clone());
+        }
+    }
+    changed.into_iter().collect()
 }
 
 pub(super) async fn wait_for_finalize_stage_control(

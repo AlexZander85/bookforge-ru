@@ -244,17 +244,14 @@ impl GeminiDecisionClient {
 
     /// Evaluates one EN→RU pair across 6 calibrated quality axes in a single
     /// request (shared input billed once, zero output tokens).
+    /// `glossary_hint` carries the glossary + compressed Book Bible style card.
     pub async fn evaluate_translation_pair(
         &self,
         src_en: &str,
         tgt_ru: &str,
         glossary_hint: &str,
     ) -> Result<TranslationDecisionReport, LlmError> {
-        let mut input = format!("EN:\n{src_en}\n\nRU:\n{tgt_ru}");
-        if !glossary_hint.trim().is_empty() {
-            input.push_str("\n\nGLOSSARY/GENDER:\n");
-            input.push_str(glossary_hint.trim());
-        }
+        let input = build_decision_input(src_en, tgt_ru, glossary_hint);
         let questions = json!({
             "has_omission": {
                 "type": "noul",
@@ -313,9 +310,21 @@ impl GeminiDecisionClient {
         fixed_ru: &str,
         reason: &str,
     ) -> Result<(bool, f64), LlmError> {
-        let input = format!(
-            "EN:\n{src_en}\n\nBAD_RU:\n{bad_ru}\n\nFIXED_RU:\n{fixed_ru}\n\nREASON:\n{reason}"
-        );
+        self.judge_patch_calibrated_with_context(src_en, bad_ru, fixed_ru, reason, "")
+            .await
+    }
+
+    /// Calibrated patch judge with the glossary, compressed style card, and
+    /// ±1 sentence context serialized into the request input.
+    pub async fn judge_patch_calibrated_with_context(
+        &self,
+        src_en: &str,
+        bad_ru: &str,
+        fixed_ru: &str,
+        reason: &str,
+        context_hint: &str,
+    ) -> Result<(bool, f64), LlmError> {
+        let input = build_patch_judge_input(src_en, bad_ru, fixed_ru, reason, context_hint);
         let questions = json!({
             "approve_patch": {
                 "type": "noul",
@@ -332,9 +341,49 @@ impl GeminiDecisionClient {
     }
 }
 
+pub fn build_decision_input(src_en: &str, tgt_ru: &str, glossary_hint: &str) -> String {
+    let mut input = format!("EN:\n{src_en}\n\nRU:\n{tgt_ru}");
+    if !glossary_hint.trim().is_empty() {
+        input.push_str("\n\nGLOSSARY / STYLE CARD:\n");
+        input.push_str(glossary_hint.trim());
+    }
+    input
+}
+
+pub fn build_patch_judge_input(
+    src_en: &str,
+    bad_ru: &str,
+    fixed_ru: &str,
+    reason: &str,
+    context_hint: &str,
+) -> String {
+    let mut input =
+        format!("EN:\n{src_en}\n\nBAD_RU:\n{bad_ru}\n\nFIXED_RU:\n{fixed_ru}\n\nREASON:\n{reason}");
+    if !context_hint.trim().is_empty() {
+        input.push_str("\n\nGLOSSARY / STYLE CARD:\n");
+        input.push_str(context_hint.trim());
+    }
+    input
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_and_patch_inputs_serialize_style_card_speech() {
+        let style_card = "Character speech — Мари: говорит отрывисто, с героем на вы.";
+        let decision = build_decision_input("Mary spoke.", "Мари сказала.", style_card);
+        assert!(decision.contains("Мари: говорит отрывисто"));
+        let patch = build_patch_judge_input(
+            "Mary spoke.",
+            "Мари сказал.",
+            "Мари сказала.",
+            "gender",
+            style_card,
+        );
+        assert!(patch.contains("Мари: говорит отрывисто"));
+    }
 
     #[test]
     fn tpm_bucket_throttles_when_over_50k() {

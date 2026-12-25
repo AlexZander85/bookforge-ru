@@ -460,19 +460,45 @@ impl JobStore {
         Ok(inserted)
     }
 
-    /// Replace the editorial-review findings (`editorial_*`) for a job without
-    /// disturbing deterministic or `llm_*` QA findings.
+    /// Replace the legacy editorial-review findings (`editorial_*`) for a job
+    /// without disturbing deterministic, `llm_*`, or namespaced
+    /// `editorial_dc_*` / `editorial_ruqa_*` QA findings.
     pub fn replace_editorial_findings(
         &self,
         job_id: &str,
         findings: &[EditorialQaFindingInput<'_>],
     ) -> Result<usize> {
+        self.replace_editorial_findings_in_namespace(job_id, "editorial", findings)
+    }
+
+    /// Replace editorial findings for one namespace (`editorial`,
+    /// `editorial_dc`, `editorial_ruqa`) without touching any other producer's
+    /// findings.
+    pub fn replace_editorial_findings_in_namespace(
+        &self,
+        job_id: &str,
+        namespace: &str,
+        findings: &[EditorialQaFindingInput<'_>],
+    ) -> Result<usize> {
+        let namespace = normalize_editorial_namespace(namespace);
         let mut conn = self.conn.borrow_mut();
         let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM qa_findings WHERE job_id = ?1 AND kind GLOB 'editorial_*'",
-            params![job_id],
-        )?;
+        if namespace == "editorial" {
+            tx.execute(
+                "DELETE FROM qa_findings
+                 WHERE job_id = ?1
+                   AND kind GLOB 'editorial_*'
+                   AND kind NOT GLOB 'editorial_dc_*'
+                   AND kind NOT GLOB 'editorial_ruqa_*'",
+                params![job_id],
+            )?;
+        } else {
+            let glob = format!("{namespace}_*");
+            tx.execute(
+                "DELETE FROM qa_findings WHERE job_id = ?1 AND kind GLOB ?2",
+                params![job_id, glob],
+            )?;
+        }
 
         let mut inserted = 0usize;
         for (index, item) in findings.iter().enumerate() {
@@ -487,10 +513,10 @@ impl JobStore {
                 continue;
             }
 
-            let kind = editorial_finding_kind(item.kind);
+            let kind = editorial_finding_kind_in(&namespace, item.kind);
             let severity = llm_finding_severity(item.severity);
             let hash = stable_hash(&format!(
-                "{job_id}\u{1f}editorial\u{1f}{}\u{1f}{}\u{1f}{kind}\u{1f}{index}",
+                "{job_id}\u{1f}{namespace}\u{1f}{}\u{1f}{}\u{1f}{kind}\u{1f}{index}",
                 item.segment_id,
                 item.block_id.unwrap_or("")
             ));
@@ -709,13 +735,36 @@ fn row_to_stored_qa_finding(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredQ
     })
 }
 
-fn editorial_finding_kind(kind: &str) -> String {
-    let cleaned = kind.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-    let stripped = cleaned.trim_start_matches("editorial_");
-    if stripped.is_empty() {
-        "editorial_other".to_string()
+fn normalize_editorial_namespace(namespace: &str) -> String {
+    let cleaned = namespace
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_");
+    if cleaned.starts_with("editorial") {
+        cleaned
     } else {
-        format!("editorial_{stripped}")
+        format!("editorial_{cleaned}")
+    }
+}
+
+fn editorial_finding_kind_in(namespace: &str, kind: &str) -> String {
+    let cleaned = kind.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    let mut stripped = cleaned.trim_start_matches("editorial_");
+    let suffix = namespace
+        .strip_prefix("editorial")
+        .unwrap_or("")
+        .trim_start_matches('_');
+    if !suffix.is_empty()
+        && let Some(rest) = stripped
+            .strip_prefix(suffix)
+            .and_then(|rest| rest.strip_prefix('_'))
+    {
+        stripped = rest;
+    }
+    if stripped.is_empty() {
+        format!("{namespace}_other")
+    } else {
+        format!("{namespace}_{stripped}")
     }
 }
 
@@ -927,6 +976,91 @@ mod llm_findings_tests {
                 .expect("lookup after delete")
                 .is_none()
         );
+
+        drop(store);
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn editorial_dc_and_ruqa_namespaces_do_not_wipe_each_other() {
+        let db_path = temp_db_path();
+        let store = JobStore::open(&db_path).expect("store opens");
+        {
+            let conn = store.conn.borrow();
+            conn.execute(
+                "INSERT INTO jobs
+                 (id, input_hash, target_lang, provider, model, status, created_at, updated_at)
+                 VALUES ('job_ns', 'hash', 'Russian', 'mock', 'mock', 'succeeded', 'now', 'now')",
+                [],
+            )
+            .expect("job fixture inserts");
+            conn.execute(
+                "INSERT INTO segments
+                 (id, job_id, section_id, ordinal, source_hash, prompt_version,
+                  provider, model, status)
+                 VALUES ('seg_0', 'job_ns', 'sec_0', 0, 'hash', 'v3',
+                         'mock', 'mock', 'succeeded')",
+                [],
+            )
+            .expect("segment fixture inserts");
+        }
+
+        fn input<'a>(kind: &'a str, message: &'a str) -> EditorialQaFindingInput<'a> {
+            EditorialQaFindingInput {
+                segment_id: "seg_0",
+                block_id: Some("b_000001"),
+                kind,
+                severity: "high",
+                message,
+                source_excerpt: None,
+                translation_excerpt: None,
+                suggested_translation: None,
+                reviewer_model: Some("mock"),
+            }
+        }
+        store
+            .replace_editorial_findings_in_namespace(
+                "job_ns",
+                "editorial_dc",
+                &[input("mistranslation", "double-check finding")],
+            )
+            .expect("dc findings write");
+        store
+            .replace_editorial_findings_in_namespace(
+                "job_ns",
+                "editorial_ruqa",
+                &[input("gender_slip", "review-job finding")],
+            )
+            .expect("ruqa findings write");
+
+        let kinds: Vec<String> = store
+            .segment_qa_findings("job_ns")
+            .expect("findings read")
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert!(
+            kinds.contains(&"editorial_dc_mistranslation".to_string()),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"editorial_ruqa_gender_slip".to_string()),
+            "{kinds:?}"
+        );
+
+        // Rewriting the legacy namespace must not touch either producer.
+        store
+            .replace_editorial_findings("job_ns", &[input("style", "editorial review finding")])
+            .expect("legacy findings write");
+        let kinds: Vec<String> = store
+            .segment_qa_findings("job_ns")
+            .expect("findings read")
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert!(kinds.contains(&"editorial_dc_mistranslation".to_string()));
+        assert!(kinds.contains(&"editorial_ruqa_gender_slip".to_string()));
+        assert!(kinds.contains(&"editorial_style".to_string()));
 
         drop(store);
         let _ = fs::remove_file(db_path);

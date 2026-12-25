@@ -59,8 +59,9 @@ pub use multi_key::{
 };
 pub use patch_judge::{
     EditorialPatch, JudgeVerdict, PatchApplyResult, PatchOutcome, PatchStatus,
-    apply_verified_patches, build_judge_patch_prompt, build_propose_patches_prompt,
-    parse_judge_verdict, parse_patches,
+    apply_verified_patches, apply_verified_patches_with_verdicts, build_judge_patch_prompt,
+    build_judge_patch_prompt_with_context, build_propose_patches_prompt, parse_judge_verdict,
+    parse_patches, patch_context_window,
 };
 pub use prompt::{PromptLibrary, PromptTemplate, Rendered, Substitutions};
 pub use ru_prompts::{

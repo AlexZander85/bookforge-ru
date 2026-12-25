@@ -124,8 +124,77 @@ pub fn parse_patches(raw: &str, max_patches: usize) -> Vec<EditorialPatch> {
         .collect()
 }
 
+/// Sentence boundaries used for the ±1 sentence judge context.
+fn sentence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut iter = text.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let boundary = matches!(ch, '.' | '!' | '?' | '…');
+        if !boundary {
+            continue;
+        }
+        let mut end = idx + ch.len_utf8();
+        while let Some(&(next_idx, next_ch)) = iter.peek() {
+            if matches!(next_ch, '.' | '!' | '?' | '…') {
+                end = next_idx + next_ch.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let next_is_space = iter.peek().is_none_or(|(_, c)| c.is_whitespace());
+        if next_is_space && end > start {
+            ranges.push((start, end));
+            start = end;
+        }
+    }
+    if start < text.len() {
+        ranges.push((start, text.len()));
+    }
+    if ranges.is_empty() && !text.is_empty() {
+        ranges.push((0, text.len()));
+    }
+    ranges
+}
+
+/// Verbatim ±`radius` sentence window around `needle` inside `draft_ru`.
+pub fn patch_context_window(draft_ru: &str, needle: &str, radius: usize) -> String {
+    let Some(needle_start) = draft_ru.find(needle) else {
+        return draft_ru.trim().to_string();
+    };
+    let needle_end = needle_start + needle.len();
+    let ranges = sentence_ranges(draft_ru);
+    if ranges.is_empty() {
+        return draft_ru.trim().to_string();
+    }
+    let first = ranges
+        .iter()
+        .position(|(_, end)| *end > needle_start)
+        .unwrap_or(0);
+    let last = ranges
+        .iter()
+        .rposition(|(start, _)| *start < needle_end)
+        .unwrap_or(ranges.len() - 1)
+        .max(first);
+    let from = first.saturating_sub(radius);
+    let to = (last + radius).min(ranges.len() - 1);
+    draft_ru[ranges[from].0..ranges[to].1].trim().to_string()
+}
+
 pub fn build_judge_patch_prompt(
     src_text: &str,
+    patch: &EditorialPatch,
+    glossary_block: &str,
+) -> String {
+    build_judge_patch_prompt_with_context(src_text, None, patch, glossary_block)
+}
+
+/// Judge prompt with the ±1 sentence draft context and the compressed style
+/// card/glossary carried in `glossary_block`.
+pub fn build_judge_patch_prompt_with_context(
+    src_text: &str,
+    draft_ru: Option<&str>,
     patch: &EditorialPatch,
     glossary_block: &str,
 ) -> String {
@@ -136,7 +205,10 @@ pub fn build_judge_patch_prompt(
         r#"OUTPUT: Strict JSON {"approved": true/false, "confidence": 0.0..1.0, "reason": "..."}."#.to_string(),
     ];
     if !glossary_block.trim().is_empty() {
-        parts.push(format!("\nGLOSSARY:\n{}", glossary_block.trim()));
+        parts.push(format!(
+            "\nGLOSSARY / STYLE CARD:\n{}",
+            glossary_block.trim()
+        ));
     }
     if !patch.src_quote.trim().is_empty() {
         parts.push(format!(
@@ -146,6 +218,14 @@ pub fn build_judge_patch_prompt(
     } else {
         let preview: String = src_text.trim().chars().take(4000).collect();
         parts.push(format!("\nORIGINAL_EN:\n{preview}"));
+    }
+    if let Some(draft) = draft_ru {
+        let window = patch_context_window(draft, &patch.bad_ru, 1);
+        if !window.trim().is_empty() {
+            parts.push(format!(
+                "\nNEIGHBORING_CONTEXT (±1 sentence around BAD_RU):\n{window}"
+            ));
+        }
     }
     parts.push(format!("\nBAD_RU:\n{}", patch.bad_ru));
     parts.push(format!("\nFIXED_RU:\n{}", patch.fixed_ru));
@@ -175,6 +255,32 @@ pub fn parse_judge_verdict(raw: &str) -> JudgeVerdict {
         v.reason = "no_reason".into();
     }
     v
+}
+
+/// Apply patches using pre-computed verdicts keyed by the stable patch
+/// identity `(bad_ru, fixed_ru)` instead of positional indices. A missing
+/// verdict fails closed and rejects the patch.
+pub fn apply_verified_patches_with_verdicts(
+    draft_ru: &str,
+    patches: Vec<EditorialPatch>,
+    verdicts: &std::collections::HashMap<(String, String), JudgeVerdict>,
+    min_confidence: f64,
+) -> PatchApplyResult {
+    apply_verified_patches(
+        draft_ru,
+        patches,
+        |patch| {
+            verdicts
+                .get(&(patch.bad_ru.clone(), patch.fixed_ru.clone()))
+                .cloned()
+                .unwrap_or_else(|| JudgeVerdict {
+                    approved: false,
+                    reason: "missing_verdict".into(),
+                    confidence: 0.0,
+                })
+        },
+        min_confidence,
+    )
 }
 
 pub fn apply_verified_patches<F>(
@@ -260,6 +366,92 @@ mod tests {
         );
         assert!(ok.approved);
         assert_eq!(ok.confidence, 0.9);
+    }
+
+    #[test]
+    fn verdicts_are_matched_by_patch_identity_not_by_index() {
+        let draft = "Альфа. Бета. Бета. Гамма.";
+        let patches = vec![
+            patch("Альфа", "Альфа2"),
+            patch("Бета", "Бета2"),
+            patch("Гамма", "Гамма2"),
+        ];
+        let mut verdicts = std::collections::HashMap::new();
+        verdicts.insert(
+            ("Альфа".into(), "Альфа2".into()),
+            JudgeVerdict {
+                approved: true,
+                reason: "A ok".into(),
+                confidence: 0.95,
+            },
+        );
+        verdicts.insert(
+            ("Бета".into(), "Бета2".into()),
+            JudgeVerdict {
+                approved: true,
+                reason: "B ok".into(),
+                confidence: 0.99,
+            },
+        );
+        verdicts.insert(
+            ("Гамма".into(), "Гамма2".into()),
+            JudgeVerdict {
+                approved: false,
+                reason: "C rejected".into(),
+                confidence: 0.95,
+            },
+        );
+        let result = apply_verified_patches_with_verdicts(draft, patches, &verdicts, 0.6);
+        assert_eq!(result.applied, 1);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.rejected, 1);
+        assert_eq!(result.text, "Альфа2. Бета. Бета. Гамма.");
+        let outcome = |bad: &str| {
+            result
+                .outcomes
+                .iter()
+                .find(|o| o.patch.bad_ru == bad)
+                .unwrap_or_else(|| panic!("missing outcome for {bad}"))
+        };
+        assert_eq!(outcome("Альфа").status, PatchStatus::Applied);
+        assert_eq!(outcome("Бета").status, PatchStatus::SkippedAmbiguous);
+        let c = outcome("Гамма");
+        assert_eq!(c.status, PatchStatus::Rejected);
+        assert_eq!(c.verdict.as_ref().unwrap().reason, "C rejected");
+        assert!(!c.verdict.as_ref().unwrap().approved);
+    }
+
+    #[test]
+    fn judge_prompt_includes_one_sentence_context_and_style_card() {
+        let draft =
+            "Первое далёкое предложение. Второе предложение. Вашти сказал да. Четвёртое тут.";
+        let patch = patch("Вашти сказал", "Вашти сказала");
+        let prompt = build_judge_patch_prompt_with_context(
+            "Vashti said yes.",
+            Some(draft),
+            &patch,
+            "Style card: Мари говорит отрывисто, с героем на вы.",
+        );
+        assert!(prompt.contains("NEIGHBORING_CONTEXT"));
+        assert!(prompt.contains("Второе предложение."));
+        assert!(prompt.contains("Вашти сказал да."));
+        assert!(prompt.contains("Четвёртое тут."));
+        assert!(!prompt.contains("Первое далёкое"));
+        assert!(prompt.contains("Мари говорит отрывисто"));
+        let window = patch_context_window(draft, "Вашти сказал", 1);
+        assert!(window.contains("Второе предложение."));
+        assert!(window.contains("Четвёртое тут."));
+    }
+
+    fn patch(bad: &str, fixed: &str) -> EditorialPatch {
+        EditorialPatch {
+            bad_ru: bad.into(),
+            fixed_ru: fixed.into(),
+            reason: "fix".into(),
+            src_quote: String::new(),
+            category: "grammar".into(),
+            severity: "HIGH".into(),
+        }
     }
 
     #[test]

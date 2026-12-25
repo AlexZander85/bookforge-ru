@@ -17,6 +17,8 @@ Rules:
 - Return each item's complete corrected translation, including all unaffected prose.
 - Do not alter correct formatting.
 
+{{style_guide_block}}{{entity_agreement_block}}{{glossary_block}}
+
 Return exactly:
 {"items":[{"id":"...","corrected_translation":"..."}]}
 
