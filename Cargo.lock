@@ -396,6 +396,7 @@ dependencies = [
  "anyseg",
  "enmorph",
  "ensyntax",
+ "flate2",
  "regex",
  "rumorph",
  "rusyntax",

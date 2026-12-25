@@ -55,6 +55,7 @@ mod jobs;
 mod options;
 mod pdf_ingest;
 mod security;
+mod settings;
 mod styles;
 mod translation;
 
@@ -91,6 +92,7 @@ const ELEVENLABS_VOICE_TIMEOUT_SECONDS: u64 = 10;
 /// runs read a key from when one is configured in the operator's environment.
 const PROVIDER_KEY_ENVS: &[(&str, &str)] = &[
     ("deepseek", "DEEPSEEK_API_KEY"),
+    ("tokenharbor", "TOKENHARBOR_API_KEY"),
     ("openrouter", "OPENROUTER_API_KEY"),
     ("anthropic", "ANTHROPIC_API_KEY"),
     ("gemini", "GEMINI_API_KEY"),
@@ -152,6 +154,7 @@ const DEEPSEEK_MODELS: &[&str] = &[
     "deepseek-chat",
     "deepseek-reasoner",
 ];
+const TOKENHARBOR_MODELS: &[&str] = &["deepseek-v4.1-flash-1214"];
 const OPENROUTER_MODELS: &[&str] = &[
     "openrouter/auto",
     "deepseek/deepseek-flash",
@@ -630,6 +633,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         provider_models_base_url_override: None,
     };
 
+    settings::hydrate_state_keys(&state);
     let app = dashboard_router(state);
     // With auth enabled, only this bootstrap URL — which embeds the one-time
     // bootstrap token as a query parameter — may enter the dashboard. The
@@ -665,6 +669,7 @@ fn dashboard_router(state: AppState) -> Router {
         .merge(assets::routes())
         .merge(jobs::routes())
         .merge(options::routes())
+        .merge(settings::routes())
         .merge(audio::routes())
         .merge(translation::routes())
         .merge(glossary::routes())

@@ -427,6 +427,13 @@ async fn launch_translate(
     let api_key_env = (provider != "mock" && key.is_some())
         .then(|| provider_key_env(&provider).expect("provider was validated"));
     configure_dashboard_child_environment(&mut command, api_key_env.zip(key.as_deref()));
+    settings::apply_saved_env_to_child(
+        &mut command,
+        &state.store_path,
+        api_key_env,
+        key.is_some(),
+        &provider,
+    );
     if let Some((env_name, val)) = reviewer_key_env.zip(reviewer_key.as_deref()) {
         command.env(env_name, val);
     }

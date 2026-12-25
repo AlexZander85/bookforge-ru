@@ -75,6 +75,12 @@ pub(super) fn dashboard_options_payload() -> DashboardOptions {
             provider_option("mock", "mock (offline test)", MOCK_MODELS, "mock-identity"),
             provider_option("deepseek", "deepseek", DEEPSEEK_MODELS, "deepseek-v4-flash"),
             provider_option(
+                "tokenharbor",
+                "Token Harbor (DeepSeek)",
+                TOKENHARBOR_MODELS,
+                "deepseek-v4.1-flash-1214",
+            ),
+            provider_option(
                 "openrouter",
                 "openrouter",
                 OPENROUTER_MODELS,
