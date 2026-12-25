@@ -2758,6 +2758,63 @@ fn image_only_pages_become_ocr_candidates() {
 }
 
 #[test]
+fn strip_full_page_scan_figures_keeps_inline_and_captioned_images() {
+    let page = Page {
+        number: 1,
+        width: 1000,
+        height: 1400,
+        fragments: Vec::new(),
+        images: Vec::new(),
+        font_sizes: std::collections::HashMap::new(),
+    };
+    let make_fig = |id: &str, w: i32, h: i32, caption: Option<&str>| AnchoredBlock {
+        block: DocBlock::Figure {
+            image: crate::model::ImageAsset {
+                id: id.to_string(),
+                href: format!("images/{id}.png"),
+                media_type: "image/png".to_string(),
+                bytes: vec![1, 2, 3],
+                page: 1,
+                top: Some(0),
+                left: Some(0),
+                width: Some(w),
+                height: Some(h),
+            },
+            caption: caption.map(|text| {
+                vec![Span {
+                    text: text.to_string(),
+                    bold: false,
+                    italic: false,
+                    superscript: false,
+                }]
+            }),
+        },
+        anchor: BlockAnchor {
+            page: 1,
+            top: 0,
+            left: 0,
+            width: w,
+        },
+    };
+    let mut blocks = vec![
+        make_fig("full-scan", 980, 1380, None),
+        make_fig("small-inline", 400, 300, None),
+        make_fig("captioned-full", 980, 1380, Some("Plate 1")),
+    ];
+    let pages_set = std::collections::HashSet::from([1_u32]);
+    let removed = strip_full_page_scan_figures(&mut blocks, &[page], &pages_set);
+    assert_eq!(removed, 1);
+    let kept_ids: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match &b.block {
+            DocBlock::Figure { image, .. } => Some(image.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept_ids, vec!["small-inline", "captioned-full"]);
+}
+
+#[test]
 fn image_only_pages_without_ocr_are_flagged_for_it() {
     let dir = tempfile::tempdir().expect("temp dir");
     let input = write_input_pdf(dir.path());

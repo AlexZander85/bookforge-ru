@@ -220,6 +220,21 @@ fn convert_pdf_with_tools(
                 stats.low_confidence_action = Some("ocr".to_string());
             }
         }
+        let recovered_scan_pages: std::collections::HashSet<u32> = page_stats
+            .iter()
+            .filter(|stats| {
+                stats.image_only_candidate && ocr_outcome.recovered.contains(&stats.page)
+            })
+            .map(|stats| stats.page)
+            .collect();
+        if !recovered_scan_pages.is_empty() {
+            let removed = strip_full_page_scan_figures(&mut blocks, &pages, &recovered_scan_pages);
+            if removed > 0 {
+                layout_warnings.push(format!(
+                    "dropped {removed} redundant full-page scan image(s) after successful OCR"
+                ));
+            }
+        }
         low_confidence_pages.retain(|page| !ocr_outcome.recovered.contains(page));
         layout_warnings.extend(ocr_outcome.warnings);
     }
@@ -242,10 +257,17 @@ fn convert_pdf_with_tools(
         .iter()
         .filter(|anchored| matches!(anchored.block, DocBlock::Figure { .. }))
         .count();
-    let output_blocks = blocks
+    let mut output_blocks = blocks
         .iter()
         .map(|anchored| anchored.block.clone())
         .collect::<Vec<_>>();
+    let compression = crate::image_compress::compress_large_png_figures(&mut output_blocks);
+    if compression.converted > 0 {
+        layout_warnings.push(format!(
+            "compressed {} large PNG figure(s) to JPEG (saved {} bytes)",
+            compression.converted, compression.bytes_saved
+        ));
+    }
 
     let title = if options.title.is_empty() {
         input
@@ -416,6 +438,49 @@ fn refresh_page_char_counts(
             source.chars += text.chars;
         }
     }
+}
+
+/// Drop redundant full-page raster backgrounds on `image_only_candidate` pages
+/// once OCR has recovered their text, while preserving smaller inline figures
+/// and any captioned illustration.
+fn strip_full_page_scan_figures(
+    blocks: &mut Vec<AnchoredBlock>,
+    pages: &[Page],
+    recovered_scan_pages: &std::collections::HashSet<u32>,
+) -> usize {
+    let page_areas: HashMap<u32, u64> = pages
+        .iter()
+        .map(|page| {
+            let area = u64::try_from(page.width.max(0)).unwrap_or(0)
+                * u64::try_from(page.height.max(0)).unwrap_or(0);
+            (page.number, area)
+        })
+        .collect();
+    let before = blocks.len();
+    blocks.retain(|anchored| {
+        if !recovered_scan_pages.contains(&anchored.anchor.page) {
+            return true;
+        }
+        let DocBlock::Figure { image, caption } = &anchored.block else {
+            return true;
+        };
+        if caption.is_some() {
+            return true;
+        }
+        let Some(&page_area) = page_areas.get(&anchored.anchor.page) else {
+            return true;
+        };
+        if page_area == 0 {
+            return true;
+        }
+        let (Some(w), Some(h)) = (image.width, image.height) else {
+            return true;
+        };
+        let fig_area =
+            u64::try_from(w.max(0)).unwrap_or(0) * u64::try_from(h.max(0)).unwrap_or(0);
+        fig_area * 2 < page_area
+    });
+    before - blocks.len()
 }
 
 /// Deterministic unique identifier derived from the PDF bytes:

@@ -10,6 +10,7 @@
 pub mod bidi;
 pub mod convert;
 pub mod epub;
+pub mod image_compress;
 pub mod model;
 pub mod ocr;
 #[cfg(feature = "ocr-rten")]

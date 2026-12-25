@@ -144,8 +144,17 @@ pub(super) fn convert_or_load_cached_pdf(
         chapter_prefix: None,
     };
 
-    let converted = convert_pdf_with_ocr(&pdf_path, &raw_epub_path, &options, None)
-        .map_err(|err| anyhow::anyhow!("PDF conversion failed: {err}"))?;
+    let converted = {
+        #[cfg(feature = "ocr-rten")]
+        let local_ocr = maybe_build_local_ocr(&options.language);
+        #[cfg(feature = "ocr-rten")]
+        let ocr_engine: Option<&dyn bookforge_pdf::OcrEngine> =
+            local_ocr.as_ref().map(|e| e as &dyn bookforge_pdf::OcrEngine);
+        #[cfg(not(feature = "ocr-rten"))]
+        let ocr_engine: Option<&dyn bookforge_pdf::OcrEngine> = None;
+        convert_pdf_with_ocr(&pdf_path, &raw_epub_path, &options, ocr_engine)
+            .map_err(|err| anyhow::anyhow!("PDF conversion failed: {err}"))?
+    };
 
     let reflowed = reflow_epub(
         &raw_epub_path,
@@ -210,6 +219,87 @@ fn resolve_pdf_language_tag(source_lang: Option<&str>) -> String {
         return "en".to_string();
     }
     bookforge_epub::epub_language_tag(raw)
+}
+
+#[cfg(feature = "ocr-rten")]
+fn is_latin_ocr_language(lang_tag: &str) -> bool {
+    let base = lang_tag
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !matches!(
+        base.as_str(),
+        "ru" | "uk"
+            | "be"
+            | "bg"
+            | "sr"
+            | "mk"
+            | "kk"
+            | "ky"
+            | "mn"
+            | "zh"
+            | "ja"
+            | "ko"
+            | "ar"
+            | "fa"
+            | "ur"
+            | "he"
+            | "yi"
+            | "el"
+            | "th"
+            | "hi"
+            | "bn"
+            | "ta"
+            | "te"
+            | "ka"
+            | "hy"
+    )
+}
+
+#[cfg(feature = "ocr-rten")]
+struct LazyRtenOcrEngine {
+    det_path: std::path::PathBuf,
+    rec_path: std::path::PathBuf,
+    inner: std::sync::OnceLock<std::result::Result<bookforge_pdf::RtenOcrEngine, String>>,
+}
+
+#[cfg(feature = "ocr-rten")]
+impl bookforge_pdf::OcrEngine for LazyRtenOcrEngine {
+    fn ocr_page(
+        &self,
+        image_png: &[u8],
+        page_number: u32,
+    ) -> std::result::Result<String, bookforge_pdf::OcrError> {
+        let engine = self
+            .inner
+            .get_or_init(|| {
+                bookforge_pdf::RtenOcrEngine::from_files(&self.det_path, &self.rec_path)
+                    .map_err(|err| err.to_string())
+            })
+            .as_ref()
+            .map_err(|msg| bookforge_pdf::OcrError::Provider(msg.clone()))?;
+        engine.ocr_page(image_png, page_number)
+    }
+}
+
+#[cfg(feature = "ocr-rten")]
+fn maybe_build_local_ocr(lang_tag: &str) -> Option<LazyRtenOcrEngine> {
+    if std::env::var("BOOKFORGE_SERVE_DISABLE_LOCAL_OCR")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    {
+        return None;
+    }
+    if !is_latin_ocr_language(lang_tag) {
+        return None;
+    }
+    let (det_path, rec_path) = bookforge_pdf::discover_rten_ocr_models()?;
+    Some(LazyRtenOcrEngine {
+        det_path,
+        rec_path,
+        inner: std::sync::OnceLock::new(),
+    })
 }
 
 fn sha256_hex16(bytes: &[u8]) -> String {
@@ -299,5 +389,18 @@ mod tests {
         assert_eq!(hit.reflow_merges, 18);
         assert_eq!(hit.epub_filename, "My-Story.epub");
         assert_eq!(std::fs::read(&out_from_pdf).unwrap(), b"PK\x03\x04reflowed");
+    }
+
+    #[cfg(feature = "ocr-rten")]
+    #[test]
+    fn local_ocr_language_gate_allows_latin_and_skips_non_latin() {
+        assert!(is_latin_ocr_language("en"));
+        assert!(is_latin_ocr_language("en-US"));
+        assert!(is_latin_ocr_language("de"));
+        assert!(!is_latin_ocr_language("ru"));
+        assert!(!is_latin_ocr_language("ru-RU"));
+        assert!(!is_latin_ocr_language("zh-CN"));
+        assert!(!is_latin_ocr_language("ja"));
+        assert!(!is_latin_ocr_language("ar"));
     }
 }
