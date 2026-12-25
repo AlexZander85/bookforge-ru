@@ -1291,15 +1291,22 @@ impl OpenAiCompatibleProvider {
         } else {
             config.timeout_seconds
         };
-        let client = reqwest::Client::builder()
+        let dialect =
+            crate::provider_dialects::WireDialect::infer(&config.base_url, &config.api_key_env);
+        let mut client_builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(effective_timeout))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(config.max_idle_per_host)
-            .tcp_keepalive(Duration::from_secs(60))
-            .build()?;
-        let dialect =
-            crate::provider_dialects::WireDialect::infer(&config.base_url, &config.api_key_env);
+            .tcp_keepalive(Duration::from_secs(60));
+        if dialect == crate::provider_dialects::WireDialect::Gemini {
+            if let Some(proxy_url) = crate::gemini_decisions::resolve_gemini_proxy(None) {
+                let proxy = reqwest::Proxy::all(&proxy_url)
+                    .map_err(|e| LlmError::Provider(format!("invalid Gemini proxy URL: {e}")))?;
+                client_builder = client_builder.proxy(proxy);
+            }
+        }
+        let client = client_builder.build()?;
         Ok(Self {
             config,
             dialect,

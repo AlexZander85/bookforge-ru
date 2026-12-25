@@ -828,6 +828,8 @@ where
             None,
             config.provider != "mock",
             config.provider != "mock",
+            config.provider != "mock",
+            None,
             review_provider,
             config.model.as_deref(),
             cli_args.gemini_key_pool,

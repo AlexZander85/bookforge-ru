@@ -12,7 +12,7 @@
 //! - Fails cleanly with `LlmError::QuotaExhausted` when every key in the pool
 //!   is exhausted so callers exit with code 3 instead of writing `EN-FALLBACK`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -325,6 +325,9 @@ struct ModelKeyState {
     successes: u64,
     errors: u64,
     rate_limit_hits: u64,
+    /// Sliding 60-second `(timestamp, tokens)` ledger for TPM-capped endpoints
+    /// such as `gemini-decision-2` (50,000 TPM per free-tier key).
+    token_window: VecDeque<(Instant, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +340,8 @@ pub struct KeyPoolConfig {
     pub daily_quota_cooldown: Duration,
     /// Max number of rotation attempts across keys per single call.
     pub max_attempts_per_call: usize,
+    /// Optional sliding 60-second tokens-per-minute cap per `(model, key_idx)`.
+    pub max_tokens_per_minute: Option<u64>,
     /// Global circuit breaker open duration.
     pub circuit_open_duration: Duration,
 }
@@ -348,6 +353,7 @@ impl Default for KeyPoolConfig {
             default_429_cooldown: Duration::from_secs(20),
             daily_quota_cooldown: Duration::from_secs(6 * 3600),
             max_attempts_per_call: 6,
+            max_tokens_per_minute: None,
             circuit_open_duration: Duration::from_secs(300),
         }
     }
@@ -402,10 +408,23 @@ impl KeyManagerV106 {
     }
 
     pub fn acquire(&self, model: &str) -> AcquireOutcome {
-        self.acquire_at(model, Instant::now())
+        self.acquire_with_tokens_at(model, 0, Instant::now())
+    }
+
+    pub fn acquire_with_tokens(&self, model: &str, estimated_tokens: u64) -> AcquireOutcome {
+        self.acquire_with_tokens_at(model, estimated_tokens, Instant::now())
     }
 
     pub fn acquire_at(&self, model: &str, now: Instant) -> AcquireOutcome {
+        self.acquire_with_tokens_at(model, 0, now)
+    }
+
+    pub fn acquire_with_tokens_at(
+        &self,
+        model: &str,
+        estimated_tokens: u64,
+        now: Instant,
+    ) -> AcquireOutcome {
         let mut g = self.inner.lock().expect("key pool lock");
         if g.total_keys == 0 {
             return AcquireOutcome::AllExhausted {
@@ -419,6 +438,8 @@ impl KeyManagerV106 {
 
         let total = g.total_keys;
         let min_interval = g.config.min_interval;
+        let tpm_cap = g.config.max_tokens_per_minute;
+        let window_len = Duration::from_secs(60);
         let start = g.cursor % total;
 
         let mut best_ready: Option<(usize, Duration, u64)> = None;
@@ -449,11 +470,29 @@ impl KeyManagerV106 {
                 }
                 st.cooldown_until = None;
             }
-            let wait = st
+            while st
+                .token_window
+                .front()
+                .is_some_and(|(ts, _)| now.duration_since(*ts) >= window_len)
+            {
+                st.token_window.pop_front();
+            }
+            let used_tokens: u64 = st.token_window.iter().map(|(_, t)| *t).sum();
+            let mut wait = st
                 .last_used
                 .map(|last| min_interval.saturating_sub(now.duration_since(last)))
                 .unwrap_or(Duration::ZERO);
-            let score = st.successes + st.errors;
+            if let Some(cap) = tpm_cap {
+                if estimated_tokens > 0 && used_tokens + estimated_tokens > cap {
+                    let tpm_wait = st
+                        .token_window
+                        .front()
+                        .map(|(ts, _)| window_len.saturating_sub(now.duration_since(*ts)))
+                        .unwrap_or(Duration::from_secs(5));
+                    wait = wait.max(tpm_wait);
+                }
+            }
+            let score = used_tokens + st.successes + st.errors;
             match best_ready {
                 None => best_ready = Some((idx, wait, score)),
                 Some((_, bw, bs)) if (wait, score) < (bw, bs) => {
@@ -465,7 +504,11 @@ impl KeyManagerV106 {
 
         if let Some((key_idx, wait, _)) = best_ready {
             if let Some(st) = g.states.get_mut(&(model.to_string(), key_idx)) {
-                st.last_used = Some(now + wait);
+                let ts = now + wait;
+                st.last_used = Some(ts);
+                if estimated_tokens > 0 {
+                    st.token_window.push_back((ts, estimated_tokens));
+                }
             }
             g.cursor = (key_idx + 1) % total;
             return AcquireOutcome::Ready { key_idx, wait };

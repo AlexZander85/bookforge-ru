@@ -4,6 +4,7 @@ mod budget;
 pub mod concurrency;
 pub mod double_check;
 pub mod editorial_review;
+pub mod gemini_decisions;
 pub mod glossary_proposal;
 pub mod latency;
 pub mod multi_key;
@@ -39,6 +40,11 @@ pub use editorial_review::{
     ConsistencyRule, EditorialFinding, EditorialProgressCallback, EditorialReviewConfig,
     EditorialReviewProgress, EditorialReviewReport, run_editorial_review,
     validate_suggested_translation,
+};
+pub use gemini_decisions::{
+    DECISIONS_ENDPOINT, DEFAULT_DECISION_MODEL, DecisionAnswer, DecisionResponse, DecisionUsage,
+    FREE_TIER_TPM_PER_KEY, GeminiDecisionClient, TranslationDecisionReport,
+    build_gemini_http_client, resolve_gemini_proxy,
 };
 pub use glossary_proposal::{
     GLOSSARY_PROPOSAL_PROMPT_NAME, GLOSSARY_PROPOSAL_PROMPT_VERSION, GlossaryProposal,

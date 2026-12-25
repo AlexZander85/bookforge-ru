@@ -6,10 +6,11 @@ use bookforge_core::ReasoningMode;
 use bookforge_core::config::{JsonMode, RetryAfterPolicy};
 use bookforge_epub::read_epub;
 use bookforge_llm::{
-    CompletionRequest, KeyPoolConfig, LlmProvider, MultiKeyProvider, OpenAiCompatibleConfig,
-    OpenAiCompatibleProvider, RequestMetadata, ResponseFormat, SemanticVerdict,
-    apply_verified_patches, build_judge_patch_prompt, build_propose_patches_prompt,
-    discover_gemini_keys_from_env, judge_pair_semantic, parse_judge_verdict, parse_patches,
+    CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyPoolConfig, LlmProvider,
+    MultiKeyProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider, RequestMetadata,
+    ResponseFormat, SemanticVerdict, apply_verified_patches, build_judge_patch_prompt,
+    build_propose_patches_prompt, discover_gemini_keys_from_env, judge_pair_semantic,
+    parse_judge_verdict, parse_patches, resolve_gemini_proxy,
 };
 use bookforge_ru_qa::{
     LegacyBible, MasterGlossary, MorphEngine, RuSyntaxChecker, Severity, audit_pair,
@@ -101,6 +102,10 @@ pub enum RuQaAction {
         semantic_judge: bool,
         #[arg(long, default_value_t = false)]
         patch_judge: bool,
+        #[arg(long, default_value_t = false)]
+        decision_judge: bool,
+        #[arg(long)]
+        gemini_proxy: Option<String>,
         #[arg(long)]
         provider: Option<String>,
         #[arg(long)]
@@ -200,6 +205,8 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             ru_syntax_model,
             semantic_judge,
             patch_judge,
+            decision_judge,
+            gemini_proxy,
             provider,
             model,
             gemini_key_pool,
@@ -212,6 +219,8 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
                 ru_syntax_model.as_deref(),
                 semantic_judge,
                 patch_judge,
+                decision_judge,
+                gemini_proxy.as_deref(),
                 provider.as_deref(),
                 model.as_deref(),
                 gemini_key_pool,
@@ -260,6 +269,12 @@ fn run_keys_status() -> Result<()> {
         "Syntax models: ru-syntax.bin={} | en-syntax.bin={}",
         ru_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into()),
         en_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into())
+    );
+    let proxy = resolve_gemini_proxy(None)
+        .or_else(|| std::env::var("HTTPS_PROXY").ok().filter(|s| !s.trim().is_empty()));
+    println!(
+        "Gemini proxy: {}",
+        proxy.unwrap_or_else(|| "DIRECT (none)".into())
     );
     Ok(())
 }
@@ -458,6 +473,7 @@ async fn run_review_job_with_llm<P: LlmProvider>(
     reviewer_label: &str,
     morph: &MorphEngine,
     ru_syntax: Option<&RuSyntaxChecker>,
+    decision_client: Option<&GeminiDecisionClient>,
     glossary: &[(String, String)],
     characters: &[(String, String)],
     protected_latin: &HashSet<String>,
@@ -541,6 +557,31 @@ async fn run_review_job_with_llm<P: LlmProvider>(
             }
         }
 
+        if let Some(dc) = decision_client {
+            if !src.trim().is_empty() && !tgt.trim().is_empty() {
+                if let Ok(drep) = dc.evaluate_translation_pair(src, tgt, &glossary_block).await {
+                    if drep.has_issue(0.55, 2.2) {
+                        let summary = drep.summary();
+                        issues_summary.push(format!("gemini-decision-2: {summary}"));
+                        let sev = if drep.style_score < 1.5 || drep.has_omission >= 0.75 || drep.gender_error >= 0.75 {
+                            "high"
+                        } else {
+                            "medium"
+                        };
+                        out.push((
+                            seg_id.clone(),
+                            "decision_review".to_string(),
+                            sev.to_string(),
+                            format!("gemini-decision-2 calibrated flag: {summary}"),
+                            String::new(),
+                            None,
+                            DEFAULT_DECISION_MODEL.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
         if do_patch && !issues_summary.is_empty() && !src.trim().is_empty() && !tgt.trim().is_empty() {
             let prompt = build_propose_patches_prompt(
                 src,
@@ -562,18 +603,29 @@ async fn run_review_job_with_llm<P: LlmProvider>(
                 if !patches.is_empty() {
                     let mut approved_patches = Vec::new();
                     for p in patches {
-                        let jp = build_judge_patch_prompt(src, &p, &glossary_block);
-                        let jreq = CompletionRequest {
-                            system: "Return strict JSON verdict only.".to_string(),
-                            user: jp,
-                            response_format: ResponseFormat::Json,
-                            temperature: 0.0,
-                            max_output_tokens: Some(256),
-                            metadata: RequestMetadata::default(),
-                        };
-                        let verdict = match provider.complete(jreq).await {
-                            Ok(jr) => parse_judge_verdict(&jr.content),
-                            Err(_) => continue,
+                        let verdict = if let Some(dc) = decision_client {
+                            match dc.judge_patch_calibrated(src, &p.bad_ru, &p.fixed_ru, &p.reason).await {
+                                Ok((approved, prob)) => bookforge_llm::JudgeVerdict {
+                                    approved,
+                                    reason: format!("gemini-decision-2 calibrated p={prob:.3}"),
+                                    confidence: prob,
+                                },
+                                Err(_) => continue,
+                            }
+                        } else {
+                            let jp = build_judge_patch_prompt(src, &p, &glossary_block);
+                            let jreq = CompletionRequest {
+                                system: "Return strict JSON verdict only.".to_string(),
+                                user: jp,
+                                response_format: ResponseFormat::Json,
+                                temperature: 0.0,
+                                max_output_tokens: Some(256),
+                                metadata: RequestMetadata::default(),
+                            };
+                            match provider.complete(jreq).await {
+                                Ok(jr) => parse_judge_verdict(&jr.content),
+                                Err(_) => continue,
+                            }
                         };
                         if verdict.approved && verdict.confidence >= min_confidence {
                             approved_patches.push((p, verdict));
@@ -620,6 +672,8 @@ pub(crate) async fn run_review_job(
     ru_syntax_model: Option<&Path>,
     do_semantic: bool,
     do_patch: bool,
+    do_decision: bool,
+    gemini_proxy: Option<&str>,
     provider_override: Option<&str>,
     model_override: Option<&str>,
     gemini_key_pool: bool,
@@ -674,6 +728,16 @@ pub(crate) async fn run_review_job(
     };
     let protected_latin = HashSet::new();
 
+    let decision_client = if do_decision {
+        let keys = discover_gemini_keys_from_env();
+        if keys.is_empty() {
+            anyhow::bail!("--decision-judge set but no GEMINI_API_KEY* env vars found");
+        }
+        Some(GeminiDecisionClient::new(keys, DEFAULT_DECISION_MODEL, gemini_proxy)?)
+    } else {
+        None
+    };
+
     let raw_findings = if do_semantic || do_patch {
         let prov_name = provider_override.unwrap_or(&job.provider);
         let cfg = build_openai_config(prov_name, model_override.or(Some(&job.model)))?;
@@ -696,6 +760,7 @@ pub(crate) async fn run_review_job(
                 &label,
                 &morph,
                 ru_syntax.as_ref(),
+                decision_client.as_ref(),
                 &glossary,
                 &characters,
                 &protected_latin,
@@ -712,6 +777,7 @@ pub(crate) async fn run_review_job(
                 &label,
                 &morph,
                 ru_syntax.as_ref(),
+                decision_client.as_ref(),
                 &glossary,
                 &characters,
                 &protected_latin,
@@ -723,13 +789,14 @@ pub(crate) async fn run_review_job(
             .await
         }
     } else {
-        // Offline pure-Rust review (zero API calls).
+        // Offline pure-Rust (+ optional free-tier gemini-decision-2) review.
         let dummy = bookforge_llm::MockProvider::new(bookforge_llm::MockMode::Identity, "Russian");
         run_review_job_with_llm(
             &dummy,
             "bookforge-ru-qa",
             &morph,
             ru_syntax.as_ref(),
+            decision_client.as_ref(),
             &glossary,
             &characters,
             &protected_latin,
