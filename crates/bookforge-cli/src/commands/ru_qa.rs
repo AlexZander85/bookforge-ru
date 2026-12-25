@@ -613,7 +613,7 @@ async fn run_review_job_with_llm<P: LlmProvider>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_review_job(
+pub(crate) async fn run_review_job(
     job_id: &str,
     db: Option<&Path>,
     bible_path: Option<&Path>,

@@ -1,10 +1,26 @@
 use super::*;
 use crate::progress::finalize_reporter;
 
+pub(super) fn apply_ru_full_preset(args: &mut TranslateArgs) {
+    if !args.ru_full {
+        return;
+    }
+    args.auto_bible = true;
+    if args.qa == QaMode::Off {
+        args.qa = QaMode::All;
+    }
+    if args.double_check == DoubleCheckMode::Off {
+        args.double_check = DoubleCheckMode::Full;
+    }
+    args.auto_correct = true;
+    args.validate_output = true;
+}
+
 pub async fn run(
-    args: TranslateArgs,
+    mut args: TranslateArgs,
     cancel_token: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    apply_ru_full_preset(&mut args);
     // Apply provider preset if specified (before explicit CLI overrides)
     let effective_provider = apply_provider_preset(&args.provider, args.provider_preset);
     let (settings, plan_application) = resolve_settings_and_plan(&args, &effective_provider)?;
@@ -796,5 +812,70 @@ where
         return Ok(());
     }
 
+    if cli_args.ru_full {
+        if human_stdout_enabled(cli_args.ui) {
+            println!("Running post-translation RU QA review-job (rusyntax + semantic_judge + patch_judge)...");
+        }
+        let review_provider = if config.provider == "mock" {
+            None
+        } else {
+            Some(config.provider.as_str())
+        };
+        if let Err(err) = crate::commands::ru_qa::run_review_job(
+            &job.id,
+            None,
+            None,
+            None,
+            config.provider != "mock",
+            config.provider != "mock",
+            review_provider,
+            config.model.as_deref(),
+            cli_args.gemini_key_pool,
+            0.65,
+        )
+        .await
+        {
+            eprintln!("warn: automatic ru-qa review-job failed for job {}: {err}", job.id);
+        }
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod ru_full_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn ru_full_expands_expected_stages_without_overriding_explicit_modes() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: TranslateArgs,
+        }
+        let mut parsed = Wrapper::parse_from(["test", "book.epub", "--target", "ru", "--ru-full"]).args;
+        apply_ru_full_preset(&mut parsed);
+        assert!(parsed.auto_bible);
+        assert_eq!(parsed.qa, QaMode::All);
+        assert_eq!(parsed.double_check, DoubleCheckMode::Full);
+        assert!(parsed.auto_correct);
+        assert!(parsed.validate_output);
+
+        let mut custom = Wrapper::parse_from([
+            "test",
+            "book.epub",
+            "--target",
+            "ru",
+            "--ru-full",
+            "--qa",
+            "suspicious",
+            "--double-check",
+            "semantic",
+        ])
+        .args;
+        apply_ru_full_preset(&mut custom);
+        assert_eq!(custom.qa, QaMode::Suspicious);
+        assert_eq!(custom.double_check, DoubleCheckMode::Semantic);
+    }
 }

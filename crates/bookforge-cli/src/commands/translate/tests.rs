@@ -1348,6 +1348,8 @@ fn translate_args_with_preset(
         ui: crate::progress::UiMode::Quiet,
         progress_jsonl: None,
         provider_preset,
+        gemini_key_pool: false,
+        ru_full: false,
     }
 }
 

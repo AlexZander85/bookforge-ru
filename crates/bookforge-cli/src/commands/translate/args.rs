@@ -304,6 +304,13 @@ pub struct TranslateArgs {
     /// (`GEMINI_API_KEYS` or `GEMINI_API_KEY`, `GEMINI_API_KEY_1..30`).
     #[arg(long, default_value_t = false)]
     pub gemini_key_pool: bool,
+
+    /// Russian full editorial preset: automatically enables `--auto-bible`,
+    /// `--qa all`, `--double-check full`, `--auto-correct`, `--validate-output`,
+    /// and runs `bookforge ru-qa review-job --semantic-judge --patch-judge`
+    /// after translation completes.
+    #[arg(long, default_value_t = false)]
+    pub ru_full: bool,
 }
 
 fn non_blank_revision(raw: &str) -> std::result::Result<String, String> {
