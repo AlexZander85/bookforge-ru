@@ -86,6 +86,7 @@ struct RuTag {
     pos: String,
     case: Option<String>,
     number: Option<String>,
+    gender: Option<String>,
     animacy: Option<String>,
     tense: Option<String>,
     aspect: Option<String>,
@@ -140,6 +141,7 @@ fn analyze_ru_token(morph: &MorphEngine, raw: &str) -> RuToken {
                 pos: tag.pos().to_string(),
                 case: feat("Case"),
                 number: feat("Number"),
+                gender: feat("Gender"),
                 animacy: feat("Animacy"),
                 tense: feat("Tense"),
                 aspect: feat("Aspect"),
@@ -459,27 +461,76 @@ pub fn check_aspect_hint(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> 
 /// N8-03: `RU-ANIMACY` — an inanimate-looking adjective form attached to an
 /// animate accusative noun after a transitive verb (`увидел мёртвый солдат`).
 pub fn check_animacy(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> {
+    const COPULA_VERBS: &[&str] = &["быть", "стать", "казаться", "являться", "остаться"];
     let mut findings = Vec::new();
     for sentence in morph.split_sentences_ru(target) {
         let tokens = ru_tokens(morph, &sentence);
         for i in 0..tokens.len().saturating_sub(1) {
             let adj = &tokens[i];
             let noun = &tokens[i + 1];
+            // Nominative-looking clauses (`каков наш враг`, `кто наш друг`) are
+            // not accusative objects.
+            if i > 0
+                && matches!(
+                    tokens[i - 1].raw.to_lowercase().as_str(),
+                    "каков"
+                        | "какова"
+                        | "каково"
+                        | "каковы"
+                        | "кто"
+                        | "что"
+                        | "это"
+                        | "вот"
+                )
+            {
+                continue;
+            }
+            let Some(noun_lemma) = noun.top_lemma() else {
+                continue;
+            };
+            let noun_tags: Vec<&RuTag> = noun
+                .tags
+                .iter()
+                .filter(|t| t.lemma == noun_lemma && matches!(t.pos.as_str(), "NOUN" | "PROPN"))
+                .collect();
+            if noun_tags.is_empty() {
+                continue;
+            }
+            // Reject nouns that have any inanimate reading (`свет`, `мир`).
+            let any_inan = noun_tags
+                .iter()
+                .any(|tag| tag.animacy.as_deref() == Some("Inan"));
+            let any_anim_acc = noun_tags.iter().any(|tag| {
+                tag.animacy.as_deref() == Some("Anim") && tag.case.as_deref() == Some("Acc")
+            });
+            // Russian accusative animacy distinction applies only to Masc Sing
+            // and Plural nouns (never Fem/Neut singular).
+            let animacy_relevant = noun_tags.iter().any(|tag| {
+                tag.number.as_deref() == Some("Plur")
+                    || (tag.number.as_deref() == Some("Sing")
+                        && tag.gender.as_deref() == Some("Masc"))
+            });
+            if any_inan || !any_anim_acc || !animacy_relevant {
+                continue;
+            }
             let adj_has_inan_acc = adj.tags.iter().any(|tag| {
                 matches!(tag.pos.as_str(), "ADJ" | "DET")
                     && tag.case.as_deref() == Some("Acc")
                     && tag.animacy.as_deref() == Some("Inan")
+                    && noun_tags.iter().any(|nt| {
+                        (tag.number.is_none() || nt.number.is_none() || tag.number == nt.number)
+                            && (tag.number.as_deref() == Some("Plur")
+                                || tag.gender.is_none()
+                                || nt.gender.is_none()
+                                || tag.gender == nt.gender)
+                    })
             });
             let adj_has_anim_acc = adj.tags.iter().any(|tag| {
                 matches!(tag.pos.as_str(), "ADJ" | "DET")
                     && tag.case.as_deref() == Some("Acc")
                     && tag.animacy.as_deref() == Some("Anim")
             });
-            let noun_is_animate = noun.tags.iter().any(|tag| {
-                matches!(tag.pos.as_str(), "NOUN" | "PROPN")
-                    && tag.animacy.as_deref() == Some("Anim")
-            });
-            if !adj_has_inan_acc || adj_has_anim_acc || !noun_is_animate {
+            if !adj_has_inan_acc || adj_has_anim_acc {
                 continue;
             }
             let verb_before = tokens[..i]
@@ -487,7 +538,9 @@ pub fn check_animacy(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> {
                 .rev()
                 .take(2)
                 .find(|token| token.is_verb_like());
-            if verb_before.is_some() {
+            if let Some(verb) = verb_before
+                && !verb.top_lemma().is_some_and(|l| COPULA_VERBS.contains(&l))
+            {
                 findings.push(finding(
                     "RU-ANIMACY",
                     Severity::Warning,
@@ -731,6 +784,16 @@ mod tests {
         // Indeclinables / listed names / correct forms are quiet.
         assert!(check_animacy("Увидела кино.", &m).is_empty());
         assert!(check_animacy("Я увидел мёртвого солдата.", &m).is_empty());
+        // Live pilot regressions from The Mercy of Gods (Chapter 2).
+        for clean in [
+            "Мы не разглядели, каков наш враг на самом деле, и впустили его в собственный дом.",
+            "Эти два древа жизни обычно не обращали внимания — разве что соперничали за солнечный свет.",
+            "Она напоминала ту, какой Джессин хотела бы быть.",
+            "Эти два древа жизни, покрывающие весь мир, не обращали внимания.",
+        ] {
+            let found = check_animacy(clean, &m);
+            assert!(found.is_empty(), "false RU-ANIMACY on {clean:?}: {found:?}");
+        }
         assert!(check_prep_case("Она была в пальто.", &m, &[]).is_empty());
         assert!(check_prep_case("У Дюма был замок.", &m, &[]).is_empty());
         assert!(check_prep_case("Он сказал о проблеме.", &m, &[]).is_empty());

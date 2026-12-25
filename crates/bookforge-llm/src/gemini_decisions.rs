@@ -151,7 +151,12 @@ impl TranslationDecisionReport {
         let voice = self.voice_score.clamp(0.0, 3.0);
         let min_risk = min_risk.clamp(0.0, 1.0);
         let min_style = min_style.clamp(0.0, 3.0);
-        risk >= min_risk || (min_style > 0.0 && (style < min_style || voice < min_style))
+        // `voice_score` runs lower on neutral/short headings and transitions
+        // than `style_quality`; keep a looser floor so clean prose isn't
+        // over-flagged (calibrated from live Mercy of Gods pilot: 51/53).
+        let min_voice = (min_style - 0.7).clamp(0.0, 3.0);
+        risk >= min_risk
+            || (min_style > 0.0 && (style < min_style || (min_voice > 0.0 && voice < min_voice)))
     }
 
     pub fn summary(&self) -> String {
@@ -609,6 +614,24 @@ mod tests {
         assert!(decision_report([0.0; 5], f64::NAN).has_issue(0.55, 2.2));
         assert!(all_half.has_issue(f64::NAN, 2.2));
         assert!(all_half.has_issue(0.55, f64::NAN));
+
+        // Live pilot calibration: heading with style=2.24, voice=1.76, low risk.
+        let pilot_heading = TranslationDecisionReport {
+            has_omission: 0.19,
+            has_hallucination: 0.02,
+            gender_error: 0.16,
+            glossary_violation: 0.02,
+            style_score: 2.24,
+            voice_score: 1.76,
+            needs_patch: 0.09,
+            input_tokens: 0,
+        };
+        assert!(!pilot_heading.has_issue(0.55, 2.2));
+        let flat_voice = TranslationDecisionReport {
+            voice_score: 1.40,
+            ..pilot_heading
+        };
+        assert!(flat_voice.has_issue(0.55, 2.2));
     }
 
     #[test]

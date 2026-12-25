@@ -21,6 +21,8 @@ pub struct SyntaxParityStats {
     pub ru_max_depth: usize,
 }
 
+type PosFeatTuple = (String, Option<String>, Option<String>, Option<String>);
+
 #[derive(Debug, Clone)]
 struct SyntaxToken {
     raw: String,
@@ -30,9 +32,7 @@ struct SyntaxToken {
     case: Option<String>,
     number: Option<String>,
     gender: Option<String>,
-    all_case: Vec<Option<String>>,
-    all_number: Vec<Option<String>>,
-    all_gender: Vec<Option<String>>,
+    all_feats: Vec<PosFeatTuple>,
 }
 
 fn tokenize_sentence(morph: &MorphEngine, text: &str, english: bool) -> Vec<SyntaxToken> {
@@ -52,9 +52,7 @@ fn tokenize_sentence(morph: &MorphEngine, text: &str, english: bool) -> Vec<Synt
         let mut case = None;
         let mut number = None;
         let mut gender = None;
-        let mut all_case = Vec::new();
-        let mut all_number = Vec::new();
-        let mut all_gender = Vec::new();
+        let mut all_feats = Vec::new();
         if english {
             let analyses = morph.en_dict().analyze(&lower);
             let mut first = true;
@@ -62,15 +60,14 @@ fn tokenize_sentence(morph: &MorphEngine, text: &str, english: bool) -> Vec<Synt
                 let Some(tag) = morph.en_dict().ud_tag(analysis.ud) else {
                     continue;
                 };
+                let p = tag.pos().to_string();
                 let c = tag.feat("Case").map(str::to_string);
                 let n = tag.feat("Number").map(str::to_string);
                 let g = tag.feat("Gender").map(str::to_string);
-                all_case.push(c.clone());
-                all_number.push(n.clone());
-                all_gender.push(g.clone());
+                all_feats.push((p.clone(), c.clone(), n.clone(), g.clone()));
                 if first {
                     lemma = analysis.lemma.to_lowercase();
-                    upos = tag.pos().to_string();
+                    upos = p;
                     feats = tag.feats_string();
                     case = c;
                     number = n;
@@ -85,15 +82,14 @@ fn tokenize_sentence(morph: &MorphEngine, text: &str, english: bool) -> Vec<Synt
                 let Some(tag) = morph.ru_dict().ud_tag(analysis.ud) else {
                     continue;
                 };
+                let p = tag.pos().to_string();
                 let c = tag.feat("Case").map(str::to_string);
                 let n = tag.feat("Number").map(str::to_string);
                 let g = tag.feat("Gender").map(str::to_string);
-                all_case.push(c.clone());
-                all_number.push(n.clone());
-                all_gender.push(g.clone());
+                all_feats.push((p.clone(), c.clone(), n.clone(), g.clone()));
                 if first {
                     lemma = analysis.lemma.to_lowercase();
-                    upos = tag.pos().to_string();
+                    upos = p;
                     feats = tag.feats_string();
                     case = c;
                     number = n;
@@ -110,9 +106,7 @@ fn tokenize_sentence(morph: &MorphEngine, text: &str, english: bool) -> Vec<Synt
             case,
             number,
             gender,
-            all_case,
-            all_number,
-            all_gender,
+            all_feats,
         });
     }
     out
@@ -300,49 +294,54 @@ pub fn check_clause_parity(
 
 type FeatTriple = (Option<String>, Option<String>, Option<String>);
 
-fn feature_triples(token: &SyntaxToken) -> Vec<FeatTriple> {
-    let len = token
-        .all_case
-        .len()
-        .max(token.all_number.len())
-        .max(token.all_gender.len())
-        .max(1);
-    (0..len)
-        .map(|i| {
-            (
-                token
-                    .all_case
-                    .get(i)
-                    .cloned()
-                    .flatten()
-                    .or_else(|| token.case.clone()),
-                token
-                    .all_number
-                    .get(i)
-                    .cloned()
-                    .flatten()
-                    .or_else(|| token.number.clone()),
-                token
-                    .all_gender
-                    .get(i)
-                    .cloned()
-                    .flatten()
-                    .or_else(|| token.gender.clone()),
-            )
-        })
-        .collect()
+fn feature_triples(token: &SyntaxToken, allowed_pos: &[&str]) -> Vec<FeatTriple> {
+    let filtered: Vec<FeatTriple> = token
+        .all_feats
+        .iter()
+        .filter(|(p, _, _, _)| allowed_pos.contains(&p.as_str()))
+        .map(|(_, c, n, g)| (c.clone(), n.clone(), g.clone()))
+        .collect();
+    if !filtered.is_empty() {
+        return filtered;
+    }
+    vec![(
+        token.case.clone(),
+        token.number.clone(),
+        token.gender.clone(),
+    )]
 }
 
 fn compatible_features(dep: &SyntaxToken, head: &SyntaxToken) -> bool {
-    let dep_triples = feature_triples(dep);
-    let (hc, hn, hg) = (head.case.clone(), head.number.clone(), head.gender.clone());
+    if dep.upos == "X" || head.upos == "X" {
+        return true;
+    }
+    // Non-agreeing pronominal forms (`то`, `это`) frequently trigger false
+    // `det` arcs in `rusyntax` across long clauses.
+    if matches!(
+        dep.raw.to_lowercase().as_str(),
+        "то" | "это" | "всё" | "все"
+    ) && dep.upos == "PRON"
+    {
+        return true;
+    }
+    let dep_triples = feature_triples(dep, &["ADJ", "DET", "PRON", "NUM"]);
+    let head_is_lower_noun =
+        head.upos == "NOUN" && head.raw.chars().next().is_some_and(char::is_lowercase);
+    let head_pos: &[&str] = if head_is_lower_noun {
+        &["NOUN", "PRON", "NUM", "ADJ"]
+    } else {
+        &["NOUN", "PROPN", "PRON", "NUM", "ADJ"]
+    };
+    let head_triples = feature_triples(head, head_pos);
     for (dc, dn, dg) in &dep_triples {
-        let case_ok = dc.is_none() || hc.is_none() || *dc == hc;
-        let number_ok = dn.is_none() || hn.is_none() || *dn == hn;
-        let plural = dn.as_deref() == Some("Plur") || hn.as_deref() == Some("Plur");
-        let gender_ok = plural || dg.is_none() || hg.is_none() || *dg == hg;
-        if case_ok && number_ok && gender_ok {
-            return true;
+        for (hc, hn, hg) in &head_triples {
+            let case_ok = dc.is_none() || hc.is_none() || dc == hc;
+            let number_ok = dn.is_none() || hn.is_none() || dn == hn;
+            let plural = dn.as_deref() == Some("Plur") || hn.as_deref() == Some("Plur");
+            let gender_ok = plural || dg.is_none() || hg.is_none() || dg == hg;
+            if case_ok && number_ok && gender_ok {
+                return true;
+            }
         }
     }
     false
@@ -650,5 +649,18 @@ mod tests {
             !clean.iter().any(|f| f.code == "SYN-CASE-GOV"),
             "false SYN-CASE-GOV on clean sentence: {clean:?}"
         );
+
+        // Live pilot regressions from The Mercy of Gods (Chapter 2).
+        for sample in [
+            "Но и науки умеют рассказывать историю, пусть даже несовершенная человеческая память размазала все подробности.",
+            "А потом, три с половиной тысячи лет назад, люди появились в летописи окаменелостей и заняли большую часть суши.",
+            "Вы желаете знать о первой нашей встрече с врагом, но мне куда вероятнее, что никакая одновременность невозможна.",
+        ] {
+            let found = check_ru_syntax_quality(sample, &ru, &m);
+            assert!(
+                !found.iter().any(|f| f.code == "SYN-CASE-GOV"),
+                "false SYN-CASE-GOV on {sample:?}: {found:?}"
+            );
+        }
     }
 }

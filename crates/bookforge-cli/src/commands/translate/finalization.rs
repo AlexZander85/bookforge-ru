@@ -69,6 +69,7 @@ where
             &qa_run_config,
             qa_endpoint,
             qa_reasoning,
+            cli_args.gemini_proxy.as_deref(),
             cancel_token.clone(),
             ledger.observer(bookforge_llm::AttemptPhase::Qa),
         )?;
@@ -371,6 +372,10 @@ where
     let primary_observed = provider
         .clone()
         .attach_attempt_observer(review_observer.clone());
+    let post_changed = apply_russian_postprocess_to_translations(translations);
+    if !post_changed.is_empty() {
+        persist_corrected_translations(store, &job.id, run_config, translations, &post_changed)?;
+    }
     let outcome = if review_endpoint.is_overridden() {
         let review_reasoning = cli_args
             .double_check_reasoning
@@ -381,6 +386,7 @@ where
             run_config,
             review_endpoint,
             review_reasoning,
+            cli_args.gemini_proxy.as_deref(),
             cancel_token.clone(),
             review_observer,
         )?;
@@ -409,11 +415,9 @@ where
     };
     let changed = apply_review_patches_to_translations(translations, &outcome.applied_patches);
     if !changed.is_empty() {
+        // Persist patched segments without wiping unrelated findings in the
+        // review namespace on unpatched segments.
         persist_corrected_translations(store, &job.id, run_config, translations, &changed)?;
-    }
-    let post_changed = apply_russian_postprocess_to_translations(translations);
-    if !post_changed.is_empty() {
-        persist_corrected_translations(store, &job.id, run_config, translations, &post_changed)?;
     }
     for line in ru_full_review_stdout_lines(
         cli_args.ui,
@@ -608,6 +612,7 @@ where
                 config,
                 endpoint,
                 dc_reasoning,
+                cli_args.gemini_proxy.as_deref(),
                 cancel_token.clone(),
                 ledger.observer(bookforge_llm::AttemptPhase::DoubleCheck),
             )?
@@ -780,6 +785,7 @@ fn configured_review_provider<P: LlmProvider>(
     primary: &TranslationRunConfig,
     endpoint: ReviewEndpoint<'_>,
     reasoning_mode: bookforge_core::ReasoningMode,
+    gemini_proxy: Option<&str>,
     cancel_token: tokio_util::sync::CancellationToken,
     attempt_observer: Arc<dyn bookforge_llm::WireAttemptObserver>,
 ) -> Result<(ReviewProvider<P>, TranslationRunConfig)> {
@@ -791,11 +797,22 @@ fn configured_review_provider<P: LlmProvider>(
                 .with_attempt_observer(attempt_observer),
         )
     } else {
+        let same_provider = provider_name == snapshot.provider;
+        let resolved_base_url = endpoint.base_url.or_else(|| {
+            same_provider
+                .then_some(snapshot.base_url.as_deref())
+                .flatten()
+        });
+        let resolved_api_key_env = endpoint.api_key_env.or_else(|| {
+            same_provider
+                .then_some(snapshot.api_key_env.as_deref())
+                .flatten()
+        });
         let config = provider_config(
             provider_name,
             Some(model),
-            endpoint.base_url.or(snapshot.base_url.as_deref()),
-            endpoint.api_key_env.or(snapshot.api_key_env.as_deref()),
+            resolved_base_url,
+            resolved_api_key_env,
             settings.provider.timeout_seconds,
             settings.provider.provider_max_attempts,
             reasoning_mode,
@@ -804,10 +821,17 @@ fn configured_review_provider<P: LlmProvider>(
             settings.provider.max_idle_per_host,
             settings.provider.json_mode,
         )?;
+        let proxy_for_provider = (provider_name == "gemini")
+            .then_some(gemini_proxy)
+            .flatten();
         ReviewProvider::OpenAi(
-            OpenAiCompatibleProvider::new_with_cancel(config, cancel_token)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_attempt_observer(attempt_observer),
+            OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+                config,
+                cancel_token,
+                proxy_for_provider,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_attempt_observer(attempt_observer),
         )
     };
     let config = review_run_config(

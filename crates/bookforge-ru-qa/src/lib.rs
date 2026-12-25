@@ -272,7 +272,22 @@ pub fn audit_pair_with_options(
     let mut allowed_ru: HashSet<String> = HashSet::new();
     for (_, ru) in glossary {
         for tok in ru.split_whitespace() {
-            allowed_ru.insert(tok.to_lowercase());
+            let clean = tok
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if !clean.is_empty() {
+                allowed_ru.insert(clean);
+            }
+        }
+    }
+    for term in feature_options.do_not_translate {
+        for tok in term.split_whitespace() {
+            let clean = tok
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if !clean.is_empty() {
+                allowed_ru.insert(clean);
+            }
         }
     }
     let unknown_words = morph.unknown_russian_words(tgt, &allowed_ru);

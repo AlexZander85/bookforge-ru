@@ -348,7 +348,27 @@ impl RuSyntaxChecker {
                     .collect();
                 let rels = self.parser.parse(&words);
 
-                // Map predicate index (1-based) -> expected character (name, gender)
+                // Dative-experiencer verbs (`нравиться`, `казаться`, `сниться`)
+                // frequently take an indeclinable proper name in Dative BEFORE
+                // the actual Nominative subject (`Джессин нравился Дафид`).
+                const DATIVE_EXPERIENCER_VERBS: &[&str] = &[
+                    "нравиться",
+                    "понравиться",
+                    "казаться",
+                    "показаться",
+                    "сниться",
+                    "присниться",
+                    "хотеться",
+                    "захотеться",
+                    "приходиться",
+                    "прийтись",
+                    "удаться",
+                    "удаваться",
+                    "достаться",
+                    "доставаться",
+                    "надоесть",
+                    "надоедать",
+                ];
                 let mut pred_owners: HashMap<usize, (String, &'static str)> = HashMap::new();
                 for (i, rel) in rels.iter().enumerate() {
                     if !matches!(rel.deprel, "nsubj" | "nsubj:pass") || rel.head == 0 {
@@ -357,6 +377,32 @@ impl RuSyntaxChecker {
                     let subj = &forms[i];
                     if !subj.chars().next().is_some_and(char::is_uppercase) {
                         continue;
+                    }
+                    let head_idx = rel.head - 1;
+                    if head_idx < analyzed.len()
+                        && DATIVE_EXPERIENCER_VERBS.contains(&analyzed[head_idx].0.as_str())
+                        && let Some(found_gender) =
+                            slavic_form_gender(&forms[head_idx].to_lowercase())
+                    {
+                        let has_matching_other_subject =
+                            forms.iter().enumerate().any(|(j, other)| {
+                                if j == i || j == head_idx {
+                                    return false;
+                                }
+                                let o_low = other.to_lowercase();
+                                if let Some(&other_g) = char_map.get(&o_low) {
+                                    return matches!(
+                                        (other_g, found_gender),
+                                        ("he", "Masc") | ("she", "Fem")
+                                    );
+                                }
+                                analyzed[j].1 == "NOUN"
+                                    && analyzed[j].2.contains("Case=Nom")
+                                    && analyzed[j].2.contains(&format!("Gender={found_gender}"))
+                            });
+                        if has_matching_other_subject {
+                            continue;
+                        }
                     }
                     if let Some(&expected) = char_map.get(&subj.to_lowercase()) {
                         pred_owners.insert(rel.head, (subj.clone(), expected));
@@ -444,6 +490,20 @@ mod syntax_tests {
                 .iter()
                 .any(|i| i.verb == "сказал" && i.expected_gender == "she"),
             "expected slip on `сказал`, got {issues:?}"
+        );
+
+        // Live pilot regression from The Mercy of Gods (Chapter 2):
+        // indeclinable female name in Dative before a masculine subject.
+        let pilot_chars = vec![
+            ("Джессин".to_string(), "she".to_string()),
+            ("Дафид".to_string(), "he".to_string()),
+        ];
+        let dative =
+            "Джессин нравился Дафид — где бы он ни был сегодня вечером — своей тихой полезностью.";
+        let dative_issues = checker.check_text(dative, &pilot_chars, &morph);
+        assert!(
+            dative_issues.is_empty(),
+            "false gender slip on dative experiencer: {dative_issues:?}"
         );
     }
 }

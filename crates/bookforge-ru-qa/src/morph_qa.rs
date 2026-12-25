@@ -229,7 +229,7 @@ impl MorphEngine {
             if prev_hyphen || next_hyphen {
                 continue;
             }
-            if allowed.contains(w) || seen.contains(w) {
+            if allowed.contains(w) || seen.contains(w) || self.matches_allowed_ru_word(w, allowed) {
                 continue;
             }
             // Check exact form and `ё → е` fallback.
@@ -248,6 +248,39 @@ impl MorphEngine {
             .analyze(word)
             .into_iter()
             .any(|p| p.source == RuSource::Dictionary)
+    }
+
+    /// Match an inflected RU form against an allowlist entry by `rumorph` lemma
+    /// or — for invented non-dictionary terms >= 5 chars (`медрей` ↔ `медрея`) —
+    /// by shared stem prefix.
+    pub fn matches_allowed_ru_word(&self, word: &str, allowed: &HashSet<String>) -> bool {
+        let w = normalize_yo(&word.trim().to_lowercase());
+        if w.is_empty() {
+            return true;
+        }
+        if allowed.contains(&w) {
+            return true;
+        }
+        let w_lemmas: Vec<String> = self
+            .ru_dict
+            .analyze(&w)
+            .into_iter()
+            .map(|p| normalize_yo(&p.lemma.to_lowercase()))
+            .collect();
+        if w_lemmas.iter().any(|l| allowed.contains(l)) {
+            return true;
+        }
+        for entry in allowed {
+            let e = normalize_yo(&entry.trim().to_lowercase());
+            if e.chars().count() < 5 || self.is_known_ru_word(&e) {
+                continue;
+            }
+            let stem = trim_ru_ending(&e);
+            if stem.chars().count() >= 4 && w.starts_with(stem) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn ru_lemmas(&self, text: &str) -> Vec<String> {
@@ -677,9 +710,17 @@ impl MorphEngine {
                 continue;
             }
             let req_lemmas = self.ru_lemmas(&ru_l);
+            let stem_matched = ru_tokens.len() == 1
+                && ru_tokens[0].chars().count() >= 5
+                && !self.is_known_ru_word(&ru_tokens[0])
+                && sentence_tokens.iter().any(|tokens| {
+                    let stem = trim_ru_ending(&ru_tokens[0]);
+                    stem.chars().count() >= 4 && tokens.iter().any(|t| t.starts_with(stem))
+                });
             if sentence_lemmas
                 .iter()
                 .any(|lemmas| phrase_lemmas_present(&req_lemmas, lemmas, 2))
+                || stem_matched
             {
                 matched += 1;
                 rescued.push(format!("{en} → {ru}"));
@@ -703,6 +744,18 @@ static SENTENCE_SPLIT_RE: LazyLock<Regex> =
 
 fn normalize_yo(s: &str) -> String {
     s.replace('ё', "е").replace('Ё', "Е")
+}
+
+/// Strip a single trailing Russian vowel/`й`/`ь` from an invented term so
+/// `медрей` → `медре` matches inflected forms like `медрея`/`медрею`/`медрее`.
+fn trim_ru_ending(word: &str) -> &str {
+    word.strip_suffix(|c: char| {
+        matches!(
+            c,
+            'а' | 'я' | 'о' | 'е' | 'ё' | 'и' | 'ы' | 'у' | 'ю' | 'й' | 'ь'
+        )
+    })
+    .unwrap_or(word)
 }
 
 fn contains_token_phrase(haystack: &[String], needle: &[String]) -> bool {
@@ -864,5 +917,26 @@ mod tests {
 
         let far = m.check_glossary_compliance("Alien clay.", "Чужая.\n\nГлина.", &clay);
         assert_eq!(far.matched, 0, "paragraph split must not rescue phrase");
+    }
+
+    #[test]
+    fn live_pilot_medrey_inflected_glossary_and_spell_allowlist() {
+        let m = morph();
+        let gl = vec![("medrey".to_string(), "медрей".to_string())];
+        let rep = m.check_glossary_compliance(
+            "They walked to the edge of the medrey.",
+            "Они отправились на край владений медрея.",
+            &gl,
+        );
+        assert_eq!(rep.expected, 1);
+        assert_eq!(rep.matched, 1, "expected stem rescue for медрея: {rep:?}");
+        assert!(rep.missing.is_empty(), "{rep:?}");
+
+        let allowed = HashSet::from(["медрей".to_string()]);
+        let unknown = m.unknown_russian_words("на краю владений медрея", &allowed);
+        assert!(
+            unknown.is_empty(),
+            "медрея should match allowlisted медрей: {unknown:?}"
+        );
     }
 }

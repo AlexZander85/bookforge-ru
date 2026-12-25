@@ -1306,6 +1306,13 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         tu_vy_pairs: &bible.tu_vy_pairs,
         do_not_translate: &bible.do_not_translate,
     };
+    let bible_char_tokens: HashSet<String> = bible
+        .characters
+        .iter()
+        .flat_map(|(name, _)| name.split(|c: char| !c.is_alphanumeric()))
+        .map(|tok| tok.to_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let mut issues_summary = Vec::new();
@@ -1322,6 +1329,11 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         );
         for f in rep.findings {
             if f.severity == Severity::Hint {
+                continue;
+            }
+            if f.code == "SPELL-UNKNOWN"
+                && morph.matches_allowed_ru_word(&f.snippet, &bible_char_tokens)
+            {
                 continue;
             }
             let sev = match f.severity {
@@ -1967,11 +1979,14 @@ pub(crate) async fn run_review_job(
         .await?;
         return Ok(());
     }
+    let same_provider = prov_name == job.provider;
     let cfg = build_openai_config(
         prov_name,
         model_override.or(Some(&job.model)),
-        job.base_url.as_deref(),
-        job.api_key_env.as_deref(),
+        same_provider.then_some(job.base_url.as_deref()).flatten(),
+        same_provider
+            .then_some(job.api_key_env.as_deref())
+            .flatten(),
         ReasoningMode::Off,
     )?;
     let label = format!("{prov_name}/{}", cfg.model);
