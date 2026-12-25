@@ -20,6 +20,15 @@ thiserror.workspace = true
 tracing.workspace = true
 zip.workspace = true
 
+# Optional pure-Rust local OCR (Latin script, MIT/Apache-2.0, zero C++/Python).
+ocrs = { version = "0.14.0", default-features = false, features = ["onnx", "rten"], optional = true }
+rten = { version = "0.28.0", default-features = false, features = ["onnx_format", "rten_format"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+default = []
+ocr-rten = ["dep:ocrs", "dep:rten", "dep:image"]
+
 [dev-dependencies]
 bookforge-epub = { version = "3.0.0", path = "../bookforge-epub" }
 tempfile = "3"

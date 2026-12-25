@@ -5,6 +5,8 @@ use bookforge_pdf::{
     ColumnMode, ConvertOptions, HttpOcrClient, LowConfidenceMode, OcrConfig, OcrDialect, OcrEngine,
     convert_pdf_with_ocr,
 };
+#[cfg(feature = "ocr-rten")]
+use bookforge_pdf::RtenOcrEngine;
 use clap::Args;
 
 use super::output;
@@ -72,6 +74,15 @@ pub struct ConvertArgs {
     /// File containing a serialized Unlimited-OCR custom logit processor.
     #[arg(long)]
     pub ocr_logit_processor: Option<PathBuf>,
+
+    /// Use built-in pure-Rust local OCR (`ocrs` + `rten`, Latin script / EN scans).
+    /// Auto-discovers `text-detection.onnx` and `text-recognition.onnx` in `models/`.
+    #[arg(long, default_value_t = false)]
+    pub ocr_local: bool,
+
+    /// Directory containing local `ocrs` model files (implies `--ocr-local`).
+    #[arg(long)]
+    pub ocr_models_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -163,6 +174,16 @@ pub async fn run(args: ConvertArgs) -> Result<()> {
         chapter_prefix: args.chapter_prefix.clone(),
     };
 
+    let use_local_ocr = args.ocr_local || args.ocr_models_dir.is_some();
+    if use_local_ocr && args.ocr_endpoint.is_some() {
+        bail!("--ocr-local/--ocr-models-dir cannot be combined with --ocr-endpoint");
+    }
+    #[cfg(not(feature = "ocr-rten"))]
+    if use_local_ocr {
+        bail!("--ocr-local requires building bookforge-cli with --features ocr-rten");
+    }
+    let local_ocr_models_dir = args.ocr_models_dir.clone();
+
     let mut ocr_config = args.ocr_endpoint.as_ref().map(|endpoint| {
         let mut config = OcrConfig::new(endpoint);
         config.dialect = match args.ocr_dialect {
@@ -198,13 +219,24 @@ pub async fn run(args: ConvertArgs) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("--ocr-logit-processor requires --ocr-endpoint"))?;
         config.logit_processor = Some(processor.trim().to_string());
     }
-    let ocr_summary = ocr_config.as_ref().map(|config| {
-        (
-            config.base_url.clone(),
-            config.model.clone(),
-            args.ocr_dialect.as_str(),
-        )
-    });
+    let ocr_summary = ocr_config
+        .as_ref()
+        .map(|config| {
+            (
+                config.base_url.clone(),
+                config.model.clone(),
+                args.ocr_dialect.as_str(),
+            )
+        })
+        .or_else(|| {
+            use_local_ocr.then(|| {
+                let loc = local_ocr_models_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "models/".to_string());
+                (loc, "ocrs/rten".to_string(), "local")
+            })
+        });
 
     let input = args.input.clone();
     let conversion_input = input.clone();
@@ -214,11 +246,29 @@ pub async fn run(args: ConvertArgs) -> Result<()> {
     // a silent start. Announce the work up front.
     println!("Converting {} → {} ...", input.display(), output.display());
     let outcome = tokio::task::spawn_blocking(move || -> Result<_> {
-        let ocr_client = ocr_config
+        let http_ocr = ocr_config
             .map(HttpOcrClient::new)
             .transpose()
             .context("initializing OCR client")?;
-        let engine = ocr_client.as_ref().map(|client| client as &dyn OcrEngine);
+        #[cfg(feature = "ocr-rten")]
+        let local_ocr = if use_local_ocr {
+            let engine = match local_ocr_models_dir.as_deref() {
+                Some(dir) => RtenOcrEngine::from_models_dir(dir),
+                None => RtenOcrEngine::discover(),
+            }
+            .context("initializing local ocrs engine")?;
+            Some(engine)
+        } else {
+            None
+        };
+        #[cfg(feature = "ocr-rten")]
+        let engine: Option<&dyn OcrEngine> = match (http_ocr.as_ref(), local_ocr.as_ref()) {
+            (Some(client), _) => Some(client),
+            (None, Some(local)) => Some(local),
+            (None, None) => None,
+        };
+        #[cfg(not(feature = "ocr-rten"))]
+        let engine: Option<&dyn OcrEngine> = http_ocr.as_ref().map(|client| client as &dyn OcrEngine);
         convert_pdf_with_ocr(&conversion_input, &conversion_output, &options, engine)
             .with_context(|| format!("converting {}", conversion_input.display()))
     })

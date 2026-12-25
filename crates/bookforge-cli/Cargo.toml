@@ -64,7 +64,9 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 [features]
-default = ["tui", "serve"]
+default = ["tui", "serve", "ocr-rten"]
+# Pure-Rust local OCR (`--ocr-local` in `convert`) via ocrs + rten.
+ocr-rten = ["bookforge-pdf/ocr-rten"]
 # Terminal UI (`--ui tui` and the `watch` command). Default-on; build with
 # --no-default-features to drop the ratatui dependency for a minimal binary.
 tui = ["dep:ratatui"]

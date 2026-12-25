@@ -270,6 +270,17 @@ fn run_keys_status() -> Result<()> {
         ru_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into()),
         en_m.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "MISSING".into())
     );
+    #[cfg(feature = "ocr-rten")]
+    {
+        match bookforge_pdf::discover_rten_ocr_models() {
+            Some((det, rec)) => println!(
+                "OCR models (ocrs): det={} | rec={}",
+                det.display(),
+                rec.display()
+            ),
+            None => println!("OCR models (ocrs): MISSING (place text-detection.onnx + text-recognition.onnx in models/)"),
+        }
+    }
     let proxy = resolve_gemini_proxy(None)
         .or_else(|| std::env::var("HTTPS_PROXY").ok().filter(|s| !s.trim().is_empty()));
     println!(

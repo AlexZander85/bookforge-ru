@@ -12,6 +12,8 @@ pub mod convert;
 pub mod epub;
 pub mod model;
 pub mod ocr;
+#[cfg(feature = "ocr-rten")]
+pub mod ocr_rten;
 pub mod parse;
 pub mod reconstruct;
 pub mod report;
@@ -22,6 +24,11 @@ pub use model::{
     ColumnMode, DocBlock, ImageAsset, ImageRegion, Line, LowConfidenceMode, Page, Span,
 };
 pub use ocr::{HttpOcrClient, OcrConfig, OcrDialect, OcrEngine, OcrError};
+#[cfg(feature = "ocr-rten")]
+pub use ocr_rten::{
+    DEFAULT_DETECTION_MODEL_URL, DEFAULT_RECOGNITION_MODEL_URL, RtenOcrEngine,
+    discover_models as discover_rten_ocr_models,
+};
 pub use parse::parse_pdf2xml;
 pub use reconstruct::reconstruct;
 pub use report::ConversionReport;
