@@ -146,6 +146,7 @@ code{font:500 12px/1.5 var(--mono);background:var(--card);border:1px solid var(-
 pub(super) const DASHBOARD_HTML_TEMPLATE: &str = include_str!("dashboard.html");
 pub(super) const DASHBOARD_CSS: &str = include_str!("dashboard.css");
 pub(super) const DASHBOARD_JS: &str = include_str!("dashboard.js");
+pub(super) const DASHBOARD_I18N_JS: &str = include_str!("i18n_ru.js");
 
 pub(super) fn assemble_dashboard_html(template: &str, css: &str, js: &str) -> String {
     let template = template.replace("\r\n", "\n");
@@ -160,7 +161,8 @@ pub(super) fn assemble_dashboard_html(template: &str, css: &str, js: &str) -> St
 }
 
 pub(super) static DASHBOARD_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    assemble_dashboard_html(DASHBOARD_HTML_TEMPLATE, DASHBOARD_CSS, DASHBOARD_JS)
+    let combined_js = format!("{DASHBOARD_JS}\n{DASHBOARD_I18N_JS}");
+    assemble_dashboard_html(DASHBOARD_HTML_TEMPLATE, DASHBOARD_CSS, &combined_js)
 });
 
 #[cfg(test)]
