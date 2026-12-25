@@ -294,6 +294,14 @@ static NEG_RU: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:не|нет|ни|никогда|без|нельзя|невозможно|отсутств\w+|вместо|едва\s+ли|вряд\s+ли|лиш(?:ён|ен|ена|ено|ены)|недо[а-яё]+|не[а-яё]*(?:возможн|достат|полн|эффектив|удоб|ясн|нужн|верн|точн|извест|доступ)\w*)\b")
         .expect("regex")
 });
+static NEG_RU_EXPLICIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:не|нет|никогда|нельзя)\b").expect("regex"));
+static NEG_RU_IDIOM_SKIP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:как\s+бы\s+то\s+ни\s+было|кто\s+бы\s+ни|что\s+ни\s+на\s+есть|где\s+бы\s+ни|сколько\s+бы\s+ни|ни\s+пуха|без\s+труда|без\s+сомнения|без\s+разницы|без\s+толку)\b",
+    )
+    .expect("regex")
+});
 static OBLIG_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:must|required|have to|has to)\b").expect("regex"));
 static OBLIG_RU: LazyLock<Regex> = LazyLock::new(|| {
@@ -317,13 +325,15 @@ pub struct DriftIssue {
 pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
     let mut issues = Vec::new();
     let en_neg = NEG_EN.find_iter(src).count();
-    let ru_neg = NEG_RU.find_iter(tgt).count();
+    let tgt_clean = NEG_RU_IDIOM_SKIP.replace_all(tgt, " ");
+    let ru_neg = NEG_RU.find_iter(&tgt_clean).count();
+    let ru_explicit = NEG_RU_EXPLICIT.find_iter(&tgt_clean).count();
     if en_neg >= 2 && ru_neg == 0 {
         issues.push(DriftIssue {
             code: "DRIFT-NEG-DROP",
             detail: format!("EN has {en_neg} negations, RU has 0"),
         });
-    } else if en_neg == 0 && ru_neg >= 2 {
+    } else if en_neg == 0 && (ru_neg >= 3 || (ru_neg >= 2 && ru_explicit >= 1)) {
         issues.push(DriftIssue {
             code: "DRIFT-NEG-ADD",
             detail: format!("EN has 0 negations, RU has {ru_neg}"),

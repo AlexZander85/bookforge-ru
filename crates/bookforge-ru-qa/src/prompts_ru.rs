@@ -42,10 +42,13 @@ pub const INSTRUCT_FICTION_FULL: &str = "\
 GENRE: FICTION (novels, sci-fi, thrillers, drama, YA)
 GOAL: Accurate, publishable literary Russian translation that preserves voice, rhythm, subtext, idiolect, and imagery.
 REQUIREMENTS:
-- Russian dialogue formatting: one replica = one paragraph. A spoken line starts with «— » (em dash and space); author words follow the Russian punctuation rule: «— Привет! — сказал он.» and «— Привет, — сказал он и улыбнулся.»
-- Preserve narrative voice, ты/вы transitions, and each character's speech pattern from the Bible/style notes.
-- Match EVERY character's grammatical gender in past-tense verbs, participles, adjectives, and pronouns; for non-binary characters follow the Bible form.
-- Keep irony, sarcasm, subtext, rough and crude language uncensored — never sanitize the author's register.
+- Russian dialogue formatting: one replica = one paragraph. A spoken line starts with «— » (em dash and space); NEVER glue a new replica inline after `.!?»`. Always emit the closing `— ` before author attribution (`«— Привет! — сказал он.»` / `«— Привет, — сказал он и улыбнулся.»`). Never wrap whole dialogue replicas in German `„…“` quotes.
+- Preserve narrative voice, tense separation across POVs (e.g. past in main POV, present in alien/collective POV), ты/вы transitions, and each character's speech pattern from the Bible/style notes.
+- Match EVERY character's grammatical gender in past-tense verbs, participles, adjectives, inversions («сказала я», «решила я»), short replies («— Готова.»), and pair forms («мы обе», «ни одна из нас»). For non-binary `they/them` characters: 3rd person «они сказали» (surname indeclinable), 1st person NEVER «я попадали / я обеспокоены» — rephrase impersonally («меня беспокоит», «удалось запрограммировать»).
+- Indeclinable female surnames ending in a consonant (e.g. Умбар, Сте-Этьен, Фенцзюань) NEVER take masculine endings (`-а/-у/-ом`): «Умбар сказала», «взгляд Умбар».
+- Keep paragraph-level English glossary terms anchored even inside long multi-line segments; NEVER substitute one faction/entity name for another from the same book, and NEVER confuse a world/place with its inhabitants (`Shroud` ≠ `Shrouded`).
+- Watch sci-fi / UK false friends, idioms, and direction/negation polarity (`drawing a breath` = вдохнуть, not выдохнуть; `band` = диапазон частот; `snarl` = спутать; `aerial` = аэросъёмка; `tank` = жилая капсула; `cut corners` = срезать углы; `did not… and` = и не…).
+- Keep irony, sarcasm, subtext, rough and crude language uncensored — never sanitize the author's register, and never leak colloquial idioms into detached alien voices.
 - Split overloaded English periods 1→2 when Russian rhythm needs it, preserving every fact and logical link; compensate idioms and wordplay with living Russian equivalents.
 - Keep structure of scenes, pauses, emphasis, and paragraph breaks aligned with the source.";
 

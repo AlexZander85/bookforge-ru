@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use bookforge_core::{
     GlossaryScopeKind,
     style::{
-        BookGenre, DoNotFields, RegisterFields, StyleSheet, VoiceFields, merge_style_sheets,
-        render_style_block, style_fingerprint,
+        BookGenre, DoNotFields, ForbiddenVariant, PovRule, RegisterFields, StyleSheet, TuVyRule,
+        VoiceFields, merge_style_sheets, render_style_block, style_fingerprint,
     },
 };
 use bookforge_store::{JobStore, NewStyleSheet};
@@ -112,6 +112,16 @@ struct StyleToml {
     yo_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     narrator_gender: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pov_map: Vec<PovRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nonbinary_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    forbidden_variants: Vec<ForbiddenVariant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tu_vy_matrix: Vec<TuVyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    indeclinable_female_names: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -176,6 +186,11 @@ pub(crate) fn parse_style_toml(raw: &str) -> Result<StyleSheet> {
         genre: parsed.genre,
         yo_policy: parsed.yo_policy,
         narrator_gender: parsed.narrator_gender,
+        pov_map: parsed.pov_map,
+        nonbinary_strategy: parsed.nonbinary_strategy,
+        forbidden_variants: parsed.forbidden_variants,
+        tu_vy_matrix: parsed.tu_vy_matrix,
+        indeclinable_female_names: parsed.indeclinable_female_names,
     })
 }
 

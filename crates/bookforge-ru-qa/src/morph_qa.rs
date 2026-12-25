@@ -272,7 +272,7 @@ impl MorphEngine {
         }
         for entry in allowed {
             let e = normalize_yo(&entry.trim().to_lowercase());
-            if e.chars().count() < 5 || self.is_known_ru_word(&e) {
+            if e.chars().count() < 4 || self.is_known_ru_word(&e) {
                 continue;
             }
             let stem = trim_ru_ending(&e);

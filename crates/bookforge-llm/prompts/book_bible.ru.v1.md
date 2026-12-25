@@ -23,6 +23,11 @@
    - `preserve_anglicisms`: boolean (`true` или `false`).
    - `target_audience`: целевой читатель.
    - `gender_of_unspecified_narrator` и `narrator_gender`: **ОБЯЗАТЕЛЬНО** заполни для книг от первого лица! Определи пол рассказчика по тексту и укажи `"m"`, `"f"` или `"they"` (НЕ оставляй `null`!); для повествования строго от третьего лица укажи `"none"`.
+   - `pov_map`: **ОБЯЗАТЕЛЬНО** для книг с чередованием POV / типов глав (например, `LIGHT|PROLOGUE` vs `DARKNESS` vs `INTERLUDE`)! Для каждого паттерна заголовка укажи `narrator`, `narrator_gender` (`"m"|"f"|"they"|"none"`), `tense` (`"past"|"present"`) и `address_to_reader` (`"ты"|"вы"`).
+   - `nonbinary_strategy`: для книг с `they/them` героями укажи `"impersonal_1p_plural_3p"` (в 3-м лице: «они сказали», фамилию не склонять; в 1-м лице запрещены неграмматичные «я попадали / я обеспокоены» — перефразировать безлично: «меня беспокоит», «удалось запрограммировать»).
+   - `indeclinable_female_names`: перечисли все женские имена и фамилии на согласную, которые нельзя склонять по мужскому типу (например, `["Умбар", "Сте-Этьен", "Фенцзюань"]`).
+   - `forbidden_variants`: канонические термины с запрещёнными русскими кальками/смешениями (`source`, `canonical`, `casing`, `banned_ru` — например, `Shroud` → `Пелена`, запрещено `["Шрауд", "Шрауда", "Шрауде"]`; `Shrouded` → `пеленчатые`, `banned_ru: ["шраудцы", "Пелена"]`).
+   - `tu_vy_matrix`: структурированные пары `{from, to, register, allow_switch}` для всех ключевых диалоговых пар и рассказчика с читателем.
    - `genre`: явный жанр из списка `fiction | sci_fi | drama | ya | bio_memoir | nonfiction | tech | science | history | health | psych | business | finance | journalism`.
    - `tu_vy_pairs`: массив пар «кто ↔ к кому: ты/вы» для героев и рассказчика.
    - `banned_calques`: массив запрещённых калек для этой книги.
@@ -33,6 +38,8 @@
    - `free_text_instructions`: 2–5 коротких правил о главных ловушках именно этой книги.
 
 Дисциплина:
+- Проверяй местоимения КАЖДОГО повторяющегося персонажа в EN (`she/her` ≠ мужской род даже при нейтральном имени вроде `Terwhin`!), включай всех значимых персонажей, корабли, локации и термины (для романа обычно 25–45 терминов).
+- Для названий фракций, отделов, кораблей и корпоративных структур обязательно ставь `case_sensitive: true`, чтобы имя собственное не превращалось в строчное нарицательное.
 - Будь краток и привязан к метаданным книги, оглавлению, найденным терминам и фрагментам глав ниже.
 - Соблюдай лимиты: не более {{max_entities}} сущностей и не более {{max_glossary_terms}} терминов.
 - Верни ТОЛЬКО валидный JSON по схеме. Без Markdown и комментариев.
@@ -79,6 +86,33 @@
     "target_audience": "целевой читатель или null",
     "gender_of_unspecified_narrator": "m|f|they|none",
     "narrator_gender": "m|f|they|none",
+    "pov_map": [
+      {
+        "chapter_pattern": "LIGHT|PROLOGUE",
+        "narrator": "Имя рассказчика",
+        "narrator_gender": "f",
+        "tense": "past",
+        "address_to_reader": "вы"
+      }
+    ],
+    "nonbinary_strategy": "impersonal_1p_plural_3p",
+    "indeclinable_female_names": ["Умбар", "Сте-Этьен"],
+    "forbidden_variants": [
+      {
+        "source": "Shroud",
+        "canonical": "Пелена",
+        "casing": null,
+        "banned_ru": ["Шрауд", "Шрауда", "Шрауде"]
+      }
+    ],
+    "tu_vy_matrix": [
+      {
+        "from": "Джуна",
+        "to": "Сте-Этьен",
+        "register": "ты",
+        "allow_switch": false
+      }
+    ],
     "genre": "fiction",
     "tu_vy_pairs": ["Мария ↔ читатель: вы"],
     "banned_calques": ["делать разницу"],

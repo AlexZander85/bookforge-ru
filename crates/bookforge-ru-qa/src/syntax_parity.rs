@@ -356,6 +356,36 @@ fn is_vsego_particle(tokens: &[SyntaxToken], dep_index: usize) -> bool {
             .is_some_and(|next| matches!(next.raw.to_lowercase().as_str(), "лишь" | "только"))
 }
 
+fn is_genitive_complement_after_quantifier(tokens: &[SyntaxToken], head_index: usize) -> bool {
+    if matches!(
+        tokens[head_index].raw.to_lowercase().as_str(),
+        "один"
+            | "одна"
+            | "одно"
+            | "тысяча"
+            | "сотня"
+            | "пара"
+            | "несколько"
+            | "много"
+            | "мало"
+    ) {
+        return true;
+    }
+    tokens
+        .get(head_index + 1)
+        .is_some_and(|next| next.raw.eq_ignore_ascii_case("из") || next.raw.to_lowercase() == "из")
+}
+
+fn is_predicative_or_appositive_pair(
+    tokens: &[SyntaxToken],
+    dep_index: usize,
+    head_index: usize,
+) -> bool {
+    let dep = &tokens[dep_index];
+    let head = &tokens[head_index];
+    head.upos == "PRON" && dep.case.as_deref() == Some("Ins")
+}
+
 fn is_hyphenated_apposition(sentence: &str, a: &SyntaxToken, b: &SyntaxToken) -> bool {
     let (lo, hi) = if a.end <= b.start {
         (a.end, b.start)
@@ -483,7 +513,8 @@ fn sentence_checks(
     }
     let subordinate = has_subordinate_marker(tokens);
     let long_for_root = word_count >= 8 || (word_count + punct >= 8 && subordinate);
-    let long_for_case = word_count >= 8;
+    // Allow direct adjacent mismatches in short clauses (>= 4 words) to catch `в этой биоме`.
+    let long_for_case = word_count >= 4;
 
     let has_predicate = tokens.iter().any(|t| {
         matches!(t.upos.as_str(), "VERB" | "AUX")
@@ -529,6 +560,10 @@ fn sentence_checks(
                 continue;
             }
             let head_index = rel.head - 1;
+            let dist = index.abs_diff(head_index);
+            if dist > 4 || (word_count < 8 && dist > 1) {
+                continue;
+            }
             let dep = &tokens[index];
             let head = &tokens[head_index];
             if !matches!(
@@ -542,6 +577,8 @@ fn sentence_checks(
                 || is_hyphenated_apposition(sentence, dep, head)
                 || is_paucal_numeral_construction(sentence, tokens, index, head_index)
                 || has_clause_boundary_between(sentence, dep, head)
+                || is_genitive_complement_after_quantifier(tokens, head_index)
+                || is_predicative_or_appositive_pair(tokens, index, head_index)
             {
                 continue;
             }

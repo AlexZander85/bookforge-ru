@@ -180,8 +180,11 @@ pub fn check_first_person_gender_slips_with_morph(
     if !matches!(expected, "he" | "she" | "they") {
         return Vec::new();
     }
+    // Strip direct speech so another character's quoted replica (`«Я сказал»`)
+    // never triggers a false slip under a female first-person narrator.
+    let narrative = crate::ru_features_qa::strip_direct_speech(text);
     let mut issues = Vec::new();
-    for clause in text
+    for clause in narrative
         .split(|c: char| BARRIER_CHARS.contains(&c) || matches!(c, '.' | '!' | '?' | '…' | '\n'))
     {
         let tokens: Vec<&str> = WORD_RE.find_iter(clause).map(|m| m.as_str()).collect();
@@ -189,8 +192,64 @@ pub fn check_first_person_gender_slips_with_morph(
             if token.to_lowercase() != "я" {
                 continue;
             }
-            for verb in tokens.iter().skip(i + 1).take(4) {
+            let mut matched = false;
+            // Forward scan (`я проснулся`, plus coordinated `я ... и видел`).
+            for verb in tokens.iter().skip(i + 1).take(5) {
                 let v_low = verb.to_lowercase();
+                if matches!(
+                    v_low.as_str(),
+                    "он" | "она" | "оно" | "мы" | "вы" | "ты" | "они"
+                ) {
+                    break;
+                }
+                if !is_ru_past_verb_or_short_adj(&v_low, morph) {
+                    continue;
+                }
+                let Some(found) = slavic_form_gender(&v_low) else {
+                    continue;
+                };
+                let wrong = match expected {
+                    "she" => found == "Masc",
+                    "he" => found == "Fem",
+                    "they" => true,
+                    _ => false,
+                };
+                if wrong {
+                    issues.push(GenderIssue {
+                        character_ru: "я".to_string(),
+                        expected_gender: expected.to_string(),
+                        verb: verb.to_string(),
+                        found_gender: found.to_string(),
+                    });
+                }
+                matched = true;
+                break;
+            }
+            if matched {
+                continue;
+            }
+            // Backward scan for inverted attribution (`сказал я`, `решил я`, `проговорил я`).
+            for verb in tokens.iter().take(i).rev().take(3) {
+                let v_low = verb.to_lowercase();
+                if matches!(
+                    v_low.as_str(),
+                    "и" | "а"
+                        | "но"
+                        | "что"
+                        | "чтобы"
+                        | "когда"
+                        | "если"
+                        | "хотя"
+                        | "он"
+                        | "она"
+                        | "оно"
+                        | "мы"
+                        | "вы"
+                        | "ты"
+                        | "они"
+                ) {
+                    break;
+                }
                 if !is_ru_past_verb_or_short_adj(&v_low, morph) {
                     continue;
                 }
@@ -216,6 +275,52 @@ pub fn check_first_person_gender_slips_with_morph(
         }
     }
     issues
+}
+
+/// Flag masculine case inflections appended to indeclinable female surnames
+/// ending in a consonant (e.g. `Умбар` -> `Умбара`/`Умбару`/`Умбаром`).
+pub fn check_indeclinable_female_surnames(text: &str, names: &[String]) -> Vec<crate::RuQaFinding> {
+    if text.trim().is_empty() || names.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for raw in names {
+        let name = raw.trim();
+        let last_word = name.split_whitespace().last().unwrap_or(name);
+        if last_word.chars().count() < 4 || last_word.contains('-') {
+            continue;
+        }
+        let Some(last_char) = last_word.chars().last().map(|c| c.to_ascii_lowercase()) else {
+            continue;
+        };
+        let last_lower = last_word.to_lowercase();
+        if last_lower
+            .chars()
+            .last()
+            .is_none_or(|c| !SLAVIC_CONSONANTS.contains(&c))
+        {
+            let _ = last_char;
+            continue;
+        }
+        let escaped = regex::escape(&last_lower);
+        let Ok(re) = Regex::new(&format!(r"(?iu)\b({escaped}(?:а|у|е|ом|ым|ою))\b"))
+        else {
+            continue;
+        };
+        for m in re.find_iter(text) {
+            let hit = m.as_str();
+            findings.push(crate::RuQaFinding {
+                code: "NAME-BAD-DECLENSION".into(),
+                dimension: crate::MqmDimension::Fluency,
+                severity: crate::Severity::Warning,
+                message: format!(
+                    "Indeclinable female surname '{last_word}' must not be declined as '{hit}'"
+                ),
+                snippet: hit.to_string(),
+            });
+        }
+    }
+    findings
 }
 
 fn is_ru_verb_or_adj(word: &str, morph: &crate::morph_qa::MorphEngine) -> bool {
@@ -566,5 +671,17 @@ mod gender_tests {
             check_first_person_gender_slips("Я вглядывался в темноту.", "f").len(),
             1
         );
+        // Audit regressions: inverted `решил я`, stripped quoted male speech, indeclinable `Умбар`.
+        assert_eq!(
+            check_first_person_gender_slips("Так решил я.", "f").len(),
+            1
+        );
+        assert!(check_first_person_gender_slips("Он ответил: «Я сказал правду».", "f").is_empty());
+        let umbar = check_indeclinable_female_surnames(
+            "Взгляд Умбара был тяжёлым, и мы спорили с Умбаром.",
+            &["Тервин Умбар".to_string()],
+        );
+        assert_eq!(umbar.len(), 2);
+        assert_eq!(umbar[0].code, "NAME-BAD-DECLENSION");
     }
 }

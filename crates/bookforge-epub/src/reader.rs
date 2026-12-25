@@ -1052,7 +1052,11 @@ fn extract_blocks(
                         .iter()
                         .any(|frame| frame.name == b"nav");
 
-                if opaque_subtree(&element, active_block.is_some())? {
+                if is_hidden_or_non_toc_nav(&element)? {
+                    // Hidden navigation lists and synthetic EPUB `page-list` /
+                    // `landmarks` blocks are reading-system chrome, not prose.
+                    suppress_depth = element_stack.len();
+                } else if opaque_subtree(&element, active_block.is_some())? {
                     // Raw content (script bodies, SVG, MathML) must survive
                     // byte-for-byte and stay out of translation payloads.
                     // Inside an active block the whole subtree becomes one
@@ -1693,6 +1697,32 @@ fn is_xhtml_media_type(media_type: &str) -> bool {
 /// `application/xml` resource outside the reading order is data, not prose.
 fn is_auxiliary_document_media_type(media_type: &str) -> bool {
     matches!(media_type, "application/xhtml+xml" | "text/html")
+}
+
+fn is_hidden_or_non_toc_nav(element: &BytesStart<'_>) -> Result<bool> {
+    if local_name(element.name().as_ref().as_bytes()) != b"nav" {
+        return Ok(false);
+    }
+    let mut is_hidden = false;
+    let mut is_non_toc = false;
+    for attr in element.attributes() {
+        let attr = attr.map_err(|err| BookforgeError::InvalidInput(err.to_string()))?;
+        let key = local_name(attr.key.as_ref().as_bytes());
+        if key == b"hidden" {
+            is_hidden = true;
+        } else if key == b"type" {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .into_owned();
+            if value
+                .split_whitespace()
+                .any(|token| matches!(token, "page-list" | "landmarks"))
+            {
+                is_non_toc = true;
+            }
+        }
+    }
+    Ok(is_hidden || is_non_toc)
 }
 
 fn is_nav_item(item: &Resource) -> bool {
@@ -2594,5 +2624,38 @@ mod tests {
             .map(|run| run.text.as_str())
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    #[test]
+    fn extract_blocks_skips_hidden_page_list_and_landmarks_nav() {
+        let xhtml = r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+            <nav epub:type="toc"><h2>Contents</h2><ol><li><a href="ch1.xhtml">Chapter 1</a></li></ol></nav>
+            <nav epub:type="landmarks"><h2>Guide</h2><ol><li><a href="cover.xhtml">Cover</a></li></ol></nav>
+            <nav epub:type="page-list" hidden="hidden"><ol><li><a href="ch1.xhtml#p1">1</a></li><li><a href="ch1.xhtml#p2">2</a></li></ol></nav>
+        </body></html>"#;
+        let blocks = extract_blocks(xhtml, "toc.xhtml", &SectionId("sec_nav_000000".into()), 0)
+            .expect("nav should parse");
+        let texts: Vec<String> = blocks.iter().map(block_text).collect();
+        assert!(texts.iter().any(|t| t == "Contents"), "toc kept: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Chapter 1"),
+            "toc entry kept: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Guide"),
+            "landmarks stripped: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Cover"),
+            "landmarks stripped: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "1"),
+            "page-list stripped: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "2"),
+            "page-list stripped: {texts:?}"
+        );
     }
 }

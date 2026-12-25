@@ -6,7 +6,10 @@ use bookforge_core::{
     ir::{Block, BlockKind, Book},
     language::is_russian_language,
     segment::estimate_tokens,
-    style::{BookGenre, DoNotFields, RegisterFields, StyleSheet, VoiceFields},
+    style::{
+        BookGenre, DoNotFields, ForbiddenVariant, PovRule, RegisterFields, StyleSheet, TuVyRule,
+        VoiceFields,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,8 +48,8 @@ impl BookBibleConfig {
             target_language: target_language.into(),
             provider: provider.into(),
             model: model.into(),
-            max_entities: 35,
-            max_glossary_terms: 40,
+            max_entities: 50,
+            max_glossary_terms: 60,
             digest_budget_tokens: DEFAULT_BIBLE_DIGEST_BUDGET_TOKENS,
             max_output_tokens: None,
         }
@@ -117,6 +120,16 @@ pub struct BookBibleStyle {
     pub yo_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrator_gender: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pov_map: Vec<PovRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonbinary_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_variants: Vec<ForbiddenVariant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tu_vy_matrix: Vec<TuVyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indeclinable_female_names: Vec<String>,
 }
 
 impl BookBibleStyle {
@@ -138,6 +151,11 @@ impl BookBibleStyle {
             && self.chapter_recap.is_none()
             && self.yo_policy.is_none()
             && self.narrator_gender.is_none()
+            && self.pov_map.is_empty()
+            && self.nonbinary_strategy.is_none()
+            && self.forbidden_variants.is_empty()
+            && self.tu_vy_matrix.is_empty()
+            && self.indeclinable_female_names.is_empty()
     }
 
     pub fn to_style_sheet(
@@ -183,6 +201,11 @@ impl BookBibleStyle {
                 .and_then(|g| {
                     bookforge_core::entity::normalize_gender(&g).map(|g| g.as_short().to_string())
                 }),
+            pov_map: self.pov_map.clone(),
+            nonbinary_strategy: clean_opt(self.nonbinary_strategy.clone()),
+            forbidden_variants: self.forbidden_variants.clone(),
+            tu_vy_matrix: self.tu_vy_matrix.clone(),
+            indeclinable_female_names: clean_vec(&self.indeclinable_female_names),
         }
     }
 }
@@ -285,6 +308,16 @@ struct RawBibleStyle {
     yo_policy: Option<String>,
     #[serde(default)]
     narrator_gender: Option<String>,
+    #[serde(default)]
+    pov_map: Vec<PovRule>,
+    #[serde(default)]
+    nonbinary_strategy: Option<String>,
+    #[serde(default)]
+    forbidden_variants: Vec<ForbiddenVariant>,
+    #[serde(default)]
+    tu_vy_matrix: Vec<TuVyRule>,
+    #[serde(default)]
+    indeclinable_female_names: Vec<String>,
 }
 
 /// Generate a pre-translation Book Bible (entities, conceptual glossary, and
@@ -666,6 +699,26 @@ fn normalize_proposal(
         chapter_recap: clean_opt(raw.style.chapter_recap),
         yo_policy: clean_opt(raw.style.yo_policy),
         narrator_gender,
+        pov_map: raw
+            .style
+            .pov_map
+            .into_iter()
+            .filter(|r| !r.chapter_pattern.trim().is_empty())
+            .collect(),
+        nonbinary_strategy: clean_opt(raw.style.nonbinary_strategy),
+        forbidden_variants: raw
+            .style
+            .forbidden_variants
+            .into_iter()
+            .filter(|v| !v.source.trim().is_empty() && !v.canonical.trim().is_empty())
+            .collect(),
+        tu_vy_matrix: raw
+            .style
+            .tu_vy_matrix
+            .into_iter()
+            .filter(|r| !r.from.trim().is_empty() && !r.to.trim().is_empty())
+            .collect(),
+        indeclinable_female_names: clean_vec(&raw.style.indeclinable_female_names),
     };
 
     BookBibleProposal {

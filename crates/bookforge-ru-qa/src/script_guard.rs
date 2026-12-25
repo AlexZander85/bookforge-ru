@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W\d_]+").expect("valid regex"));
+static HYPHEN_MIXED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?u)[А-Яа-яЁё]{2,}-[A-Za-z]{2,}").expect("valid regex"));
 static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[\[TAG_\d+\]\]|<[^>]+>|⟦/?\d+⟧|https?://\S+").expect("valid regex")
 });
@@ -81,7 +83,9 @@ fn is_whitelisted_latin(word: &str) -> bool {
         "NASA", "USA", "US", "UK", "EU", "UN", "FBI", "CIA", "CEO", "CFO", "CTO", "AI", "ML",
         "DNA", "RNA", "MRI", "HIV", "HTML", "HTTP", "HTTPS", "JSON", "API", "LLM", "ISBN", "URL",
         "PDF", "EPUB", "OCR", "GPS", "TV", "DVD", "PC", "OS", "CPU", "GPU", "RAM", "USB", "VIP",
-        "FAQ", "DIY", "CEO", "NASA", "NATO", "WHO", "IMF", "GDP", "IPO", "MVP", "SOS", "AKA", "pH",
+        "FAQ", "DIY", "NATO", "WHO", "IMF", "GDP", "IPO", "MVP", "SOS", "AKA", "pH", "kPa", "MPa",
+        "km", "mm", "cm", "kg", "Hz", "GHz", "MHz", "dB", "CO", "NH", "CH", "I", "II", "III", "IV",
+        "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII",
     ];
     ABBREVIATIONS.contains(&word)
 }
@@ -105,6 +109,12 @@ pub fn find_mixed_words(text: &str, protected: &HashSet<String>) -> Vec<String> 
             out.push(w.to_string());
         }
     }
+    for m in HYPHEN_MIXED_RE.find_iter(&masked) {
+        let w = m.as_str();
+        if !protected.contains(&w.to_lowercase()) && !out.iter().any(|existing| existing == w) {
+            out.push(w.to_string());
+        }
+    }
     out
 }
 
@@ -119,10 +129,25 @@ pub fn find_unexpected_latin_words(text: &str, protected: &HashSet<String>) -> V
             continue;
         }
         if w.len() == 1
-            && masked[..m.start()]
+            && (masked[..m.start()]
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_ascii_digit())
+                || (matches!(w, "O" | "H" | "C" | "N")
+                    && masked[m.end()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit()))
+                || (w.eq_ignore_ascii_case("g")
+                    && (masked[..m.start()]
+                        .trim_end()
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_digit())
+                        || masked[..m.start()]
+                            .trim_end()
+                            .to_lowercase()
+                            .ends_with("одной"))))
         {
             continue;
         }
@@ -224,6 +249,19 @@ mod tests {
         assert_eq!(
             find_unexpected_latin_words("Это слово immortality забыли перевести.", &protected),
             vec!["immortality"]
+        );
+        // Chemical formulas, units, Roman numerals, and reverse homoglyphs / hyphen suffixes.
+        assert!(
+            find_unexpected_latin_words("Уровень O2 и CO2 при одной g, глава IV.", &protected)
+                .is_empty()
+        );
+        assert!(
+            find_mixed_words("В его живом-ness была тайна.", &protected)
+                .contains(&"живом-ness".to_string())
+        );
+        assert!(
+            find_mixed_words("В \u{043e}ubliette разума.", &protected)
+                .contains(&"\u{043e}ubliette".to_string())
         );
     }
 }

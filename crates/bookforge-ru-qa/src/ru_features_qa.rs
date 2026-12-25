@@ -279,15 +279,66 @@ fn tu_vy_pairs_allow_switch(pairs: &[String]) -> bool {
     pairs.iter().any(|pair| {
         let lower = pair.to_lowercase();
         lower.contains("переход")
-            || lower.contains("сначала")
-            || lower.contains("затем")
             || lower.contains("switch")
             || lower.contains("allowed")
             || lower.contains("разреш")
-            || lower.contains("ты/вы")
-            || lower.contains("ты ↔ вы")
-            || lower.contains("вы ↔ ты")
     })
+}
+
+/// Detect ungrammatical nonbinary Russian 1st-person plural agreement (`я обеспокоены`,
+/// `я запрограммировали`, `я попадали`).
+pub fn check_nonbinary_first_person_slips(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> {
+    if target.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for clause in target.split(['.', '!', '?', '…', '\n', ';', ':', ',']) {
+        let tokens: Vec<&str> = WORD_RE.find_iter(clause).map(|m| m.as_str()).collect();
+        for (i, tok) in tokens.iter().enumerate() {
+            if tok.to_lowercase() != "я" {
+                continue;
+            }
+            for cand in tokens.iter().skip(i + 1).take(3) {
+                let low = cand.to_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "мы" | "они" | "вы" | "все" | "оба" | "обе" | "люди" | "коллеги"
+                ) {
+                    break;
+                }
+                let is_plural_past_or_short = morph.ru_dict().analyze(&low).iter().any(|p| {
+                    let Some(tag) = morph.ru_dict().ud_tag(p.ud) else {
+                        return false;
+                    };
+                    tag.feat("Number") == Some("Plur")
+                        && match tag.pos() {
+                            "VERB" | "AUX" => {
+                                tag.feat("Tense") == Some("Past")
+                                    && tag.feat("VerbForm") == Some("Fin")
+                            }
+                            "ADJ" => tag.feat("Variant") == Some("Short"),
+                            _ => false,
+                        }
+                });
+                let has_sing_reading = morph.ru_dict().analyze(&low).iter().any(|p| {
+                    morph
+                        .ru_dict()
+                        .ud_tag(p.ud)
+                        .is_some_and(|tag| tag.feat("Number") == Some("Sing"))
+                });
+                if is_plural_past_or_short && !has_sing_reading {
+                    findings.push(finding(
+                        "NONBINARY-1P-PL",
+                        Severity::Warning,
+                        format!("Ungrammatical 'я' + plural form '{cand}'; rephrase impersonally"),
+                        clause.trim().chars().take(120).collect(),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    findings
 }
 
 /// N8-01: `RU-TUVY-DRIFT` — singular `ты` and plural `вы` address inside one

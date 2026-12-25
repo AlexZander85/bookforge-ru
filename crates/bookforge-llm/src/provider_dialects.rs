@@ -261,6 +261,16 @@ pub(crate) fn build_gemini_body(
     }
 
     if let Some(budget) = gemini_thinking_budget(&config.model, config.reasoning_mode) {
+        if budget > 0 {
+            // Ensure hidden thinking tokens can never starve the visible JSON/prose reply.
+            let current_max = gen_cfg
+                .get("maxOutputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(8_192) as u32;
+            if current_max <= budget.saturating_add(1_024) {
+                gen_cfg["maxOutputTokens"] = json!(budget.saturating_add(4_096));
+            }
+        }
         gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
     }
 
@@ -285,13 +295,19 @@ pub(crate) fn build_gemini_body(
 
 fn gemini_thinking_budget(model: &str, mode: ReasoningMode) -> Option<u32> {
     let lower = model.trim().to_ascii_lowercase();
+    let is_helium = lower.contains("helium");
     match mode {
-        ReasoningMode::Auto => None,
+        ReasoningMode::Auto => {
+            // Helium defaults to unbounded hidden thinking that can exhaust 8192 maxOutputTokens.
+            if is_helium { Some(1_024) } else { None }
+        }
         ReasoningMode::Off => {
             // Gemini 2.5 Pro does not support budget 0 (it requires thinking);
             // omit thinkingConfig there while cleanly disabling on Flash/Lite.
             if lower.contains("2.5-pro") {
                 None
+            } else if is_helium {
+                Some(1_024)
             } else {
                 Some(0)
             }
@@ -568,6 +584,33 @@ mod tests {
         assert_eq!(parsed.input_cached_tokens, Some(320));
         assert_eq!(parsed.output_tokens, Some(85));
         assert!(parsed.has_reasoning);
+    }
+
+    #[test]
+    fn gemini_helium_caps_thinking_budget_and_pads_max_output_tokens() {
+        let cfg = sample_config(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "GEMINI_API_KEY",
+            "gemini-4-helium",
+            ReasoningMode::Auto,
+        );
+        let mut req = sample_request();
+        req.max_output_tokens = Some(1_024);
+        let body = build_gemini_body(&cfg, &req, true);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            1_024
+        );
+        assert!(
+            body["generationConfig"]["maxOutputTokens"]
+                .as_u64()
+                .expect("maxOutputTokens")
+                >= 5_120
+        );
+        assert_eq!(
+            gemini_thinking_budget("gemini-4-helium", ReasoningMode::Off),
+            Some(1_024)
+        );
     }
 
     async fn read_full_http_request<S>(stream: &mut S) -> String

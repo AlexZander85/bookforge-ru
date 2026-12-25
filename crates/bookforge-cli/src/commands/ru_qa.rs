@@ -16,8 +16,10 @@ use bookforge_llm::{
 use bookforge_ru_qa::{
     LegacyBible, MasterGlossary, MorphEngine, PassportEvidence, RuFeatureOptions, RuSyntaxChecker,
     Severity, audit_pair, audit_pair_with_syntax, build_passport_with_evidence,
-    check_adjacent_gender_slips_with_morph, check_first_person_gender_slips_with_morph,
-    index_en_candidates, select_best_term_strict, verify_bible_genders_en,
+    check_adjacent_gender_slips_with_morph, check_book_term_drift,
+    check_first_person_gender_slips_with_morph, check_forbidden_variants,
+    check_indeclinable_female_surnames, check_nonbinary_first_person_slips, index_en_candidates,
+    select_best_term_strict, verify_bible_genders_en,
 };
 use bookforge_store::{EditorialQaFindingInput, JobStore};
 use clap::{Args, Subcommand};
@@ -757,6 +759,7 @@ pub(crate) struct ReviewJobOptions<'a> {
 struct ReviewBlock {
     segment_id: String,
     block_id: String,
+    section_label: String,
     source: String,
     target: String,
 }
@@ -815,6 +818,9 @@ struct BibleContext {
     entity_notes: Vec<String>,
     tu_vy_pairs: Vec<String>,
     do_not_translate: Vec<String>,
+    forbidden_variants: Vec<bookforge_core::style::ForbiddenVariant>,
+    indeclinable_female_names: Vec<String>,
+    style_sheet: Option<bookforge_core::style::StyleSheet>,
 }
 
 pub(crate) fn build_protected_latin(glossary: &[(String, String)]) -> HashSet<String> {
@@ -1012,7 +1018,10 @@ fn load_bible_context(
         }
         ctx.tu_vy_pairs = merged.tu_vy_pairs.clone();
         ctx.do_not_translate = merged.do_not.translate_terms.clone();
+        ctx.forbidden_variants = merged.forbidden_variants.clone();
+        ctx.indeclinable_female_names = merged.indeclinable_female_names.clone();
         ctx.style_sheet_block = bookforge_core::style::render_style_block(Some(&merged));
+        ctx.style_sheet = Some(merged);
     }
     Ok(ctx)
 }
@@ -1122,26 +1131,65 @@ fn is_style_drift_code(code: &str) -> bool {
     code == "GOV-01" || code.starts_with("KANC-") || code.starts_with("STAMP-")
 }
 
+fn is_copyright_or_colophon(section_label: &str) -> bool {
+    let low = section_label.to_lowercase();
+    ["copyright", "colophon", "imprint", "alsoby", "titlepage"]
+        .iter()
+        .any(|pat| low.contains(pat))
+}
+
 fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> PatchRoute {
     match code {
-        "RHYTHM-MONOTONOUS" | "SPELL-UNKNOWN" | "RU-ASPECT-HINT" => PatchRoute::Ignore,
+        "RHYTHM-MONOTONOUS" | "SPELL-UNKNOWN" | "RU-ASPECT-HINT" | "TERM-CASE-DRIFT" => {
+            PatchRoute::Ignore
+        }
         "SYN-CLAUSE-GAP" | "SYN-HEAVY-TREE" => PatchRoute::Helium,
         c if is_style_drift_code(c) => {
-            if !is_nonfiction && severity == Severity::Error {
+            if !is_nonfiction
+                && (severity == Severity::Error
+                    || (severity == Severity::Warning && c.starts_with("STAMP-")))
+            {
                 PatchRoute::Helium
             } else {
                 PatchRoute::Ignore
             }
         }
-        "PROMPT-LEAK" | "CHAT-ARTIFACT" | "SCRIPT-MIXED" | "SCRIPT-LATIN" | "NUMBER-MISSING"
-        | "GLOSSARY-MISSING" | "RU-PREP-CASE" | "SYN-CASE-GOV" | "RU-ANIMACY" | "gender_slip"
-        | "RU-TENSE-DRIFT" | "RU-TUVY-DRIFT" | "SYN-BROKEN-ROOT" | "DRIFT-NEG-DROP"
-        | "DRIFT-NEG-ADD" | "DRIFT-MODAL-OBLIG" | "DRIFT-MODAL-RECOM" | "semantic_mismatch" => {
-            PatchRoute::DeepSeek
-        }
+        "PROMPT-LEAK"
+        | "CHAT-ARTIFACT"
+        | "SCRIPT-MIXED"
+        | "SCRIPT-LATIN"
+        | "NUMBER-MISSING"
+        | "GLOSSARY-MISSING"
+        | "GLOSSARY-FORBIDDEN"
+        | "RU-PREP-CASE"
+        | "SYN-CASE-GOV"
+        | "RU-ANIMACY"
+        | "gender_slip"
+        | "NAME-BAD-DECLENSION"
+        | "NONBINARY-1P-PL"
+        | "TERM-NAME-DRIFT"
+        | "TERM-ID-FORMAT"
+        | "RU-TENSE-DRIFT"
+        | "RU-TUVY-DRIFT"
+        | "SYN-BROKEN-ROOT"
+        | "DRIFT-NEG-DROP"
+        | "DRIFT-NEG-ADD"
+        | "DRIFT-MODAL-OBLIG"
+        | "DRIFT-MODAL-RECOM"
+        | "semantic_mismatch" => PatchRoute::DeepSeek,
         _ if severity == Severity::Error => PatchRoute::DeepSeek,
         _ => PatchRoute::Ignore,
     }
+}
+
+fn is_extreme_length_ratio(source: &str, target: &str) -> bool {
+    let src_len = source.chars().count();
+    let tgt_len = target.chars().count();
+    if src_len < 40 || tgt_len == 0 {
+        return false;
+    }
+    let ratio = tgt_len as f64 / src_len as f64;
+    !(0.80..=1.35).contains(&ratio)
 }
 
 fn is_risky_prose_for_decision(source: &str, target: &str) -> bool {
@@ -1153,6 +1201,35 @@ fn is_risky_prose_for_decision(source: &str, target: &str) -> bool {
     }
     let low = target.to_lowercase();
     low.contains(" я ") || low.starts_with("я ") || low.contains(" мне ") || low.contains(" меня ")
+}
+
+fn round_robin_by_section(blocks: &[ReviewBlock], candidates: Vec<usize>) -> Vec<usize> {
+    let mut by_section: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for idx in candidates {
+        by_section
+            .entry(blocks[idx].section_label.as_str())
+            .or_default()
+            .push(idx);
+    }
+    let mut queues: Vec<std::collections::VecDeque<usize>> = by_section
+        .into_values()
+        .map(std::collections::VecDeque::from)
+        .collect();
+    let mut ordered = Vec::new();
+    loop {
+        let mut progressed = false;
+        for q in &mut queues {
+            if let Some(idx) = q.pop_front() {
+                ordered.push(idx);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    ordered
 }
 
 fn select_decision_indices(
@@ -1180,11 +1257,45 @@ fn select_decision_indices(
             selected.push(idx);
         }
     }
+    // Chunk boundaries (first/last 2 blocks per segment) + extreme length ratios,
+    // stratified evenly across sections so early chapters never starve late chapters.
+    let mut seg_positions: HashMap<&str, Vec<usize>> = HashMap::new();
     for &idx in &nonempty {
-        if is_risky_prose_for_decision(&blocks[idx].source, &blocks[idx].target)
-            && selected.len() < cap
-            && seen.insert(idx)
-        {
+        seg_positions
+            .entry(blocks[idx].segment_id.as_str())
+            .or_default()
+            .push(idx);
+    }
+    let mut boundary_or_ratio = Vec::new();
+    for &idx in &nonempty {
+        let is_boundary = seg_positions
+            .get(blocks[idx].segment_id.as_str())
+            .is_some_and(|list| {
+                list.len() >= 4
+                    && (list[..2].contains(&idx) || list[list.len() - 2..].contains(&idx))
+            });
+        if is_boundary || is_extreme_length_ratio(&blocks[idx].source, &blocks[idx].target) {
+            boundary_or_ratio.push(idx);
+        }
+    }
+    for idx in round_robin_by_section(blocks, boundary_or_ratio) {
+        if selected.len() >= cap {
+            break;
+        }
+        if seen.insert(idx) {
+            selected.push(idx);
+        }
+    }
+    let risky: Vec<usize> = nonempty
+        .iter()
+        .copied()
+        .filter(|&idx| is_risky_prose_for_decision(&blocks[idx].source, &blocks[idx].target))
+        .collect();
+    for idx in round_robin_by_section(blocks, risky) {
+        if selected.len() >= cap {
+            break;
+        }
+        if seen.insert(idx) {
             selected.push(idx);
         }
     }
@@ -1402,6 +1513,31 @@ fn flagged_block_priority(flagged: &FlaggedBlock) -> u8 {
     }
 }
 
+/// Only escalate rejected fast-provider patches to Helium for severe/literary defects;
+/// never burn scarce 20 RPD quota on routine `GLOSSARY-MISSING` or `SYN-CASE-GOV` warnings.
+fn should_escalate_to_helium(flagged: &FlaggedBlock) -> bool {
+    const ESCALATE_CODES: &[&str] = &[
+        "SYN-CLAUSE-GAP",
+        "SYN-HEAVY-TREE",
+        "RU-TUVY-DRIFT",
+        "semantic_mismatch",
+        "SCRIPT-MIXED",
+        "GLOSSARY-FORBIDDEN",
+        "PROMPT-LEAK",
+        "CHAT-ARTIFACT",
+        "gender_slip",
+        "NAME-BAD-DECLENSION",
+        "DRIFT-NEG-DROP",
+        "STAMP-",
+        "GOV-01",
+        "KANC-",
+    ];
+    flagged
+        .issues_summary
+        .iter()
+        .any(|issue| ESCALATE_CODES.iter().any(|code| issue.contains(code)))
+}
+
 fn pack_indices_by_tokens(
     len: usize,
     target_tokens: usize,
@@ -1547,6 +1683,16 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             .with_context(|| format!("reading job input {}", input_path.display()))
     })
     .await?;
+    let section_by_block: HashMap<String, String> = src_book
+        .sections
+        .iter()
+        .flat_map(|s| {
+            let label = format!("{} {}", s.title.as_deref().unwrap_or(""), s.href);
+            s.block_ids
+                .iter()
+                .map(move |bid| (bid.0.clone(), label.clone()))
+        })
+        .collect();
     let src_by_block: HashMap<String, String> = src_book
         .blocks
         .iter()
@@ -1569,9 +1715,14 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             if source.trim().is_empty() && block.text.trim().is_empty() {
                 continue;
             }
+            let section_label = section_by_block
+                .get(&block.block_id.0)
+                .cloned()
+                .unwrap_or_default();
             blocks.push(ReviewBlock {
                 segment_id: segment.segment_id.clone(),
                 block_id: block.block_id.0,
+                section_label,
                 source,
                 target: block.text,
             });
@@ -1661,6 +1812,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             if f.severity == Severity::Hint {
                 continue;
             }
+            if f.code == "SCRIPT-LATIN" && is_copyright_or_colophon(&block.section_label) {
+                continue;
+            }
             if f.code == "SPELL-UNKNOWN" {
                 if morph.matches_allowed_ru_word(&f.snippet, &bible_char_tokens) {
                     continue;
@@ -1737,7 +1891,13 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 });
             }
         }
-        if let Some(narrator_gender) = bible.narrator_gender.as_deref() {
+        let mut block_gender_slips = 0usize;
+        if let Some(narrator_gender) = bible
+            .style_sheet
+            .as_ref()
+            .and_then(|s| bookforge_core::style::effective_narrator_gender(s, &block.section_label))
+            .or(bible.narrator_gender.as_deref())
+        {
             for s in
                 check_first_person_gender_slips_with_morph(&block.target, narrator_gender, &morph)
             {
@@ -1745,6 +1905,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     "First-person gender mismatch (expected {}, verb '{}')",
                     s.expected_gender, s.verb
                 );
+                block_gender_slips += 1;
                 block_ds_flag[block_index] = true;
                 substantive_flagged[block_index] = true;
                 block_issues[block_index].push(msg.clone());
@@ -1760,6 +1921,70 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 });
             }
         }
+        if block_gender_slips >= 3 {
+            block_he_flag[block_index] = true;
+        }
+        for f in check_forbidden_variants(&block.target, &bible.forbidden_variants)
+            .into_iter()
+            .chain(check_indeclinable_female_surnames(
+                &block.target,
+                &bible.indeclinable_female_names,
+            ))
+            .chain(check_nonbinary_first_person_slips(&block.target, &morph))
+        {
+            let sev = match f.severity {
+                Severity::Error => "high",
+                Severity::Warning => "medium",
+                Severity::Hint => "low",
+            };
+            block_ds_flag[block_index] = true;
+            substantive_flagged[block_index] = true;
+            block_issues[block_index].push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
+            findings.push(ReviewFinding {
+                segment_id: block.segment_id.clone(),
+                block_id: block.block_id.clone(),
+                kind: f.code,
+                severity: sev.to_string(),
+                message: f.message,
+                snippet: f.snippet,
+                suggested_translation: None,
+                reviewer_model: "bookforge-ru-qa".to_string(),
+            });
+        }
+    }
+
+    // Book-level transliteration, numeric-ID format, and casing drift audit.
+    let all_targets: Vec<&str> = blocks.iter().map(|b| b.target.as_str()).collect();
+    for drift in check_book_term_drift(&all_targets, &bible.glossary) {
+        let block = &blocks[drift.block_index];
+        if route_finding_code(
+            &drift.finding.code,
+            drift.finding.severity,
+            options.is_nonfiction,
+        ) == PatchRoute::DeepSeek
+        {
+            block_ds_flag[drift.block_index] = true;
+            substantive_flagged[drift.block_index] = true;
+            block_issues[drift.block_index].push(format!(
+                "[{}] {}: {}",
+                drift.finding.code, drift.finding.message, drift.finding.snippet
+            ));
+        }
+        findings.push(ReviewFinding {
+            segment_id: block.segment_id.clone(),
+            block_id: block.block_id.clone(),
+            kind: drift.finding.code,
+            severity: if drift.finding.severity == Severity::Error {
+                "high"
+            } else {
+                "medium"
+            }
+            .to_string(),
+            message: drift.finding.message,
+            snippet: drift.finding.snippet,
+            suggested_translation: None,
+            reviewer_model: "bookforge-ru-qa/term-drift".to_string(),
+        });
     }
 
     // Pass 2: Targeted (default) or full `gemini-decision-2` prefetch.
@@ -1879,7 +2104,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     block_issues[block_index].push(format!("gemini-decision-2: {summary}"));
                     let style_collapse = drep.style_score < 1.5
                         || drep.voice_score < 1.2
-                        || (block_low_rhythm[block_index] && drep.style_score < 1.8);
+                        || (block_low_rhythm[block_index] && drep.style_score < 1.8)
+                        || ((drep.has_omission >= 0.70 || drep.has_hallucination >= 0.70)
+                            && drep.voice_score < 2.0);
                     let risk_high = drep.has_omission >= 0.75
                         || drep.has_hallucination >= 0.75
                         || drep.gender_error >= 0.75
@@ -2095,13 +2322,16 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             true,
         ));
     }
-    if options.do_patch && !helium_queue.is_empty() {
+    if options.do_patch {
         patch_queues.push(("helium", helium_queue, max_helium_batches, false));
     }
 
     for (queue_name, mut flagged, max_batches, is_fast_queue) in patch_queues {
         if !is_fast_queue && !escalated_to_helium.is_empty() {
             flagged.append(&mut escalated_to_helium);
+        }
+        if flagged.is_empty() {
+            continue;
         }
         flagged.sort_by_key(|block| std::cmp::Reverse(flagged_block_priority(block)));
         let mut block_batches = pack_indices_by_tokens(flagged.len(), target_tokens, |index| {
@@ -2188,7 +2418,12 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 user: prompt,
                 response_format: ResponseFormat::Json,
                 temperature: 0.1,
-                max_output_tokens: Some((1024usize * batch.len()).clamp(1024, 8192) as u32),
+                max_output_tokens: Some(if is_fast_queue {
+                    (1024usize * batch.len()).clamp(1024, 8192) as u32
+                } else {
+                    // Leave room for Gemini Helium thinking tokens alongside JSON patches.
+                    (1024usize * batch.len()).clamp(4096, 16384) as u32
+                }),
                 metadata: RequestMetadata {
                     prompt_template: Some("patch_propose".to_string()),
                     segment_id: segment_ids.first().cloned(),
@@ -2476,7 +2711,10 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         block_id: block.block_id.clone(),
                         text: applied.text,
                     });
-                } else if is_fast_queue && escalated_to_helium.len() < 12 {
+                } else if is_fast_queue
+                    && escalated_to_helium.len() < 12
+                    && should_escalate_to_helium(flagged_block)
+                {
                     escalated_to_helium.push(FlaggedBlock {
                         block_index: flagged_block.block_index,
                         issues_summary: flagged_block.issues_summary.clone(),
@@ -4487,6 +4725,7 @@ mod review_job_tests {
             .map(|i| ReviewBlock {
                 segment_id: format!("s{i}"),
                 block_id: format!("b{i}"),
+                section_label: "1.1 LIGHT".into(),
                 source: "Plain sentence.".into(),
                 target: if i == 5 {
                     "— Привет! — сказала она.".into()

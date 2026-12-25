@@ -14,6 +14,7 @@ pub mod script_guard;
 pub mod style_drift;
 #[cfg(feature = "syntax")]
 pub mod syntax_parity;
+pub mod term_drift;
 pub mod typography;
 
 use serde::{Deserialize, Serialize};
@@ -33,8 +34,8 @@ pub use ensyntax;
 pub use gender::RuSyntaxChecker;
 pub use gender::{
     GenderIssue, check_adjacent_gender_slips, check_adjacent_gender_slips_with_morph,
-    check_first_person_gender_slips, check_first_person_gender_slips_with_morph, honorific_gender,
-    slavic_form_gender,
+    check_first_person_gender_slips, check_first_person_gender_slips_with_morph,
+    check_indeclinable_female_surnames, honorific_gender, slavic_form_gender,
 };
 pub use glossary_master::{
     MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, embedded_glossary_byte_len,
@@ -53,8 +54,8 @@ pub use prompts_ru::{
     format_characters_block_ru, normalize_gender,
 };
 pub use ru_features_qa::{
-    RuFeatureOptions, check_animacy, check_aspect_hint, check_prep_case, check_ru_features,
-    check_tense_drift, check_tu_vy_drift, strip_direct_speech,
+    RuFeatureOptions, check_animacy, check_aspect_hint, check_nonbinary_first_person_slips,
+    check_prep_case, check_ru_features, check_tense_drift, check_tu_vy_drift, strip_direct_speech,
 };
 pub use script_guard::{
     find_chat_artifacts, find_mixed_words, find_prompt_leaks, find_unexpected_latin_words,
@@ -68,6 +69,7 @@ pub use syntax_parity::{
     SyntaxParityStats, analyze_syntax_parity, check_clause_parity, check_ru_syntax_quality,
     check_syntax_parity_checks,
 };
+pub use term_drift::{BookDriftReport, check_book_term_drift, check_forbidden_variants};
 pub use typography::{
     TypographyIssue, YoPolicy, check_typography, postprocess_russian_text,
     postprocess_russian_text_with_yo,

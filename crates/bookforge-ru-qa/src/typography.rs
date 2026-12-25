@@ -16,8 +16,15 @@ static EXTRA_NEWLINES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\n{3,}").expect("valid regex"));
 static COLLAPSE_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("valid regex"));
 static INVISIBLE_UNICODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\u{200b}\u{200c}\u{200d}\u{feff}\u{2060}\u{200e}\u{200f}]").expect("valid regex")
+    Regex::new(r"[\u{200b}\u{200c}\u{200d}\u{feff}\u{2060}\u{200e}\u{200f}\u{0300}\u{0301}]")
+        .expect("valid regex")
 });
+static BEZS_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?iu)\b(без)([пфктшсчщц][а-яё]{3,})\b").expect("valid regex"));
+static DANGLING_GERMAN_QUOTES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"„([^“]+)“").expect("valid regex"));
+static INLINE_DIALOGUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[.!?»][ \t]+—[ \t]+[А-ЯЁ]").expect("valid regex"));
 static STRAIGHT_QUOTE_CYR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""[0-9А-Яа-яЁё]|[0-9А-Яа-яЁё]""#).expect("valid regex"));
 static ASCII_ELLIPSIS: LazyLock<Regex> =
@@ -260,6 +267,18 @@ pub fn postprocess_russian_text_with_yo(text: &str, yo_policy: YoPolicy) -> Stri
 
     out = INVISIBLE_UNICODE.replace_all(&out, "").into_owned();
     out = fix_cyrillic_homoglyphs(&out);
+    out = BEZS_PREFIX_RE
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let rest = &caps[2];
+            let fixed = if prefix.chars().next().is_some_and(char::is_uppercase) {
+                "Бес"
+            } else {
+                "бес"
+            };
+            format!("{fixed}{rest}")
+        })
+        .into_owned();
     out = DIALOGUE_HYPHEN.replace_all(&out, "$1— $2").into_owned();
     out = CALQUE_MAN_WHO
         .replace_all(&out, "был тем, кто")
@@ -270,6 +289,15 @@ pub fn postprocess_russian_text_with_yo(text: &str, yo_policy: YoPolicy) -> Stri
     out = SPACE_BEFORE_PUNCT.replace_all(&out, "$1").into_owned();
     out = out.replace("...", "…");
     out = normalize_quotes(&out);
+    if !out.contains('«')
+        && !out.trim_start().starts_with('—')
+        && !out.trim_start().starts_with('–')
+        && out.contains('„')
+    {
+        out = DANGLING_GERMAN_QUOTES_RE
+            .replace_all(&out, "«$1»")
+            .into_owned();
+    }
     out = SPACE_EMDASH.replace_all(&out, "\u{00a0}— ").into_owned();
     out = PREPOSITION_SPACE
         .replace_all(&out, "$1$2\u{00a0}$3")
@@ -360,6 +388,12 @@ pub fn check_typography(text: &str) -> Vec<TypographyIssue> {
             snippet: m.as_str().to_string(),
         });
     }
+    if let Some(m) = INLINE_DIALOGUE_RE.find(text) {
+        issues.push(TypographyIssue {
+            code: "TYPO-INLINE-DIALOGUE",
+            snippet: m.as_str().to_string(),
+        });
+    }
     issues
 }
 
@@ -381,6 +415,20 @@ mod tests {
         assert_eq!(postprocess_russian_text("— Да.\n— Да."), "— Да.\n— Да.");
         let refrain = "Он ей сказал: я вернусь.\nЯ вернусь.";
         assert_eq!(postprocess_russian_text(refrain), refrain);
+    }
+
+    #[test]
+    fn audit_typography_fixes_bezs_accent_german_quotes_and_inline() {
+        assert_eq!(
+            postprocess_russian_text("В безсветной бездне я его наду́ю."),
+            "В\u{00a0}бессветной бездне я его надую."
+        );
+        assert_eq!(
+            postprocess_russian_text("Он сказал: „Спецпроектов“."),
+            "Он сказал: «Спецпроектов»."
+        );
+        let inline = check_typography("Она кивнула. — Ладно. — Пошли.");
+        assert!(inline.iter().any(|i| i.code == "TYPO-INLINE-DIALOGUE"));
     }
 
     #[test]

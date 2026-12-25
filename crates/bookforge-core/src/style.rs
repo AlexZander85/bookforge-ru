@@ -197,6 +197,43 @@ pub struct DoNotFields {
     pub preserve_punctuation: Vec<String>,
 }
 
+/// Per-chapter / per-POV override for multi-narrator books (e.g. `LIGHT` vs `DARKNESS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PovRule {
+    pub chapter_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrator_gender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tense: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_to_reader: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+/// Canonical glossary mapping with explicitly forbidden RU drifts/aliases.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForbiddenVariant {
+    pub source: String,
+    pub canonical: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casing: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banned_ru: Vec<String>,
+}
+
+/// Structured address register between two speakers/groups (`ты`/`вы`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuVyRule {
+    pub from: String,
+    pub to: String,
+    pub register: String,
+    #[serde(default)]
+    pub allow_switch: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleSheet {
     pub scope_kind: GlossaryScopeKind,
@@ -214,6 +251,9 @@ pub struct StyleSheet {
     /// Explicit Russian address matrix, e.g. `"Мария ↔ читатель: вы"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tu_vy_pairs: Vec<String>,
+    /// Structured speaker address rules (`from -> to: register`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tu_vy_matrix: Vec<TuVyRule>,
     /// Calques banned for this book.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banned_calques: Vec<String>,
@@ -229,6 +269,51 @@ pub struct StyleSheet {
     /// Narrator grammatical gender for first-person past tense checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrator_gender: Option<String>,
+    /// Chapter-pattern POV overrides (`chapter_pattern = "LIGHT|PROLOGUE"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pov_map: Vec<PovRule>,
+    /// Policy for translating nonbinary `they/them` into grammatical Russian.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonbinary_strategy: Option<String>,
+    /// Explicitly banned Russian aliases/drifts per source term.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_variants: Vec<ForbiddenVariant>,
+    /// Female surnames ending in a consonant that must not receive masculine inflections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indeclinable_female_names: Vec<String>,
+}
+
+/// Match a chapter title or href against `pov_map` (`|`-separated patterns, case-insensitive).
+pub fn active_pov_for_chapter<'a>(
+    sheet: &'a StyleSheet,
+    section_label: &str,
+) -> Option<&'a PovRule> {
+    let label = section_label.trim().to_lowercase();
+    if label.is_empty() {
+        return None;
+    }
+    sheet.pov_map.iter().find(|rule| {
+        rule.chapter_pattern.split('|').any(|pat| {
+            let p = pat.trim().to_lowercase();
+            !p.is_empty() && label.contains(&p)
+        })
+    })
+}
+
+/// Effective narrator gender for a chapter, preferring `pov_map` over global `narrator_gender`.
+pub fn effective_narrator_gender<'a>(
+    sheet: &'a StyleSheet,
+    section_label: &str,
+) -> Option<&'a str> {
+    if let Some(pov) = active_pov_for_chapter(sheet, section_label)
+        && let Some(g) = pov.narrator_gender.as_deref()
+    {
+        return match g.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "null" => None,
+            _ => Some(g),
+        };
+    }
+    sheet.narrator_gender.as_deref()
 }
 
 /// Runtime sizing hints that accompany a built-in target-language style.
@@ -314,11 +399,16 @@ pub fn built_in_style_for_target_with_genre(
             ),
             do_not: DoNotFields::default(),
             tu_vy_pairs: Vec::new(),
+            tu_vy_matrix: Vec::new(),
             banned_calques: Vec::new(),
             chapter_recap: None,
             genre: Some(genre),
             yo_policy: None,
             narrator_gender: None,
+            pov_map: Vec::new(),
+            nonbinary_strategy: None,
+            forbidden_variants: Vec::new(),
+            indeclinable_female_names: Vec::new(),
         });
     }
     if !target_language.trim().eq_ignore_ascii_case("Toki Pona") {
@@ -373,11 +463,16 @@ pub fn built_in_style_for_target_with_genre(
         ),
         do_not: DoNotFields::default(),
         tu_vy_pairs: Vec::new(),
+        tu_vy_matrix: Vec::new(),
         banned_calques: Vec::new(),
         chapter_recap: None,
         genre: None,
         yo_policy: None,
         narrator_gender: None,
+        pov_map: Vec::new(),
+        nonbinary_strategy: None,
+        forbidden_variants: Vec::new(),
+        indeclinable_female_names: Vec::new(),
     })
 }
 
@@ -406,11 +501,16 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
         free_text_instructions: None,
         do_not: DoNotFields::default(),
         tu_vy_pairs: Vec::new(),
+        tu_vy_matrix: Vec::new(),
         banned_calques: Vec::new(),
         chapter_recap: None,
         genre: None,
         yo_policy: None,
         narrator_gender: None,
+        pov_map: Vec::new(),
+        nonbinary_strategy: None,
+        forbidden_variants: Vec::new(),
+        indeclinable_female_names: Vec::new(),
     };
     let mut instructions: Vec<String> = Vec::new();
     let mut tu_vy_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -482,6 +582,27 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
                 merged.banned_calques.push(calque.clone());
             }
         }
+        if !sheet.pov_map.is_empty() {
+            merged.pov_map = sheet.pov_map.clone();
+        }
+        if let Some(value) = sheet.nonbinary_strategy.as_ref() {
+            merged.nonbinary_strategy = Some(value.clone());
+        }
+        if !sheet.forbidden_variants.is_empty() {
+            merged.forbidden_variants = sheet.forbidden_variants.clone();
+        }
+        if !sheet.tu_vy_matrix.is_empty() {
+            merged.tu_vy_matrix = sheet.tu_vy_matrix.clone();
+        }
+        for name in &sheet.indeclinable_female_names {
+            if !merged
+                .indeclinable_female_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                merged.indeclinable_female_names.push(name.clone());
+            }
+        }
     }
     if !instructions.is_empty() {
         merged.free_text_instructions = Some(instructions.join("\n\n"));
@@ -523,6 +644,11 @@ fn has_content(s: &StyleSheet) -> bool {
         || s.genre.is_some()
         || s.yo_policy.is_some()
         || s.narrator_gender.is_some()
+        || !s.pov_map.is_empty()
+        || s.nonbinary_strategy.is_some()
+        || !s.forbidden_variants.is_empty()
+        || !s.tu_vy_matrix.is_empty()
+        || !s.indeclinable_female_names.is_empty()
 }
 
 /// Render the merged style sheet as a prompt block. Empty input returns
@@ -614,6 +740,64 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
             sheet.do_not.translate_terms.join(", ")
         ));
     }
+    if !sheet.pov_map.is_empty() {
+        out.push_str("POV map (chapter pattern → narrator gender / tense / reader address):\n");
+        for pov in &sheet.pov_map {
+            let mut bits = Vec::new();
+            if let Some(n) = pov.narrator.as_deref() {
+                bits.push(n.to_string());
+            }
+            if let Some(g) = pov.narrator_gender.as_deref() {
+                bits.push(format!("gender={g}"));
+            }
+            if let Some(t) = pov.tense.as_deref() {
+                bits.push(format!("tense={t}"));
+            }
+            if let Some(a) = pov.address_to_reader.as_deref() {
+                bits.push(format!("reader={a}"));
+            }
+            out.push_str(&format!(
+                "- [{}]: {}\n",
+                pov.chapter_pattern,
+                bits.join(", ")
+            ));
+        }
+    }
+    if let Some(nb) = sheet.nonbinary_strategy.as_deref() {
+        out.push_str(&format!("Nonbinary strategy: {nb}.\n"));
+    }
+    if !sheet.forbidden_variants.is_empty() {
+        let items: Vec<String> = sheet
+            .forbidden_variants
+            .iter()
+            .map(|v| {
+                format!(
+                    "{} → {} (запрещено: {})",
+                    v.source,
+                    v.canonical,
+                    v.banned_ru.join(", ")
+                )
+            })
+            .collect();
+        out.push_str(&format!("Forbidden term drifts: {}.\n", items.join("; ")));
+    }
+    if !sheet.indeclinable_female_names.is_empty() {
+        out.push_str(&format!(
+            "Indeclinable female names (НЕ склонять!): {}.\n",
+            sheet.indeclinable_female_names.join(", ")
+        ));
+    }
+    if !sheet.tu_vy_matrix.is_empty() {
+        let items: Vec<String> = sheet
+            .tu_vy_matrix
+            .iter()
+            .map(|r| {
+                let sw = if r.allow_switch { " (switch ok)" } else { "" };
+                format!("{} → {}: {}{sw}", r.from, r.to, r.register)
+            })
+            .collect();
+        out.push_str(&format!("Address matrix: {}.\n", items.join("; ")));
+    }
     if let Some(instructions) = sheet
         .free_text_instructions
         .as_ref()
@@ -660,11 +844,16 @@ mod tests {
             free_text_instructions: None,
             do_not: DoNotFields::default(),
             tu_vy_pairs: Vec::new(),
+            tu_vy_matrix: Vec::new(),
             banned_calques: Vec::new(),
             chapter_recap: None,
             genre: None,
             yo_policy: None,
             narrator_gender: None,
+            pov_map: Vec::new(),
+            nonbinary_strategy: None,
+            forbidden_variants: Vec::new(),
+            indeclinable_female_names: Vec::new(),
         }
     }
 

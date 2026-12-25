@@ -167,6 +167,16 @@ struct StyleTomlOut {
     yo_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     narrator_gender: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pov_map: Vec<bookforge_core::style::PovRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nonbinary_strategy: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    forbidden_variants: Vec<bookforge_core::style::ForbiddenVariant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tu_vy_matrix: Vec<bookforge_core::style::TuVyRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    indeclinable_female_names: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -267,6 +277,11 @@ pub(crate) fn serialize_style_sheet_toml(sheet: &StyleSheet) -> Result<String> {
         genre: sheet.genre,
         yo_policy: sheet.yo_policy.clone(),
         narrator_gender: sheet.narrator_gender.clone(),
+        pov_map: sheet.pov_map.clone(),
+        nonbinary_strategy: sheet.nonbinary_strategy.clone(),
+        forbidden_variants: sheet.forbidden_variants.clone(),
+        tu_vy_matrix: sheet.tu_vy_matrix.clone(),
+        indeclinable_female_names: sheet.indeclinable_female_names.clone(),
     };
     toml::to_string_pretty(&doc).context("failed to serialize style sheet TOML")
 }

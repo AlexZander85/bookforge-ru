@@ -289,6 +289,11 @@ pub(crate) fn prepare_style_run_config(
                 genre: Some(explicit),
                 yo_policy: None,
                 narrator_gender: None,
+                pov_map: Vec::new(),
+                nonbinary_strategy: None,
+                forbidden_variants: Vec::new(),
+                tu_vy_matrix: Vec::new(),
+                indeclinable_female_names: Vec::new(),
             });
         }
     }
