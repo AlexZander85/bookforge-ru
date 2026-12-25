@@ -26,15 +26,30 @@ const STOPWORDS: &[&str] = &[
     "to", "into", "over", "under", "about", "against", "between", "through", "during", "above",
     "below", "up", "down", "out", "off", "than", "what", "why", "how", "who", "whom", "whose",
     "which", "where", "when", "while", "after", "before", "then", "now", "here", "there", "yes",
-    "no", "oh", "well", "just", "only", "even", "also", "not", "never", "always", "often", "he",
-    "she", "it", "they", "we", "you", "his", "her", "their", "my", "your", "our", "its", "him",
-    "them", "us", "me", "this", "that", "these", "those", "such", "some", "any", "all", "both",
-    "each", "every", "many", "most", "more", "another", "other", "is", "are", "was", "were", "be",
-    "been", "have", "has", "had", "do", "does", "did", "can", "could", "will", "would", "shall",
-    "should", "may", "might", "must", "one", "two", "three", "said", "say", "says", "knew",
-    "know", "think", "thought", "made", "make", "came", "come", "went", "going", "got", "get",
-    "looked", "look", "saw", "see", "told", "tell", "asked", "ask", "mr", "mrs", "ms", "dr",
-    "prof", "sir", "madam", "miss", "lord", "lady", "chapter", "part", "book",
+    "no", "oh", "ah", "well", "just", "only", "even", "also", "not", "never", "always", "often",
+    "if", "so", "as", "yet", "still", "perhaps", "maybe", "however", "although", "though",
+    "because", "until", "unless", "since", "once", "almost", "sometimes", "instead", "meanwhile",
+    "suddenly", "finally", "actually", "really", "very", "too", "quite", "rather", "either",
+    "neither", "both", "all", "any", "some", "many", "most", "more", "less", "few", "several",
+    "each", "every", "such", "another", "other", "same", "own", "much", "enough", "again",
+    "something", "someone", "somebody", "nothing", "nobody", "everyone", "everybody", "everything",
+    "anything", "anyone", "anybody", "somewhere", "nowhere", "everywhere", "anywhere",
+    "he", "she", "it", "they", "we", "you", "i", "his", "her", "their", "my", "your", "our",
+    "its", "him", "them", "us", "me", "this", "that", "these", "those", "is", "are", "was",
+    "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "can", "could",
+    "will", "would", "shall", "should", "may", "might", "must", "one", "two", "three", "said",
+    "say", "says", "knew", "know", "think", "thought", "made", "make", "came", "come", "went",
+    "going", "got", "get", "looked", "look", "saw", "see", "told", "tell", "asked", "ask",
+    "let", "like", "take", "give", "go", "back", "okay", "ok", "right", "please", "thank",
+    "thanks", "good", "great", "true", "false", "wait", "stop", "hold", "mr", "mrs", "ms",
+    "dr", "prof", "sir", "madam", "miss", "lord", "lady", "chapter", "part", "book",
+    // Contractions
+    "i'd", "i'm", "i'll", "i've", "it's", "it'd", "it'll", "he's", "he'd", "he'll", "she's",
+    "she'd", "she'll", "we're", "we'd", "we'll", "we've", "they're", "they'd", "they'll",
+    "they've", "you're", "you'd", "you'll", "you've", "that's", "there's", "here's", "what's",
+    "who's", "let's", "don't", "doesn't", "didn't", "can't", "couldn't", "won't", "wouldn't",
+    "shouldn't", "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't", "hadn't",
+    "ain't",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -349,11 +364,14 @@ mod tests {
     #[test]
     fn indexes_names_and_lowercase_terms() {
         let morph = MorphEngine::bundled().expect("bundled NLP");
-        let text = "Dr. Arton stepped onto the alien clay. Arton knew the alien clay was alive. The alien clay shifted beneath Arton's boots. The Directorate watched.";
+        let text = "If I’d known. If I’m late. So As it happened, Dr. Arton stepped onto the alien clay. Arton knew the alien clay was alive. The alien clay shifted beneath Arton's boots. The Directorate watched.";
         let cands = index_en_candidates(text, &morph, 2, 2, 20);
         let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
         assert!(texts.contains(&"Arton"), "got {texts:?}");
         assert!(texts.contains(&"alien clay"), "got {texts:?}");
+        for noise in ["I’d", "I’m", "If", "So", "As"] {
+            assert!(!texts.contains(&noise), "noise `{noise}` leaked into {texts:?}");
+        }
     }
 
     #[test]
