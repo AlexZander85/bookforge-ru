@@ -241,7 +241,8 @@ fn write_rebuilt_epub(
             let xhtml = String::from_utf8(bytes).map_err(|err| {
                 BookforgeError::InvalidInput(format!("XHTML resource '{name}' is not UTF-8: {err}"))
             })?;
-            let outcome = patch_xhtml_blocks_with_options(&xhtml, file_patches, options)?;
+            let stripped = crate::reader::strip_trailing_contents_link(&xhtml, name.as_str());
+            let outcome = patch_xhtml_blocks_with_options(stripped.as_ref(), file_patches, options)?;
             for (block_id, reason) in outcome.skipped_block_reasons {
                 skipped_by_block.insert(block_id, reason);
             }
@@ -303,8 +304,9 @@ fn write_rebuilt_epub(
             let xhtml = String::from_utf8(output_bytes).map_err(|err| {
                 BookforgeError::InvalidInput(format!("XHTML resource '{name}' is not UTF-8: {err}"))
             })?;
+            let stripped = crate::reader::strip_trailing_contents_link(&xhtml, name.as_str());
             let xhtml = patch_xhtml_language(
-                &xhtml,
+                stripped.as_ref(),
                 options.target_language.as_deref().unwrap_or_default(),
             )?;
             validate_xml(&xhtml).map_err(|err| {
@@ -4544,6 +4546,104 @@ mod tests {
         assert_eq!(ch1_cov.skipped_blocks, 1);
         assert_eq!(ch1_cov.untranslated_blocks, 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_contents_link_and_navigation_labels_are_consistent_in_final_zip() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "bookforge-contents-link-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let input = dir.join("in.epub");
+        let output = dir.join("out.epub");
+        let mut zip = ZipWriter::new(File::create(&input).unwrap());
+        let opts = SimpleFileOptions::default();
+        for (name, body) in [
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            (
+                "content.opf",
+                r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">contents-test</dc:identifier><dc:title>Contents Test</dc:title><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="chapter.xhtml" media-type="application/xhtml+xml"/><item id="nav" href="toc.xhtml" properties="nav" media-type="application/xhtml+xml"/><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/></manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>"#,
+            ),
+            (
+                "chapter.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><body><h1>Chapter One</h1><p>Body text.</p><p><a href="toc.xhtml">Contents</a></p></body></html>"#,
+            ),
+            (
+                "toc.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en"><body><nav epub:type="toc"><ol><li><a href="chapter.xhtml">Chapter One</a></li></ol></nav></body></html>"#,
+            ),
+            (
+                "toc.ncx",
+                r#"<?xml version="1.0" encoding="UTF-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head/><docTitle><text>Contents Test</text></docTitle><navMap><navPoint id="np1" playOrder="1"><navLabel><text>Chapter One</text></navLabel><content src="chapter.xhtml"/></navPoint></navMap></ncx>"#,
+            ),
+        ] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let book = crate::read_epub(&input).expect("read fixture epub");
+        let translations: Vec<BlockTranslation> = book
+            .blocks
+            .iter()
+            .map(|block| {
+                let text = block
+                    .text_runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>();
+                let translated = match text.as_str() {
+                    "Chapter One" => "Глава первая",
+                    "Body text." => "Текст.",
+                    "Contents" => "Содержание",
+                    "Contents Test" => "Тест содержания",
+                    other => other,
+                };
+                BlockTranslation {
+                    block_id: block.id.clone(),
+                    text: translated.to_string(),
+                }
+            })
+            .collect();
+        rebuild_epub_with_options(
+            &book,
+            &translations,
+            &output,
+            &RebuildOptions::replace_with_target_language(Some("Russian")),
+        )
+        .expect("rebuild should succeed");
+
+        let mut archive = ZipArchive::new(File::open(&output).unwrap()).unwrap();
+        let mut read_entry = |name: &str| {
+            let mut text = String::new();
+            archive
+                .by_name(name)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            text
+        };
+        let chapter = read_entry("chapter.xhtml");
+        let toc = read_entry("toc.xhtml");
+        let ncx = read_entry("toc.ncx");
+        assert!(chapter.contains("Глава первая"), "{chapter}");
+        assert!(chapter.contains("Текст."), "{chapter}");
+        assert!(
+            !chapter.contains("Contents"),
+            "trailing English Contents link must agree with extraction and be removed: {chapter}"
+        );
+        assert!(toc.contains("Глава первая"), "{toc}");
+        assert!(
+            ncx.contains("Глава первая"),
+            "NCX nav label must receive the same translation: {ncx}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

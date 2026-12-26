@@ -77,24 +77,46 @@ impl ProviderFixture {
                     .as_str()
                     .unwrap();
                 let items = prompt_items(prompt);
-                // Review prompts carry `source`; translation prompts `text`/`runs`.
-                let review = items[0].get("source").is_some();
+                // Translation prompts carry `text`/`runs`; all audit, correction
+                // and consistency prompts belong to the review contract.
+                let is_translation = items.as_ref().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("text").is_some() || item.get("runs").is_some()
+                    })
+                });
+                let is_correction = items.as_ref().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("current_translation").is_some())
+                });
+                let review = !is_translation;
                 recorded.lock().unwrap().push(Request {
                     review,
-                    model: request["model"].as_str().unwrap().to_owned(),
+                    model: request["model"].as_str().unwrap_or_default().to_owned(),
                     authorization,
                 });
-                let content = if review {
-                    let verdicts = items
-                        .iter()
-                        .map(|item| json!({"id": item["id"], "verdict": "pass", "issues": []}))
-                        .collect::<Vec<_>>();
-                    json!({"reviews": verdicts, "items": verdicts})
-                } else {
-                    json!({"items": items.iter().map(|item| match item.get("runs") {
-                        Some(runs) => json!({"id": item["id"], "runs": runs}),
-                        None => json!({"id": item["id"], "translation": item["text"]}),
-                    }).collect::<Vec<_>>()})
+                let content = match items {
+                    Some(items) if is_translation => {
+                        json!({"items": items.iter().map(|item| match item.get("runs") {
+                            Some(runs) => json!({"id": item["id"], "runs": runs}),
+                            None => json!({"id": item["id"], "translation": item["text"]}),
+                        }).collect::<Vec<_>>()})
+                    }
+                    Some(items) if is_correction => {
+                        json!({"items": items.iter().map(|item| json!({
+                            "id": item["id"],
+                            "corrected_translation": item["current_translation"],
+                        })).collect::<Vec<_>>()})
+                    }
+                    Some(items) => {
+                        let verdicts = items
+                            .iter()
+                            .map(|item| json!({"id": item["id"], "verdict": "pass", "issues": []}))
+                            .collect::<Vec<_>>();
+                        json!({"reviews": verdicts, "items": verdicts})
+                    }
+                    // Book-wide consistency pre-pass has no item array.
+                    None => json!({}),
                 };
                 let response = json!({
                     "choices": [{"message": {"role": "assistant", "content": content.to_string()}, "finish_reason": "stop"}],
@@ -139,26 +161,23 @@ impl Drop for ProviderFixture {
 }
 
 /// The first JSON array of prompt items (objects with an `id` and text).
-fn prompt_items(prompt: &str) -> Vec<Value> {
-    prompt
-        .char_indices()
-        .filter(|(_, ch)| *ch == '[')
-        .find_map(|(index, _)| {
-            let parsed = serde_json::Deserializer::from_str(&prompt[index..])
-                .into_iter::<Value>()
-                .next()?
-                .ok()?;
-            let items = parsed.as_array()?;
-            (!items.is_empty()
-                && items.iter().all(|item| {
-                    item.get("id").is_some()
-                        && ["source", "text", "runs"]
-                            .iter()
-                            .any(|key| item.get(*key).is_some())
-                }))
-            .then(|| items.clone())
-        })
-        .expect("request has prompt items")
+/// Consistency prompts have no item array and return `None`.
+fn prompt_items(prompt: &str) -> Option<Vec<Value>> {
+    prompt.char_indices().filter(|(_, ch)| *ch == '[').find_map(|(index, _)| {
+        let parsed = serde_json::Deserializer::from_str(&prompt[index..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()?;
+        let items = parsed.as_array()?;
+        (!items.is_empty()
+            && items.iter().all(|item| {
+                item.get("id").is_some()
+                    && ["source", "text", "runs", "current_translation"]
+                        .iter()
+                        .any(|key| item.get(*key).is_some())
+            }))
+        .then(|| items.clone())
+    })
 }
 
 fn build_epub(path: &Path) {

@@ -107,7 +107,7 @@ impl HeadingTm {
     ) -> bool {
         let mut changed = false;
         for block in &segment.source.blocks {
-            if block.kind != "heading" {
+            if !is_heading_block(segment, block) {
                 continue;
             }
             let Some(translated) = translation
@@ -169,7 +169,7 @@ pub fn reconcile_heading_translations(
         };
         let priority = segment_section_priority(segment);
         for block in &segment.source.blocks {
-            if block.kind != "heading" {
+            if !is_heading_block(segment, block) {
                 continue;
             }
             if let Some(translated) = translation
@@ -189,7 +189,7 @@ pub fn reconcile_heading_translations(
             continue;
         };
         for block in &segment.source.blocks {
-            if block.kind != "heading" {
+            if !is_heading_block(segment, block) {
                 continue;
             }
             let Some(canonical) = tm.get(&block.text).map(str::to_string) else {
@@ -209,11 +209,29 @@ pub fn reconcile_heading_translations(
     rewritten
 }
 
+/// Whether a block participates in heading translation memory: real
+/// headings plus navigation labels (nav `li`/`a` and NCX `<text>` blocks are
+/// extracted as paragraph/list_item blocks in synthetic `sec_nav_*`,
+/// `sec_toc_*` or `sec_metadata_*` sections).
+pub fn is_heading_block(segment: &Segment, block: &bookforge_core::segment::SegmentBlock) -> bool {
+    block.kind == "heading"
+        || (segment_section_priority(segment) == 0
+            && matches!(block.kind.as_str(), "paragraph" | "list_item"))
+}
+
 /// Whether a batch item is a short heading/navigation label eligible for the
 /// heading translation memory. `BlockKind::Heading(_)` maps to the segment
-/// label `"heading"`.
+/// label `"heading"`; navigation sections additionally accept their
+/// paragraph/list_item link labels.
 pub fn is_heading_item(kind: &str, source_text: &str) -> bool {
     kind == "heading" && normalize_heading_key(source_text).is_some()
+}
+
+/// Section-aware variant used by the batch dispatcher: navigation labels in
+/// `sec_nav_*`/`sec_toc_*`/`sec_metadata_*` sections are eligible too.
+pub fn is_heading_item_for_section(kind: &str, source_text: &str, priority: u8) -> bool {
+    (kind == "heading" || (priority == 0 && matches!(kind, "paragraph" | "list_item")))
+        && normalize_heading_key(source_text).is_some()
 }
 
 /// Build a block translation for a skipped duplicate heading.
@@ -266,5 +284,72 @@ mod tests {
         assert!(is_navigation_href("nav.xhtml"));
         assert!(!is_navigation_href("Text/part001.xhtml"));
         assert!(!is_navigation_href("Text/ch_6_10.xhtml"));
+    }
+
+    #[test]
+    fn navigation_paragraph_labels_share_heading_memory() {
+        use bookforge_core::{
+            ir::{BlockId, SectionId},
+            segment::{
+                SegmentBlock, SegmentConstraints, SegmentContext, SegmentId, SegmentMetadata,
+                SegmentSource, SegmentTextRun, SegmentStatus,
+            },
+        };
+        let make = |id: &str, section: &str, ordinal: usize, kind: &str, text: &str| Segment {
+            id: SegmentId(id.to_string()),
+            section_id: SectionId(section.to_string()),
+            ordinal,
+            block_ids: vec![BlockId(format!("{id}_b"))],
+            source: SegmentSource {
+                text: text.to_string(),
+                blocks: vec![SegmentBlock {
+                    block_id: BlockId(format!("{id}_b")),
+                    kind: kind.to_string(),
+                    text: text.to_string(),
+                    text_runs: vec![SegmentTextRun {
+                        id: format!("{id}_r"),
+                        text: text.to_string(),
+                    }],
+                    protected_spans: Vec::new(),
+                }],
+                token_estimate: 2,
+            },
+            context: SegmentContext::default(),
+            metadata: SegmentMetadata::default(),
+            constraints: SegmentConstraints::default(),
+            checksum: format!("sum_{id}"),
+        };
+        let spine = make("spine", "sec_000001", 0, "heading", "Contents");
+        let nav = make("nav", "sec_nav_000000", 1, "paragraph", "Contents");
+        let ncx = make("ncx", "sec_toc_000000", 2, "paragraph", "Contents");
+        let segments = vec![spine.clone(), nav.clone(), ncx.clone()];
+        let translation = |segment: &Segment, text: &str| SegmentTranslation {
+            segment_id: segment.id.clone(),
+            ordinal: segment.ordinal,
+            block_ids: segment.block_ids.clone(),
+            blocks: vec![BlockTranslation {
+                block_id: segment.block_ids[0].clone(),
+                text: text.to_string(),
+            }],
+            checksum: segment.checksum.clone(),
+            status: SegmentStatus::Succeeded,
+            template: "batch".to_string(),
+            error: None,
+            input_tokens: None,
+            input_cached_tokens: None,
+            output_tokens: None,
+            tokens_estimated: false,
+            findings: Vec::new(),
+        };
+        let mut translations = vec![
+            translation(&spine, "Содержание"),
+            translation(&nav, "Оглавление"),
+            translation(&ncx, "Содержание NCX"),
+        ];
+        let rewritten = reconcile_heading_translations(&segments, &mut translations);
+        assert_eq!(rewritten, 2);
+        for translation in &translations {
+            assert_eq!(translation.blocks[0].text, "Содержание");
+        }
     }
 }

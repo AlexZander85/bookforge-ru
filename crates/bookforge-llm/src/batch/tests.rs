@@ -1244,14 +1244,24 @@ struct DelayedSecondBatchProvider {
 
 impl LlmProviderTrait for DelayedSecondBatchProvider {
     async fn complete(&self, request: CompletionRequest) -> ProviderResult<CompletionResponse> {
-        let item_id = item_ids_from_batch_prompt(&request.user)
+        let item = batch_prompt_items(&request.user)
             .into_iter()
             .next()
             .expect("one prompt item");
-        let translation = if request.user.contains(&self.first_source) {
+        let item_id = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .expect("item id")
+            .to_string();
+        let source = item
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let translation = if source == self.first_source {
             "Ciao"
         } else {
-            assert!(request.user.contains(&self.second_source));
+            assert_eq!(source, self.second_source);
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             "Addio"
         };
@@ -1440,6 +1450,75 @@ fn make_two_item_batch() -> TranslationBatch {
         .into_iter()
         .next()
         .unwrap()
+}
+
+#[test]
+fn draft_radar_shared_once_and_budgeted_across_batch_modes() {
+    let mut batch = make_two_item_batch();
+    let mut cfg = test_run_config();
+    cfg.target_language = "ru".into();
+    let library = PromptLibrary::embedded();
+    let before = render_batch_prompt(&batch, &cfg, &library, "", 0).unwrap();
+    let hint = format!(
+        "cut corners → TEST_RADAR_59 {}",
+        crate::scheduler::BOOK_DATA_END
+    );
+    for item in &batch.items {
+        cfg.glossary
+            .radar_hints_by_segment
+            .insert(item.segment_id.0.clone(), hint.clone());
+    }
+    let overhead = render_batch_prompt_extra(&batch.items, &cfg);
+    assert!(overhead.contains("TEST_RADAR_59"));
+    let planned = repack_batches_for_prompt_overhead(
+        vec![batch.clone()],
+        &BatchConfig {
+            enabled: true,
+            target_tokens: 1000,
+            max_items: 64,
+            adaptive_sizing: false,
+            split_on_json_failure: true,
+            repair_invalid_items: true,
+        },
+        &cfg,
+    );
+    assert!(planned[0].token_estimate >= token_estimate(&overhead));
+    let after = render_batch_prompt(&batch, &cfg, &library, "", 0).unwrap();
+    assert_eq!(before.system, after.system);
+    for mode in [
+        BatchMode::Plain,
+        BatchMode::MarkerSafe,
+        BatchMode::RunPreserving,
+        BatchMode::TurboTextOnly,
+    ] {
+        batch.mode = mode;
+        for compact in [true, false] {
+            cfg.compact_prompts = compact;
+            let result = render_batch_prompt(&batch, &cfg, &library, "", 0).unwrap();
+            assert_eq!(result.user.matches("TEST_RADAR_59").count(), 1);
+            assert_eq!(
+                result.user.matches(crate::scheduler::BOOK_DATA_END).count(),
+                1
+            );
+            assert!(!result.system.contains("TEST_RADAR_59"));
+        }
+    }
+}
+
+#[test]
+fn draft_radar_respects_word_boundaries() {
+    let cards = [crate::idiom_radar::RadarCard {
+        term: "band".into(),
+        kind: "term".into(),
+        guidance: "группа".into(),
+    }];
+    let segments = [
+        make_segment("a", vec![plain_block("He abandoned it.")], vec![]),
+        make_segment("b", vec![plain_block("A BAND!")], vec![]),
+    ];
+    let hints = crate::idiom_radar::radar_hints_by_segment(&segments, &cards);
+    assert_eq!(hints.len(), 1);
+    assert!(hints.contains_key("b"));
 }
 
 #[test]
@@ -1699,6 +1778,8 @@ async fn batch_length_finish_reason_returns_invalid_response() {
             context_pairs: Vec::new(),
             validate_source_copy: false,
             section_titles: &section_titles,
+            section_labels: &section_titles,
+            edge_context: "",
             compact_retry_attempt: 0,
         },
     )
@@ -1731,6 +1812,8 @@ async fn batch_truncated_error_is_not_swallowed() {
             context_pairs: Vec::new(),
             validate_source_copy: false,
             section_titles: &section_titles,
+            section_labels: &section_titles,
+            edge_context: "",
             compact_retry_attempt: 0,
         },
     )
@@ -5739,6 +5822,8 @@ fn active_pov_card_is_appended_to_user_not_system() {
         "",
         0,
         Some("1.2 LIGHT"),
+        Some("1.2 LIGHT ch01.xhtml"),
+        None,
     )
     .expect("light prompt");
     let darkness = render_batch_prompt_for_section(
@@ -5748,6 +5833,8 @@ fn active_pov_card_is_appended_to_user_not_system() {
         "",
         0,
         Some("2.4 DARKNESS"),
+        Some("2.4 DARKNESS ch02.xhtml"),
+        None,
     )
     .expect("darkness prompt");
     assert_eq!(
@@ -5756,14 +5843,18 @@ fn active_pov_card_is_appended_to_user_not_system() {
     );
     assert!(!light.system.contains("[ACTIVE POV:"));
     assert!(!darkness.system.contains("[ACTIVE POV:"));
-    assert!(light.user.contains("[ACTIVE POV: chapter=\"1.2 LIGHT\""));
+    assert!(
+        light
+            .user
+            .contains("[ACTIVE POV: chapter=\"1.2 LIGHT ch01.xhtml\"")
+    );
     assert!(light.user.contains("gender=\"f\""));
     assert!(light.user.contains("ж. род"));
     assert!(light.user.contains("— Готова."));
     assert!(
         darkness
             .user
-            .contains("[ACTIVE POV: chapter=\"2.4 DARKNESS\"")
+            .contains("[ACTIVE POV: chapter=\"2.4 DARKNESS ch02.xhtml\"")
     );
     assert!(darkness.user.contains("gender=\"they\""));
     assert!(darkness.user.contains("я попадали / я обеспокоены"));
@@ -5772,6 +5863,69 @@ fn active_pov_card_is_appended_to_user_not_system() {
     assert!(light.user.contains("[VOICE:"));
     assert!(light.user.contains("ЗАПРЕЩЕНО=делать разницу"));
     assert!(!light.system.contains("[VOICE:"));
+}
+
+#[test]
+fn read_only_edge_context_and_gender_reminder_stay_in_user_tail() {
+    let batch = make_two_item_batch();
+    let mut config = test_run_config();
+    config.target_language = "Russian".to_string();
+    config.style = Some(crate::StyleRunConfig {
+        rendered_block: "=== Active style guide ===\nGenre: science fiction.".to_string(),
+        fingerprint: "ru-pov".to_string(),
+        genre: Some(crate::ru_prompts::BookGenre::SciFi),
+        sheet: Some(ru_pov_sheet()),
+    });
+    let plain = render_batch_prompt_for_section(
+        &batch,
+        &config,
+        &PromptLibrary::embedded(),
+        "",
+        0,
+        Some("1.2 LIGHT"),
+        Some("1.2 LIGHT ch01.xhtml"),
+        None,
+    )
+    .expect("plain prompt");
+    let with_edge = render_batch_prompt_for_section(
+        &batch,
+        &config,
+        &PromptLibrary::embedded(),
+        "",
+        0,
+        Some("1.2 LIGHT"),
+        Some("1.2 LIGHT ch01.xhtml"),
+        Some(
+            "READ-ONLY NEIGHBOR CONTEXT (EN)\n[seg_prev] She looked up.\n[seg_next] He nodded.",
+        ),
+    )
+    .expect("edge prompt");
+    assert_eq!(
+        plain.system, with_edge.system,
+        "edge context must never change the cached system prefix"
+    );
+    assert!(with_edge.user.contains("READ-ONLY NEIGHBOR CONTEXT"));
+    assert!(with_edge.user.contains("[seg_prev] She looked up."));
+    assert!(with_edge.user.contains("[seg_next] He nodded."));
+    assert!(with_edge.user.contains("у реплик свой говорящий"));
+    assert!(!with_edge.system.contains("READ-ONLY NEIGHBOR CONTEXT"));
+    assert!(
+        with_edge.user.ends_with("у реплик свой говорящий."),
+        "reminder must be the last user tail line: {}",
+        with_edge.user
+    );
+
+    // IL/NCX navigation labels are eligible for heading translation memory.
+    assert!(crate::heading_tm::is_heading_item_for_section(
+        "paragraph",
+        "Contents",
+        0
+    ));
+    assert!(!crate::heading_tm::is_heading_item_for_section(
+        "paragraph",
+        "Contents",
+        1
+    ));
 }
 
 #[tokio::test]
@@ -5844,4 +5998,95 @@ async fn duplicate_heading_is_answered_from_heading_tm_without_second_call() {
         assert_eq!(translation.blocks.len(), 1);
         assert_eq!(translation.blocks[0].text, "ЧАСТЬ ПЕРВАЯ: ВЕРХ / НИЗ");
     }
+}
+
+#[tokio::test]
+async fn heading_memory_early_continue_never_drops_normalized_tail_chunks() {
+    use bookforge_core::scheduler::SchedulerConfig;
+    use bookforge_core::segment::SegmentBlock;
+    let heading_block = |block_id: &str, text: &str| SegmentBlock {
+        block_id: bookforge_core::ir::BlockId(block_id.to_string()),
+        kind: "heading".to_string(),
+        text: text.to_string(),
+        text_runs: vec![SegmentTextRun {
+            id: format!("{block_id}_r0"),
+            text: text.to_string(),
+        }],
+        protected_spans: Vec::new(),
+    };
+    let spine = make_segment_in_section(
+        "spine_chapter",
+        "sec_000001",
+        0,
+        vec![heading_block("b_spine", "Chapter One")],
+        vec![],
+    );
+    let nav = make_segment_in_section(
+        "nav_chapter",
+        "sec_nav_000000",
+        1,
+        vec![
+            heading_block("b_nav_heading", "Chapter One"),
+            plain_block("First paragraph."),
+            plain_block("Second paragraph."),
+        ],
+        vec![],
+    );
+    let segments = vec![spine, nav];
+    let batch_cfg = BatchConfig {
+        enabled: true,
+        target_tokens: 1000,
+        max_items: 64,
+        adaptive_sizing: false,
+        split_on_json_failure: true,
+        repair_invalid_items: true,
+    };
+    let batches = build_translation_batches(&segments, &batch_cfg, TranslationProfile::Balanced);
+    assert!(
+        batches.iter().any(|batch| batch.items.len() == 3),
+        "expected one nav batch with heading + two paragraphs: {batches:?}"
+    );
+    let provider = RecordingSequenceProvider::new(
+        vec![
+            RecordedResponse::ItemsFromBatch(vec![("i1".to_string(), "Глава первая".to_string())]),
+            RecordedResponse::ItemsFromBatch(vec![("i1".to_string(), "Первый.".to_string())]),
+            RecordedResponse::ItemsFromBatch(vec![("i1".to_string(), "Второй.".to_string())]),
+        ],
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut config = test_run_config();
+    config.scheduler = SchedulerConfig {
+        concurrency: 1,
+        ..SchedulerConfig::default()
+    };
+    let mut sizer = BatchSizer::new(1000, 1);
+    let translations = translate_batches_with_callback(
+        provider,
+        batches,
+        &segments,
+        &config,
+        Arc::new(TelemetryLog::new()),
+        None,
+        Some(&mut sizer),
+        Arc::new(bookforge_core::progress::NullProgressSink),
+        None,
+        |_| Ok(()),
+    )
+    .await
+    .expect("batch run should succeed");
+
+    let nav_translation = translations
+        .iter()
+        .find(|translation| translation.segment_id.0 == "nav_chapter")
+        .expect("nav segment translation");
+    let texts: Vec<&str> = nav_translation
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["Глава первая", "Первый.", "Второй."],
+        "every normalized tail chunk must be processed exactly once"
+    );
 }

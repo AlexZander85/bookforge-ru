@@ -1,3 +1,5 @@
+mod dialogue;
+
 use std::collections::{HashMap, HashSet};
 
 use bookforge_core::{
@@ -24,6 +26,7 @@ const DEFAULT_BIBLE_DIGEST_BUDGET_TOKENS: usize = 14_000;
 const MIN_BIBLE_DIGEST_BUDGET_TOKENS: usize = 4_000;
 const DEFAULT_BIBLE_MAX_OUTPUT_TOKENS: u32 = 8_192;
 const DEFAULT_REASONING_BIBLE_MAX_OUTPUT_TOKENS: u32 = 16_384;
+const SCENE_EVIDENCE_BUDGET_TOKENS: usize = 900;
 
 /// Configuration for the 1-call Pre-Translation Book Bible generator.
 #[derive(Debug, Clone)]
@@ -509,8 +512,12 @@ where
         .max(MIN_BIBLE_DIGEST_BUDGET_TOKENS);
 
     let (response, detected_candidates, sampled_chapters) = loop {
-        let (digest, detected_candidates, sampled_chapters) =
-            build_book_bible_digest(book, source_lang, effective_budget);
+        let (digest, detected_candidates, sampled_chapters) = digest_for_target(
+            book,
+            source_lang,
+            effective_budget,
+            is_russian_language(&config.target_language),
+        );
 
         let mut vars = Substitutions::new();
         vars.string("source_language", source_lang)
@@ -577,6 +584,443 @@ where
     })
 }
 
+const EVIDENCE_STOP_WORDS: &[&str] = &[
+    "about",
+    "after",
+    "again",
+    "against",
+    "almost",
+    "along",
+    "already",
+    "although",
+    "always",
+    "another",
+    "anything",
+    "around",
+    "asked",
+    "away",
+    "back",
+    "because",
+    "became",
+    "become",
+    "before",
+    "began",
+    "begin",
+    "behind",
+    "being",
+    "below",
+    "between",
+    "both",
+    "came",
+    "cannot",
+    "could",
+    "didn't",
+    "does",
+    "doesn't",
+    "doing",
+    "done",
+    "down",
+    "during",
+    "each",
+    "either",
+    "else",
+    "enough",
+    "even",
+    "ever",
+    "every",
+    "everything",
+    "felt",
+    "few",
+    "first",
+    "five",
+    "four",
+    "from",
+    "gave",
+    "going",
+    "gone",
+    "good",
+    "got",
+    "great",
+    "had",
+    "has",
+    "have",
+    "having",
+    "herself",
+    "himself",
+    "his",
+    "how",
+    "however",
+    "into",
+    "itself",
+    "just",
+    "knew",
+    "know",
+    "known",
+    "large",
+    "last",
+    "later",
+    "least",
+    "left",
+    "less",
+    "like",
+    "little",
+    "long",
+    "looked",
+    "made",
+    "make",
+    "many",
+    "maybe",
+    "might",
+    "more",
+    "most",
+    "much",
+    "must",
+    "myself",
+    "never",
+    "next",
+    "nothing",
+    "often",
+    "once",
+    "only",
+    "other",
+    "others",
+    "ought",
+    "ourselves",
+    "over",
+    "own",
+    "perhaps",
+    "place",
+    "put",
+    "quite",
+    "rather",
+    "really",
+    "replied",
+    "right",
+    "said",
+    "same",
+    "saw",
+    "say",
+    "says",
+    "seemed",
+    "seen",
+    "self",
+    "shall",
+    "she",
+    "should",
+    "since",
+    "small",
+    "some",
+    "someone",
+    "something",
+    "sometimes",
+    "soon",
+    "started",
+    "still",
+    "such",
+    "take",
+    "taken",
+    "tell",
+    "than",
+    "that",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "these",
+    "they",
+    "thing",
+    "things",
+    "think",
+    "this",
+    "those",
+    "though",
+    "thought",
+    "three",
+    "through",
+    "told",
+    "took",
+    "toward",
+    "towards",
+    "turned",
+    "under",
+    "until",
+    "upon",
+    "used",
+    "very",
+    "want",
+    "wanted",
+    "was",
+    "way",
+    "well",
+    "went",
+    "were",
+    "what",
+    "when",
+    "where",
+    "whether",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "whose",
+    "why",
+    "will",
+    "with",
+    "within",
+    "without",
+    "would",
+    "young",
+];
+
+fn evidence_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’' || c == '-'))
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| w.chars().count() >= 3)
+        .collect()
+}
+
+fn evidence_stem(word: &str) -> String {
+    let w = word.to_lowercase();
+    for suffix in ["ing", "ed", "es", "s"] {
+        if w.len() > suffix.len() + 3 && w.ends_with(suffix) {
+            return w[..w.len() - suffix.len()].to_string();
+        }
+    }
+    w
+}
+
+fn evidence_term_key(term: &str) -> String {
+    let words: Vec<&str> = term.split_whitespace().collect();
+    if words.len() == 1 {
+        evidence_stem(words[0])
+    } else {
+        term.to_lowercase()
+    }
+}
+
+fn is_short_evidence_term(term: &str) -> bool {
+    let words: Vec<&str> = term.split_whitespace().collect();
+    !words.is_empty()
+        && words.len() <= 3
+        && term.chars().filter(|c| c.is_alphabetic()).count() >= 3
+        && term
+            .chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '\'' | '’'))
+}
+
+/// Extract short quoted terms and re-asks (`«X?»`, `«X»?`, `— X?`, `*X*`).
+fn extract_evidence_terms(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut reasks = Vec::new();
+    let mut quoted = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (_, ch) = chars[i];
+        let close = match ch {
+            '«' => Some('»'),
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '"' => Some('"'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != close {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[i + 1..j].iter().map(|(_, c)| *c).collect();
+                let trimmed = inner.trim();
+                let ends_q = trimmed.ends_with('?');
+                let followed_q = chars.get(j + 1).is_some_and(|(_, c)| *c == '?');
+                let term = trimmed.trim_end_matches('?').trim();
+                if is_short_evidence_term(term) {
+                    if ends_q || followed_q {
+                        reasks.push(term.to_string());
+                    } else {
+                        quoted.push(term.to_string());
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // Markdown-style italics (`*term*` / `_term_`).
+    for delim in ['*', '_'] {
+        let mut rest = text;
+        while let Some(start) = rest.find(delim) {
+            let after = &rest[start + delim.len_utf8()..];
+            let Some(end) = after.find(delim) else {
+                break;
+            };
+            let inner = after[..end].trim();
+            if is_short_evidence_term(inner) {
+                quoted.push(inner.to_string());
+            }
+            rest = &after[end + delim.len_utf8()..];
+        }
+    }
+    // Short dash-led question replicas (`— Buffing?`).
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let body = trimmed
+            .strip_prefix('—')
+            .or_else(|| trimmed.strip_prefix("- "))
+            .map(str::trim);
+        if let Some(body) = body
+            && body.ends_with('?')
+        {
+            let term = body.trim_end_matches('?').trim();
+            if is_short_evidence_term(term) && term.split_whitespace().count() <= 2 {
+                reasks.push(term.to_string());
+            }
+        }
+    }
+    (reasks, quoted)
+}
+
+fn evidence_snippet(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(90).collect()
+}
+
+#[derive(Debug, Default)]
+struct EvidenceTerm {
+    reasks: Vec<(usize, String)>,
+    quoted: Vec<(usize, String)>,
+    sections: HashSet<usize>,
+    count: usize,
+    first: Option<(usize, String)>,
+    last: Option<(usize, String)>,
+}
+
+/// L01: deterministic, fixed-budget evidence collector. Groups short re-asks,
+/// quoted/italic terms, and atypical terms recurring across chapters so a
+/// re-ask and its late reference land in one digest entry.
+pub fn collect_scene_evidence_digest(book: &Book, budget_tokens: usize) -> String {
+    scene_evidence_except(book, budget_tokens, &HashSet::new())
+}
+
+fn scene_evidence_except(book: &Book, budget_tokens: usize, covered: &HashSet<String>) -> String {
+    if budget_tokens == 0 {
+        return String::new();
+    }
+    let blocks_by_id: HashMap<&str, &Block> =
+        book.blocks.iter().map(|b| (b.id.0.as_str(), b)).collect();
+    let mut terms: HashMap<String, EvidenceTerm> = HashMap::new();
+    let ensure = |key: String, terms: &mut HashMap<String, EvidenceTerm>| {
+        terms.entry(key.clone()).or_default();
+        key
+    };
+
+    for (sec_idx, section) in book.sections.iter().enumerate() {
+        let section_no = sec_idx + 1;
+        for bid in &section.block_ids {
+            let Some(block) = blocks_by_id.get(bid.0.as_str()).copied() else {
+                continue;
+            };
+            if matches!(block.kind, BlockKind::PageFurniture | BlockKind::Code) {
+                continue;
+            }
+            let text = block_plain_text(block);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let snippet = evidence_snippet(trimmed);
+            let (reasks, quoted) = extract_evidence_terms(trimmed);
+            for term in reasks {
+                let key = ensure(evidence_term_key(&term), &mut terms);
+                if let Some(entry) = terms.get_mut(&key) {
+                    entry.reasks.push((section_no, snippet.clone()));
+                }
+            }
+            for term in quoted {
+                let key = ensure(evidence_term_key(&term), &mut terms);
+                if let Some(entry) = terms.get_mut(&key) {
+                    entry.quoted.push((section_no, snippet.clone()));
+                }
+            }
+            for word in evidence_words(trimmed) {
+                if word.chars().count() < 5
+                    || is_bible_stop_word(&word)
+                    || EVIDENCE_STOP_WORDS.contains(&word.as_str())
+                {
+                    continue;
+                }
+                let key = ensure(evidence_stem(&word), &mut terms);
+                if let Some(entry) = terms.get_mut(&key) {
+                    entry.sections.insert(section_no);
+                    entry.count += 1;
+                    if entry.first.is_none() {
+                        entry.first = Some((section_no, snippet.clone()));
+                    }
+                    entry.last = Some((section_no, snippet.clone()));
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<(String, EvidenceTerm)> = terms
+        .into_iter()
+        .filter(|(key, _)| !covered.contains(key))
+        .filter(|(_, entry)| {
+            !entry.reasks.is_empty()
+                || !entry.quoted.is_empty()
+                || (entry.sections.len() >= 2 && entry.count <= 12)
+        })
+        .collect();
+    ranked.sort_by(|(ka, a), (kb, b)| {
+        let a_signal = (!a.reasks.is_empty(), !a.quoted.is_empty(), a.sections.len());
+        let b_signal = (!b.reasks.is_empty(), !b.quoted.is_empty(), b.sections.len());
+        b_signal
+            .cmp(&a_signal)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| ka.cmp(kb))
+    });
+
+    let mut out = String::new();
+    for (key, entry) in ranked.into_iter().take(16) {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((sec, snip)) = entry.reasks.first() {
+            parts.push(format!("re-ask: \"{snip}\" (s{sec})"));
+        }
+        if let Some((sec, snip)) = entry.quoted.first() {
+            parts.push(format!("quoted: \"{snip}\" (s{sec})"));
+        }
+        if let Some((sec, snip)) = entry.first.as_ref()
+            && entry.sections.len() >= 2
+        {
+            parts.push(format!("first: \"{snip}\" (s{sec})"));
+        }
+        if let Some((sec, snip)) = entry.last.as_ref()
+            && entry.sections.len() >= 2
+            && entry
+                .first
+                .as_ref()
+                .is_none_or(|(first_sec, _)| first_sec != sec)
+        {
+            parts.push(format!("late: \"{snip}\" (s{sec})"));
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let line = format!("- {key} | {}\n", parts.join(" | "));
+        if estimate_tokens(&out) + estimate_tokens(&line) > budget_tokens {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
 /// Build the deterministic pre-flight source digest: metadata, chapter outline,
 /// mined recurring proper nouns/concepts, and 4-6 representative chapter
 /// samples bounded to `budget_tokens`.
@@ -584,6 +1028,15 @@ pub fn build_book_bible_digest(
     book: &Book,
     source_language: &str,
     budget_tokens: usize,
+) -> (String, usize, usize) {
+    digest_for_target(book, source_language, budget_tokens, false)
+}
+
+fn digest_for_target(
+    book: &Book,
+    source_language: &str,
+    budget_tokens: usize,
+    russian: bool,
 ) -> (String, usize, usize) {
     let mut out = String::new();
     let title = book
@@ -692,6 +1145,8 @@ pub fn build_book_bible_digest(
         }
     }
 
+    // L01: lightweight deterministic scene-evidence digest (re-asks, quoted
+    // terms, recurring atypical terms across chapters) with a fixed budget.
     // Select 4-6 stratified substantive sections spanning the book.
     let substantive_indices: Vec<usize> = book
         .sections
@@ -715,6 +1170,25 @@ pub fn build_book_bible_digest(
     };
     let sampled_chapters = sample_indices.len();
 
+    let spare = budget_tokens.saturating_sub(estimate_tokens(&out) + 400 * sampled_chapters.max(3));
+    let allowance = spare.min(SCENE_EVIDENCE_BUDGET_TOKENS);
+    let mut covered = HashSet::new();
+    let linked = if russian {
+        dialogue::callback_evidence(&translatable_blocks, allowance.min(256), &mut covered)
+    } else {
+        String::new()
+    };
+    let evidence = scene_evidence_except(
+        book,
+        allowance.saturating_sub(estimate_tokens(&linked)),
+        &covered,
+    );
+    if !linked.is_empty() || !evidence.trim().is_empty() {
+        out.push_str("=== Scene Evidence Digest (re-asks, quotes, recurring terms) ===\n");
+        out.push_str(&linked);
+        out.push_str(&evidence);
+        out.push_str("\n\n");
+    }
     let header_tokens = estimate_tokens(&out);
     let remaining_budget = budget_tokens.saturating_sub(header_tokens).max(1_000);
     let per_section_budget = remaining_budget
@@ -1176,6 +1650,27 @@ mod tests {
     }
 
     #[test]
+    fn draft_bible_links_quoted_echo_to_later_use_inside_budget() {
+        let mut book = make_test_book();
+        book.blocks[0].text_runs[0].text = "She called it burnishing an officer.".into();
+        book.blocks[1].text_runs[0].text = "‘What do you mean?’ I asked. ‘Burnishing?’".into();
+        book.blocks[14].text_runs[0].text = "A month later, still burnishing the officer.".into();
+        let mut covered = HashSet::new();
+        let hints = dialogue::callback_evidence(&book.blocks, 256, &mut covered);
+        assert!(covered.contains("burnish"));
+        assert!(hints.contains("burnishing an officer"));
+        assert!(hints.contains("burnishing?"));
+        assert!(hints.contains("a month later"));
+        assert!(estimate_tokens(&hints) <= 256);
+        assert!(dialogue::callback_evidence(&book.blocks, 10, &mut HashSet::new()).is_empty());
+        let (digest, _, _) = digest_for_target(&book, "en", 14000, true);
+        assert!(digest.contains(&hints));
+        assert!(!digest.contains("- burnish |"));
+        book.blocks[0].text_runs[0].text = "She used a burnishingtool.".into();
+        assert!(dialogue::callback_evidence(&book.blocks, 256, &mut HashSet::new()).is_empty());
+    }
+
+    #[test]
     fn digest_mines_proper_nouns_and_samples_stratified_chapters() {
         let book = make_test_book();
         let (digest, detected, sampled) = build_book_bible_digest(&book, "English", 14_000);
@@ -1560,5 +2055,52 @@ mod tests {
             digest.contains("Resource Oversight"),
             "late-chapter faction term must survive prioritization:\n{digest}"
         );
+    }
+
+    #[test]
+    fn t_b14_scene_evidence_groups_reask_and_late_reference() {
+        let mut book = make_test_book();
+        book.sections.clear();
+        book.blocks.clear();
+        let texts = [
+            ("ch1", "She spent the evening buffing the hull."),
+            ("ch2", "— Buffing?"),
+            ("ch3", "Resourcing was a different department."),
+            ("ch4", "The resourcing operation continued."),
+        ];
+        for (i, (sec, text)) in texts.iter().enumerate() {
+            let sec_id = SectionId((*sec).to_string());
+            let bid = BlockId(format!("b_{i}"));
+            book.blocks.push(Block {
+                id: bid.clone(),
+                section_id: sec_id.clone(),
+                kind: BlockKind::Paragraph,
+                dom_path: DomPath(vec![i, 0]),
+                text_runs: vec![TextRun {
+                    id: format!("r_{i}"),
+                    text: (*text).to_string(),
+                }],
+                inline_marks: Vec::new(),
+                protected_spans: Vec::new(),
+                token_estimate: estimate_tokens(text),
+            });
+            book.sections.push(Section {
+                id: sec_id,
+                href: format!("{sec}.xhtml"),
+                spine_index: i,
+                title: Some(format!("Chapter {}", i + 1)),
+                heading_level: Some(1),
+                block_ids: vec![bid],
+                prev: None,
+                next: None,
+            });
+        }
+        let digest = collect_scene_evidence_digest(&book, 900);
+        assert!(digest.contains("Buffing?"), "{digest}");
+        assert!(digest.contains("buffing the hull"), "{digest}");
+        assert!(digest.to_lowercase().contains("resourcing"), "{digest}");
+        let (full, _, _) = build_book_bible_digest(&book, "English", 14_000);
+        assert!(full.contains("Scene Evidence Digest"), "{full}");
+        assert!(full.contains("Buffing?"), "{full}");
     }
 }

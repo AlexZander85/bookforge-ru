@@ -977,6 +977,7 @@ where
         &glossary.active_terms,
         &style.fingerprint,
         &style.rendered_block,
+        style.run_config.as_ref().and_then(|run| run.sheet.as_ref()),
         &entities.fingerprint,
         &entities.rendered_block,
         &provider_run.model,

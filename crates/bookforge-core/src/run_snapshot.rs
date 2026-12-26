@@ -228,6 +228,7 @@ impl RunConfigSnapshot {
             context_after: segment.context.after.clone().unwrap_or_default(),
             glossary_rendered: prompt_inputs.glossary_rendered.clone(),
             style_rendered: prompt_inputs.style_rendered.clone(),
+            pov_card_rendered: self.pov_card_identity(segment),
             entities_rendered: prompt_inputs.entities_rendered.clone(),
             bilingual_mode: self.bilingual_mode,
             bilingual_separator: self.bilingual_separator.clone(),
@@ -237,6 +238,21 @@ impl RunConfigSnapshot {
             batch_max_output_tokens: self.settings.provider.batch_max_output_tokens,
             json_mode: self.settings.provider.json_mode,
         }
+    }
+
+    /// Stable identity of the active per-chapter POV card rendered into the
+    /// user message: the unified section label plus the matching `pov_map`
+    /// rule. Empty when no persisted style sheet is available.
+    fn pov_card_identity(&self, segment: &Segment) -> String {
+        let Some(sheet) = self.finalize.style_sheet.as_ref() else {
+            return String::new();
+        };
+        let label = segment.metadata.section_label();
+        let rule = crate::style::active_pov_for_chapter(sheet, &label);
+        let rendered_rule = rule
+            .and_then(|rule| serde_json::to_string(rule).ok())
+            .unwrap_or_default();
+        format!("label={};rule={rendered_rule}", label.trim())
     }
 }
 
@@ -321,6 +337,22 @@ pub struct FinalizeCheckpointSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer: Option<String>,
     pub double_check_complete: bool,
+    /// The `--ru-full` editorial stage was requested for this job.
+    #[serde(default)]
+    pub ru_full: bool,
+    /// The automatic RU review stage completed (never re-run on resume).
+    #[serde(default)]
+    pub ru_review_complete: bool,
+    /// Russian typography postprocessing was already applied and persisted.
+    #[serde(default)]
+    pub typography_complete: bool,
+    /// Whether the Gemini decision pass was enabled for the review stage.
+    #[serde(default)]
+    pub decision_judge: bool,
+    /// Full merged style sheet so resume can rebuild per-chapter POV/voice
+    /// cards and cache identity with `sheet: Some(...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_sheet: Option<crate::style::StyleSheet>,
     /// The offline plan applied when this job was created. This stays beside
     /// the other durable run-evolution metadata so later reconfiguration can
     /// replace resolved settings without erasing the original rationale.

@@ -986,11 +986,31 @@ static NEG_RU_IDIOM_SKIP: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("regex")
 });
+static NEG_EN_IDIOM_SKIP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:not\s+only|no\s+doubt|no\s+wonder|no\s+matter|not\s+to\s+mention|nothing\s+but|more\s+often\s+than\s+not)\b",
+    )
+    .expect("regex")
+});
 static OBLIG_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:must|required|have to|has to)\b").expect("regex"));
+static OBLIG_EN_MUST_NOT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:must\s+not|mustn['’]t)\b").expect("regex"));
+static OBLIG_EN_NOT_REQUIRED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:do(?:es)?\s+not\s+have\s+to|don['’]t\s+have\s+to|doesn['’]t\s+have\s+to|(?:is|are|was|were)\s+not\s+required|not\s+required|no\s+need\s+to)\b",
+    )
+    .expect("regex")
+});
 static OBLIG_RU: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:долж\w+|обязан\w*|необходим\w+|нужно|требу\w+|надо|приходит\w+)\b")
         .expect("regex")
+});
+static OBLIG_RU_NOT_REQUIRED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bне\s+(?:обязан\w*|требу\w+|нужно|надо|необходим\w*)\b").expect("regex")
+});
+static OBLIG_RU_MUST_NOT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:обязан\w*|долж\w*)\s+не\b|\bне\s+долж\w*\b|\bнельзя\b").expect("regex")
 });
 static RECOM_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:should|recommended|ought to)\b").expect("regex"));
@@ -1008,14 +1028,15 @@ pub struct DriftIssue {
 /// These are advisory candidates (never proof of an error on their own).
 pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
     let mut issues = Vec::new();
-    let en_neg = NEG_EN.find_iter(src).count();
+    let src_clean = NEG_EN_IDIOM_SKIP.replace_all(src, " ");
+    let en_neg = NEG_EN.find_iter(&src_clean).count();
     let tgt_clean = NEG_RU_IDIOM_SKIP.replace_all(tgt, " ");
     let ru_neg = NEG_RU.find_iter(&tgt_clean).count();
     let ru_explicit = NEG_RU_EXPLICIT.find_iter(&tgt_clean).count();
-    if en_neg >= 2 && ru_neg == 0 {
+    if en_neg >= 1 && ru_neg == 0 {
         issues.push(DriftIssue {
             code: "DRIFT-NEG-DROP",
-            detail: format!("EN has {en_neg} negations, RU has 0"),
+            detail: format!("EN has {en_neg} negation(s), RU has 0"),
         });
     } else if en_neg == 0 && (ru_neg >= 3 || (ru_neg >= 2 && ru_explicit >= 1)) {
         issues.push(DriftIssue {
@@ -1024,19 +1045,58 @@ pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
         });
     }
 
-    if OBLIG_EN.find_iter(src).count() >= 1
-        && OBLIG_RU.find_iter(tgt).count() == 0
-        && RECOM_RU.find_iter(tgt).count() == 0
-    {
+    // Obligation vs recommendation are distinct modalities: `следует` never
+    // satisfies `must`, and `обязан` never satisfies `should`.
+    let en_must_not = OBLIG_EN_MUST_NOT.find_iter(src).count();
+    let en_not_required = OBLIG_EN_NOT_REQUIRED.find_iter(src).count();
+    let en_oblig_total = OBLIG_EN.find_iter(src).count();
+    let en_pos_oblig = en_oblig_total.saturating_sub(en_must_not + en_not_required);
+
+    let ru_not_required = OBLIG_RU_NOT_REQUIRED.find_iter(tgt).count();
+    let ru_must_not = OBLIG_RU_MUST_NOT.find_iter(tgt).count();
+    let ru_oblig_total = OBLIG_RU.find_iter(tgt).count();
+    let ru_pos_oblig = ru_oblig_total.saturating_sub(ru_not_required + ru_must_not);
+
+    if en_pos_oblig >= 1 && ru_pos_oblig == 0 {
+        let detail = if ru_not_required >= 1 {
+            "EN obligation negated in RU (не обязан / не требуется)"
+        } else if ru_must_not >= 1 {
+            "EN obligation rendered as prohibition (обязан не / нельзя)"
+        } else {
+            "EN has obligation (must/have to/required), RU lacks obligation marker"
+        };
         issues.push(DriftIssue {
             code: "DRIFT-MODAL-OBLIG",
-            detail: "EN has obligation (must/have to/required), RU lacks obligation marker".into(),
+            detail: detail.into(),
         });
     }
-    if RECOM_EN.find_iter(src).count() >= 1
-        && RECOM_RU.find_iter(tgt).count() == 0
-        && OBLIG_RU.find_iter(tgt).count() == 0
-    {
+    if en_must_not >= 1 && ru_must_not == 0 {
+        let detail = if ru_not_required >= 1 {
+            "EN prohibition (must not) rendered as non-obligation (не обязан)"
+        } else if ru_pos_oblig >= 1 {
+            "EN prohibition (must not) rendered as positive obligation"
+        } else {
+            "EN prohibition (must not) lacks RU prohibition marker"
+        };
+        issues.push(DriftIssue {
+            code: "DRIFT-MODAL-OBLIG",
+            detail: detail.into(),
+        });
+    }
+    if en_not_required >= 1 && ru_not_required == 0 {
+        let detail = if ru_must_not >= 1 {
+            "EN non-obligation (not required) rendered as prohibition"
+        } else if ru_pos_oblig >= 1 {
+            "EN non-obligation (not required) rendered as obligation"
+        } else {
+            "EN non-obligation (not required) lacks RU marker"
+        };
+        issues.push(DriftIssue {
+            code: "DRIFT-MODAL-OBLIG",
+            detail: detail.into(),
+        });
+    }
+    if RECOM_EN.find_iter(src).count() >= 1 && RECOM_RU.find_iter(tgt).count() == 0 {
         issues.push(DriftIssue {
             code: "DRIFT-MODAL-RECOM",
             detail: "EN has recommendation (should/ought to), RU lacks recommendation marker"
@@ -1281,6 +1341,55 @@ mod tests {
                 .iter()
                 .any(|f| f.code.starts_with("KANC-") && f.severity == "major"),
             "{ironic:?}"
+        );
+    }
+
+    #[test]
+    fn t_b18_modality_and_single_negation_drift() {
+        let codes = |src: &str, tgt: &str| -> Vec<&'static str> {
+            check_semantic_drift(src, tgt)
+                .into_iter()
+                .map(|i| i.code)
+                .collect()
+        };
+
+        // must vs should: recommendation never satisfies obligation and vice versa.
+        assert!(
+            codes("You must go.", "Тебе следует пойти.").contains(&"DRIFT-MODAL-OBLIG"),
+            "RECOM_RU must not satisfy OBLIG_EN"
+        );
+        assert!(
+            codes("You should go.", "Ты обязан пойти.").contains(&"DRIFT-MODAL-RECOM"),
+            "OBLIG_RU must not satisfy RECOM_EN"
+        );
+        assert!(codes("You must go.", "Ты должен пойти.").is_empty());
+        assert!(codes("You should go.", "Тебе следует пойти.").is_empty());
+
+        // `не обязан` (not required) vs `обязан не` (must not).
+        assert!(
+            codes("You must go.", "Ты не обязан идти.").contains(&"DRIFT-MODAL-OBLIG"),
+            "positive obligation negated in RU"
+        );
+        assert!(
+            codes("You must not go.", "Ты не обязан идти.").contains(&"DRIFT-MODAL-OBLIG"),
+            "prohibition rendered as non-obligation"
+        );
+        assert!(codes("You must not go.", "Ты обязан не ходить.").is_empty());
+        assert!(codes("You are not required to go.", "Ты не обязан идти.").is_empty());
+
+        // `никто не` counts as one negation; a single lost `not` is flagged.
+        assert!(codes("No one came.", "Никто не пришёл.").is_empty());
+        assert!(
+            codes("No one came.", "Кто-то пришёл.").contains(&"DRIFT-NEG-DROP"),
+            "single lost negation must be flagged"
+        );
+        assert!(codes("He did not come.", "Он не пришёл.").is_empty());
+        assert!(codes("He did not come.", "Он пришёл.").contains(&"DRIFT-NEG-DROP"));
+        // Idiom exceptions still suppress the RU negation marker.
+        assert!(codes("He did not come.", "Он не пришёл, как бы то ни было.").is_empty());
+        assert!(
+            codes("He did not come.", "Как бы то ни было, он пришёл.")
+                .contains(&"DRIFT-NEG-DROP")
         );
     }
 }

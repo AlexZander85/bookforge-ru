@@ -170,6 +170,34 @@ pub fn check_first_person_gender_slips(text: &str, narrator_gender: &str) -> Vec
     }
 }
 
+fn gender_mismatch(expected: &str, found: &str) -> bool {
+    match expected {
+        "she" => found == "Masc",
+        "he" => found == "Fem",
+        "they" => true,
+        _ => false,
+    }
+}
+
+fn is_ru_first_person_singular_verb(word: &str, morph: &crate::morph_qa::MorphEngine) -> bool {
+    morph.ru_dict().analyze(word).iter().any(|p| {
+        morph.ru_dict().ud_tag(p.ud).is_some_and(|tag| {
+            matches!(tag.pos(), "VERB" | "AUX")
+                && tag.feat("Person") == Some("1")
+                && tag.feat("Number") == Some("Sing")
+                && matches!(tag.feat("Tense"), Some("Pres") | Some("Fut"))
+        })
+    })
+}
+
+fn is_ru_nominative_noun(word: &str, morph: &crate::morph_qa::MorphEngine) -> bool {
+    morph.ru_dict().analyze(word).iter().any(|p| {
+        morph.ru_dict().ud_tag(p.ud).is_some_and(|tag| {
+            matches!(tag.pos(), "NOUN" | "PROPN") && tag.feat("Case") == Some("Nom")
+        })
+    })
+}
+
 pub fn check_first_person_gender_slips_with_morph(
     text: &str,
     narrator_gender: &str,
@@ -181,20 +209,21 @@ pub fn check_first_person_gender_slips_with_morph(
     if !matches!(expected, "he" | "she" | "they") {
         return Vec::new();
     }
-    // Strip direct speech so another character's quoted replica (`«Я сказал»`)
-    // never triggers a false slip under a female first-person narrator.
+    // Strip spoken replicas but keep author remarks (`— Подожди, — сказал я.`),
+    // so another character's `«Я сказал»` never triggers a false slip while the
+    // narrator's own remark stays under gender checking.
     let narrative = crate::ru_features_qa::strip_direct_speech(text);
     let mut issues = Vec::new();
     for clause in narrative
         .split(|c: char| BARRIER_CHARS.contains(&c) || matches!(c, '.' | '!' | '?' | '…' | '\n'))
     {
         let tokens: Vec<&str> = WORD_RE.find_iter(clause).map(|m| m.as_str()).collect();
+        let has_explicit_ya = tokens.iter().any(|t| t.to_lowercase() == "я");
         for (i, token) in tokens.iter().enumerate() {
             if token.to_lowercase() != "я" {
                 continue;
             }
-            let mut matched = false;
-            // Forward scan (`я проснулся`, plus coordinated `я ... и видел`).
+            // Forward scan (`я проснулся`, plus coordinated `я ... и сверился`).
             for verb in tokens.iter().skip(i + 1).take(5) {
                 let v_low = verb.to_lowercase();
                 if matches!(
@@ -209,13 +238,7 @@ pub fn check_first_person_gender_slips_with_morph(
                 let Some(found) = slavic_form_gender(&v_low) else {
                     continue;
                 };
-                let wrong = match expected {
-                    "she" => found == "Masc",
-                    "he" => found == "Fem",
-                    "they" => true,
-                    _ => false,
-                };
-                if wrong {
+                if gender_mismatch(expected, found) {
                     issues.push(GenderIssue {
                         character_ru: "я".to_string(),
                         expected_gender: expected.to_string(),
@@ -223,13 +246,8 @@ pub fn check_first_person_gender_slips_with_morph(
                         found_gender: found.to_string(),
                     });
                 }
-                matched = true;
-                break;
             }
-            if matched {
-                continue;
-            }
-            // Backward scan for inverted attribution (`сказал я`, `решил я`, `проговорил я`).
+            // Backward scan for inverted attribution (`сказал я`, `решил я`).
             for verb in tokens.iter().take(i).rev().take(3) {
                 let v_low = verb.to_lowercase();
                 if matches!(
@@ -257,13 +275,50 @@ pub fn check_first_person_gender_slips_with_morph(
                 let Some(found) = slavic_form_gender(&v_low) else {
                     continue;
                 };
-                let wrong = match expected {
-                    "she" => found == "Masc",
-                    "he" => found == "Fem",
-                    "they" => true,
-                    _ => false,
+                if gender_mismatch(expected, found) {
+                    issues.push(GenderIssue {
+                        character_ru: "я".to_string(),
+                        expected_gender: expected.to_string(),
+                        verb: verb.to_string(),
+                        found_gender: found.to_string(),
+                    });
+                }
+                break;
+            }
+        }
+        // Cautious elliptical first person: `Помню, как проснулся` has no
+        // explicit `я`, but the 1sg verb fixes the subject. Only inspect the
+        // first predicate right after `как`/`что`, and skip when a nominative
+        // noun follows (then that noun is the subject: `как проснулся ветер`).
+        if !has_explicit_ya {
+            for (i, token) in tokens.iter().enumerate() {
+                if !is_ru_first_person_singular_verb(&token.to_lowercase(), morph) {
+                    continue;
+                }
+                let Some(rel) = tokens[i + 1..]
+                    .iter()
+                    .position(|t| matches!(t.to_lowercase().as_str(), "как" | "что"))
+                else {
+                    continue;
                 };
-                if wrong {
+                let verb_idx = i + 1 + rel + 1;
+                let Some(verb) = tokens.get(verb_idx) else {
+                    continue;
+                };
+                let v_low = verb.to_lowercase();
+                if !is_ru_past_verb_or_short_adj(&v_low, morph) {
+                    continue;
+                }
+                if tokens
+                    .get(verb_idx + 1)
+                    .is_some_and(|next| is_ru_nominative_noun(&next.to_lowercase(), morph))
+                {
+                    continue;
+                }
+                let Some(found) = slavic_form_gender(&v_low) else {
+                    continue;
+                };
+                if gender_mismatch(expected, found) {
                     issues.push(GenderIssue {
                         character_ru: "я".to_string(),
                         expected_gender: expected.to_string(),
@@ -1101,5 +1156,48 @@ mod gender_tests {
         );
         assert!(snippets.iter().any(|s| s.contains("Фенцзюаню")), "{hits:?}");
         assert!(hits.iter().all(|h| h.code == "NAME-BAD-DECLENSION"));
+    }
+
+    #[test]
+    fn t_b16_remarks_stay_checked_and_foreign_ya_is_isolated() {
+        // Remark `сказал я` stays under gender checking.
+        let remark = check_first_person_gender_slips("— Подожди, — сказал я.", "f");
+        assert_eq!(remark.len(), 1, "{remark:?}");
+        assert_eq!(remark[0].verb, "сказал");
+
+        // Another character's replica is isolated: no false slip.
+        assert!(
+            check_first_person_gender_slips("— Я устал, — сказал он.", "f").is_empty()
+        );
+        // Shroud 3.56: Bartokh's male replica is not the female narrator.
+        assert!(
+            check_first_person_gender_slips("— Отдал я ему ключ, — сказал Бартох.", "f")
+                .is_empty()
+        );
+        // Shroud 18.35: both coordinated predicates of Juna are flagged.
+        let both = check_first_person_gender_slips(
+            "Я уловил порыв ветра и сверился с картой.",
+            "f",
+        );
+        let verbs: Vec<&str> = both.iter().map(|i| i.verb.as_str()).collect();
+        assert!(verbs.contains(&"уловил"), "{both:?}");
+        assert!(verbs.contains(&"сверился"), "{both:?}");
+
+        // Shroud 1.3: elliptical first person (`Помню, как проснулся`).
+        let elliptical =
+            check_first_person_gender_slips("Помню, как проснулся вместе со всеми.", "f");
+        assert_eq!(elliptical.len(), 1, "{elliptical:?}");
+        assert_eq!(elliptical[0].verb, "проснулся");
+        assert!(
+            check_first_person_gender_slips("Помню, как проснулась вместе со всеми.", "f")
+                .is_empty()
+        );
+        // Cautious: a following nominative noun is the subject, not `я`.
+        assert!(
+            check_first_person_gender_slips("Помню, как проснулся ветер.", "f").is_empty()
+        );
+        assert!(
+            check_first_person_gender_slips("Помню, как он проснулся.", "f").is_empty()
+        );
     }
 }

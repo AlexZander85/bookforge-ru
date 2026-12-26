@@ -987,7 +987,7 @@ pub(crate) struct ControlFilePoller<'a> {
     path: PathBuf,
     progress: Arc<dyn ProgressSink>,
     last_state: PauseState,
-    stop_cancel_token: Option<CancellationToken>,
+    _stop_cancel_token: Option<CancellationToken>,
 }
 
 impl<'a> ControlFilePoller<'a> {
@@ -1028,7 +1028,7 @@ impl<'a> ControlFilePoller<'a> {
             job_id,
             progress,
             last_state: PauseState::Running,
-            stop_cancel_token,
+            _stop_cancel_token: stop_cancel_token,
         }
     }
 
@@ -1045,7 +1045,7 @@ impl<'a> ControlFilePoller<'a> {
             path,
             progress,
             last_state: PauseState::Running,
-            stop_cancel_token: None,
+            _stop_cancel_token: None,
         }
     }
 
@@ -1125,9 +1125,11 @@ impl<'a> ControlFilePoller<'a> {
             // its outcome must not flip it back to stopped.
             return Ok(());
         }
-        if let Some(token) = &self.stop_cancel_token {
-            token.cancel();
-        }
+        // BF-04: a control-file Stop halts dispatch gracefully — it must not
+        // cancel the in-flight provider request. That request finishes and is
+        // checkpointed; only later dispatch is prevented. Ctrl+C remains the
+        // hard cancellation path (main's token), and genuinely interrupted
+        // segments are re-queued by resume.
         if signal.stop() {
             self.store.mark_job_stopped(&self.job_id)?;
             self.last_state = PauseState::Stopped;

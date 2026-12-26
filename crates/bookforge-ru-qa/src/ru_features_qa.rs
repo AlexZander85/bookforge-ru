@@ -189,76 +189,210 @@ fn finding(code: &str, severity: Severity, message: String, snippet: String) -> 
     }
 }
 
-/// Strip quoted direct speech and dash-led dialogue lines so narrative-only
-/// heuristics (`RU-TENSE-DRIFT`, `RU-ASPECT-HINT`) never fire on dialogue.
-pub fn strip_direct_speech(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut quote_stack: Vec<char> = Vec::new();
-    for &(_, ch) in &chars {
-        match ch {
-            '«' => {
-                quote_stack.push('»');
-            }
-            '»' | '“' | '”' | '"' => {
-                if let Some(expected) = quote_stack.last().copied() {
-                    if ch == expected || ch == '»' || ch == '”' || ch == '"' {
-                        quote_stack.pop();
-                    }
-                } else if ch == '“' || ch == '"' {
-                    quote_stack.push(if ch == '“' { '”' } else { '"' });
-                }
-            }
-            _ if quote_stack.is_empty() => out.push(ch),
-            _ => {}
-        }
-    }
-    // Drop dash-led dialogue lines, including any attribution on the same line.
-    out.lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !(trimmed.starts_with('—') || trimmed.starts_with("- "))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogueSpanKind {
+    Replica,
+    Remark,
+    AuthorSpeech,
 }
 
-fn extract_replica_spans(text: &str) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogueSpan {
+    pub kind: DialogueSpanKind,
+    pub text: String,
+}
+
+fn classify_dialogue_segment(segment: &str) -> DialogueSpanKind {
+    let trimmed = segment.trim();
+    match trimmed.chars().next() {
+        Some(c) if c.is_lowercase() => DialogueSpanKind::Remark,
+        Some(_) => {
+            let first_word = trimmed
+                .split(|c: char| !c.is_alphabetic())
+                .find(|w| !w.is_empty())
+                .unwrap_or("")
+                .to_lowercase();
+            if crate::typography::SPEECH_ATTRIBUTION_VERBS.contains(&first_word.as_str())
+                || matches!(first_word.as_str(), "он" | "она" | "они" | "оно")
+            {
+                DialogueSpanKind::AuthorSpeech
+            } else {
+                DialogueSpanKind::Replica
+            }
+        }
+        None => DialogueSpanKind::AuthorSpeech,
+    }
+}
+
+fn parse_dialogue_line(line: &str) -> Vec<DialogueSpan> {
+    let trimmed = line.trim_start();
+    let body = if let Some(rest) = trimmed.strip_prefix('—') {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("– ") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("- ") {
+        rest
+    } else {
+        return Vec::new();
+    };
     let mut spans = Vec::new();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut stack: Vec<(char, usize)> = Vec::new();
-    for &(idx, ch) in &chars {
+    for (idx, part) in body.split(['—', '–']).enumerate() {
+        let text = part.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let kind = if idx == 0 {
+            DialogueSpanKind::Replica
+        } else {
+            classify_dialogue_segment(text)
+        };
+        spans.push(DialogueSpan {
+            kind,
+            text: text.to_string(),
+        });
+    }
+    spans
+}
+
+/// Split a line into text outside quotes and the quoted spans themselves.
+fn split_quoted_spans(line: &str) -> (String, Vec<String>) {
+    let mut outside = String::new();
+    let mut inside = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut stack: Vec<char> = Vec::new();
+    for ch in line.chars() {
         let open_for = match ch {
             '«' => Some('»'),
+            '„' => Some('“'),
             '“' => Some('”'),
+            '‘' => Some('’'),
             '"' => Some('"'),
             _ => None,
         };
         if let Some(close) = open_for {
-            if ch == '"' && stack.last().is_some_and(|(c, _)| *c == '"') {
-                let (_, start) = stack.pop().expect("checked");
-                spans.push(text[start..idx].to_string());
+            if ch == '"' && stack.last() == Some(&'"') {
+                stack.pop();
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if !current.trim().is_empty() {
+                        inside.push(current.trim().to_string());
+                    }
+                    current.clear();
+                } else {
+                    current.push(ch);
+                }
             } else {
-                stack.push((close, idx + ch.len_utf8()));
+                stack.push(close);
+                depth += 1;
+                if depth > 1 {
+                    current.push(ch);
+                }
             }
-        } else if let Some((close, start)) = stack.last().copied()
+            continue;
+        }
+        if let Some(&close) = stack.last()
             && ch == close
         {
             stack.pop();
-            spans.push(text[start..idx].to_string());
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                if !current.trim().is_empty() {
+                    inside.push(current.trim().to_string());
+                }
+                current.clear();
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if depth > 0 {
+            current.push(ch);
+        } else {
+            outside.push(ch);
         }
     }
+    if !current.trim().is_empty() {
+        inside.push(current.trim().to_string());
+    }
+    (outside, inside)
+}
+
+/// Return dialogue spans with roles: spoken replica, author remark
+/// (`— Подожди, — сказал я.`), and narrative author speech.
+pub fn split_dialogue_spans(text: &str) -> Vec<DialogueSpan> {
+    let mut spans = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix('—') {
-            let body = rest.trim();
-            if body.chars().count() >= 2 {
-                spans.push(body.to_string());
+        let is_dialogue =
+            trimmed.starts_with('—') || trimmed.starts_with("– ") || trimmed.starts_with("- ");
+        if is_dialogue {
+            spans.extend(parse_dialogue_line(line));
+        } else {
+            let (outside, inside) = split_quoted_spans(line);
+            for quote in inside {
+                spans.push(DialogueSpan {
+                    kind: DialogueSpanKind::Replica,
+                    text: quote,
+                });
             }
-        } else if let Some(rest) = trimmed.strip_prefix("- ") {
-            let body = rest.trim();
-            if body.chars().count() >= 2 {
-                spans.push(body.to_string());
+            if !outside.trim().is_empty() {
+                spans.push(DialogueSpan {
+                    kind: DialogueSpanKind::AuthorSpeech,
+                    text: outside.trim().to_string(),
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// Strip quoted direct speech and spoken replicas so narrative-only heuristics
+/// (`RU-TENSE-DRIFT`, `RU-ASPECT-HINT`, gender checks) never fire on dialogue.
+/// Author remarks on dash-led lines (`— Подожди, — сказал я.`) are preserved.
+pub fn strip_direct_speech(text: &str) -> String {
+    let mut out_lines = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let is_dialogue =
+            trimmed.starts_with('—') || trimmed.starts_with("– ") || trimmed.starts_with("- ");
+        if is_dialogue {
+            let kept: Vec<String> = parse_dialogue_line(line)
+                .into_iter()
+                .filter(|span| span.kind != DialogueSpanKind::Replica)
+                .map(|span| span.text)
+                .collect();
+            if !kept.is_empty() {
+                out_lines.push(kept.join(" "));
+            }
+        } else {
+            let (outside, _) = split_quoted_spans(line);
+            if !outside.trim().is_empty() {
+                out_lines.push(outside.trim().to_string());
+            }
+        }
+    }
+    out_lines.join("\n")
+}
+
+fn extract_replica_spans(text: &str) -> Vec<String> {
+    let mut spans = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let is_dialogue =
+            trimmed.starts_with('—') || trimmed.starts_with("– ") || trimmed.starts_with("- ");
+        if is_dialogue {
+            for span in parse_dialogue_line(line) {
+                if span.kind == DialogueSpanKind::Replica && span.text.chars().count() >= 2 {
+                    spans.push(span.text);
+                }
+            }
+        } else {
+            let (_, inside) = split_quoted_spans(line);
+            for quote in inside {
+                if quote.chars().count() >= 2 {
+                    spans.push(quote);
+                }
             }
         }
     }
@@ -286,14 +420,16 @@ fn token_marks_second_person(morph: &MorphEngine, token: &str) -> (bool, bool, b
     (sing, plur, false)
 }
 
-fn tu_vy_pairs_allow_switch(pairs: &[String]) -> bool {
-    pairs.iter().any(|pair| {
-        let lower = pair.to_lowercase();
-        lower.contains("переход")
-            || lower.contains("switch")
-            || lower.contains("allowed")
-            || lower.contains("разреш")
-    })
+fn sorted_matrix_rules(matrix: &[TuVyRule]) -> Vec<TuVyRule> {
+    let mut rules = matrix.to_vec();
+    rules.sort_by(|a, b| {
+        a.from
+            .cmp(&b.from)
+            .then_with(|| a.to.cmp(&b.to))
+            .then_with(|| a.register.cmp(&b.register))
+            .then_with(|| a.allow_switch.cmp(&b.allow_switch))
+    });
+    rules
 }
 
 /// Detect ungrammatical nonbinary Russian 1st-person plural agreement (`я обеспокоены`,
@@ -423,26 +559,24 @@ fn narrative_tu_vy_drift(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> 
 }
 
 /// N8-01: `RU-TUVY-DRIFT` — singular `ты` and plural `вы` address inside one
-/// dialogue replica, ignoring group address and scene-level transitions.
+/// dialogue replica, ignoring group address. Free-text `tu_vy_pairs` notes are
+/// advisory only and never globally silence drift.
 pub fn check_tu_vy_drift(
     target: &str,
     morph: &MorphEngine,
-    tu_vy_pairs: &[String],
+    _tu_vy_pairs: &[String],
 ) -> Vec<RuQaFinding> {
     if target.trim().is_empty() {
         return Vec::new();
     }
-    let mut findings = if tu_vy_pairs_allow_switch(tu_vy_pairs) {
-        Vec::new()
-    } else {
-        replica_tu_vy_drift(target, morph)
-    };
+    let mut findings = replica_tu_vy_drift(target, morph);
     findings.extend(narrative_tu_vy_drift(target, morph));
     findings
 }
 
 /// Structured `tu_vy_matrix` check (`W2-05`): an `allow_switch = true` pair
 /// for one speaker pair must not globally silence drift elsewhere in the book.
+/// Rules are sorted so row order never changes the output.
 pub fn check_tu_vy_matrix_drift(
     target: &str,
     morph: &MorphEngine,
@@ -451,7 +585,8 @@ pub fn check_tu_vy_matrix_drift(
     if target.trim().is_empty() {
         return Vec::new();
     }
-    let strict_rules: Vec<&TuVyRule> = matrix.iter().filter(|rule| !rule.allow_switch).collect();
+    let rules = sorted_matrix_rules(matrix);
+    let strict_rules: Vec<&TuVyRule> = rules.iter().filter(|rule| !rule.allow_switch).collect();
     let mut findings = replica_tu_vy_drift(target, morph);
     findings.extend(narrative_tu_vy_drift(target, morph));
     if let (Some(rule), Some(first)) = (strict_rules.first(), findings.first_mut()) {
@@ -459,6 +594,53 @@ pub fn check_tu_vy_matrix_drift(
             "{} (active register {} → {}: {})",
             first.message, rule.from, rule.to, rule.register
         );
+    }
+    findings
+}
+
+/// One attributed utterance for directional `tu_vy_matrix` checks.
+#[derive(Debug, Clone, Copy)]
+pub struct TuVyUtterance<'a> {
+    pub speaker: &'a str,
+    pub addressee: &'a str,
+    pub text: &'a str,
+}
+
+/// Directional `tu_vy_matrix` check: a switch allowed for `A → B` never
+/// disables `B → C`, and group address is not treated as polite `вы`.
+pub fn check_tu_vy_matrix_scene(
+    utterances: &[TuVyUtterance<'_>],
+    morph: &MorphEngine,
+    matrix: &[TuVyRule],
+) -> Vec<RuQaFinding> {
+    let rules = sorted_matrix_rules(matrix);
+    let mut findings = Vec::new();
+    for utterance in utterances {
+        let mut replica_findings = replica_tu_vy_drift(utterance.text, morph);
+        if replica_findings.is_empty() {
+            continue;
+        }
+        let allowed = rules.iter().any(|rule| {
+            rule.allow_switch
+                && rule.from.eq_ignore_ascii_case(utterance.speaker.trim())
+                && rule.to.eq_ignore_ascii_case(utterance.addressee.trim())
+        });
+        if allowed {
+            continue;
+        }
+        if let Some(rule) = rules.iter().find(|rule| {
+            !rule.allow_switch
+                && rule.from.eq_ignore_ascii_case(utterance.speaker.trim())
+                && rule.to.eq_ignore_ascii_case(utterance.addressee.trim())
+        }) {
+            for finding in &mut replica_findings {
+                finding.message = format!(
+                    "{} (active register {} → {}: {})",
+                    finding.message, rule.from, rule.to, rule.register
+                );
+            }
+        }
+        findings.extend(replica_findings);
     }
     findings
 }
@@ -893,9 +1075,12 @@ mod tests {
         assert!(check_tu_vy_drift("Тишина. Темнота.", &m, &[]).is_empty());
         assert!(check_tu_vy_drift("Глава 1. Вы пришли", &m, &[]).is_empty());
 
-        // A style-sheet scene transition explicitly permits the switch.
+        // Free-text transition notes never globally silence drift.
         let pair = vec!["Мария ↔ читатель: переход с вы на ты разрешён".to_string()];
-        assert!(check_tu_vy_drift("«Вы пришли, а ты забыл.»", &m, &pair).is_empty());
+        assert_advisory(
+            &check_tu_vy_drift("«Вы пришли, а ты забыл.»", &m, &pair),
+            "RU-TUVY-DRIFT",
+        );
     }
 
     #[test]
@@ -1042,5 +1227,75 @@ mod tests {
             check_register_colloquial("Там кот наплакал.", Some("отстранённый, биологичный голос"));
         assert_advisory(&alien, "REGISTER-COLLOQUIAL");
         assert!(check_register_colloquial("Там кот наплакал.", Some("живой, лёгкий")).is_empty());
+    }
+
+    #[test]
+    fn t_b16_dialogue_spans_keep_remarks_and_isolate_replicas() {
+        let spans = split_dialogue_spans("— Подожди, — сказал я.");
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        assert_eq!(spans[0].kind, DialogueSpanKind::Replica);
+        assert_eq!(spans[0].text, "Подожди,");
+        assert_eq!(spans[1].kind, DialogueSpanKind::Remark);
+        assert_eq!(spans[1].text, "сказал я.");
+
+        let stripped = strip_direct_speech("— Подожди, — сказал я.");
+        assert_eq!(stripped, "сказал я.");
+        let foreign = strip_direct_speech("— Я устал, — сказал он.");
+        assert_eq!(foreign, "сказал он.");
+        assert!(!foreign.contains("Я устал"));
+
+        // English single quotes are treated as paired quotes.
+        let single = strip_direct_speech("He said, ‘I am tired,’ and left.");
+        assert!(!single.contains("I am tired"), "{single:?}");
+        assert!(single.contains("He said"), "{single:?}");
+        let replica = extract_replica_spans("He said, ‘I am tired,’ and left.");
+        assert_eq!(replica, vec!["I am tired,".to_string()]);
+    }
+
+    #[test]
+    fn t_b17_matrix_is_directional_order_independent_and_group_safe() {
+        let m = morph();
+        let rule_ab = TuVyRule {
+            from: "A".to_string(),
+            to: "B".to_string(),
+            register: "ты".to_string(),
+            allow_switch: true,
+        };
+        let rule_bc = TuVyRule {
+            from: "B".to_string(),
+            to: "C".to_string(),
+            register: "вы".to_string(),
+            allow_switch: false,
+        };
+        let matrix = vec![rule_ab.clone(), rule_bc.clone()];
+        let reversed = vec![rule_bc.clone(), rule_ab.clone()];
+
+        let utterances = [
+            TuVyUtterance {
+                speaker: "A",
+                addressee: "B",
+                text: "«Ты пришёл?»",
+            },
+            TuVyUtterance {
+                speaker: "B",
+                addressee: "C",
+                text: "«Вы пришли, а ты забыл?»",
+            },
+        ];
+        let forward = check_tu_vy_matrix_scene(&utterances, &m, &matrix);
+        let backward = check_tu_vy_matrix_scene(&utterances, &m, &reversed);
+        assert_eq!(forward, backward, "row order must not change output");
+        assert_eq!(forward.len(), 1, "{forward:?}");
+        assert!(forward[0].message.contains("B → C"), "{forward:?}");
+
+        // A→B switch on `ты` does not disable B→C `вы`.
+        let only_ab = check_tu_vy_matrix_scene(&utterances[..1], &m, &matrix);
+        assert!(only_ab.is_empty(), "{only_ab:?}");
+
+        // Group address is not treated as polite `вы`.
+        let group = check_tu_vy_drift("«Ребята, вы пришли?»", &m, &[]);
+        assert!(group.is_empty(), "{group:?}");
+        let group2 = check_tu_vy_drift("«Вы все пришли вовремя.»", &m, &[]);
+        assert!(group2.is_empty(), "{group2:?}");
     }
 }

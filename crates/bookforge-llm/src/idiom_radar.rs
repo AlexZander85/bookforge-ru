@@ -829,7 +829,7 @@ pub fn radar_hints_by_segment(
         }
         let mut lines = Vec::new();
         for (term, card) in &lowered_cards {
-            if source_lower.contains(term.as_str()) {
+            if count_phrase_occurrences(&source_lower, term) > 0 {
                 lines.push(format!(
                     "[{} ({})] → {}",
                     card.term, card.kind, card.guidance

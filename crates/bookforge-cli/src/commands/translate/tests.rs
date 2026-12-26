@@ -1291,6 +1291,8 @@ async fn spawn_wave7_fixture(
                                 let source = block["text"].as_str().unwrap_or_default();
                                 let translation = if source.contains("Vashti") {
                                     "Вашти сказал да."
+                                } else if source.contains("bureaucratic") {
+                                    "В настоящее время осуществляется принятие решения в целях повышения качества работы всех сотрудников отдела, которые каждый день собирают данные, проверяют отчёты, обсуждают планы, готовят документы, проводят встречи, обсуждают риски и следят за сроками выполнения задач, чтобы итоговый результат соответствовал ожиданиям руководства, потребностям пользователей, требованиям заказчика, стандартам качества, внутренним правилам компании и установленным нормам безопасности на всех этапах производства и сопровождения."
                                 } else {
                                     "Глава."
                                 };
@@ -1326,9 +1328,19 @@ async fn spawn_wave7_fixture(
                 .to_string(),
                 Wave7FixtureRole::Review => {
                     if system.contains("Return strict JSON patches only") {
+                        let (bad_ru, fixed_ru) = if user.contains("В настоящее время") {
+                            ("В настоящее время", "Сейчас")
+                        } else {
+                            ("сказал", "сказала")
+                        };
+                        let block_id = user
+                            .split_once("block_id=\"")
+                            .and_then(|(_, rest)| rest.split('"').next())
+                            .unwrap_or_default();
                         serde_json::json!({"patches": [{
-                            "bad_ru": "сказал",
-                            "fixed_ru": "сказала",
+                            "block_id": block_id,
+                            "bad_ru": bad_ru,
+                            "fixed_ru": fixed_ru,
                             "reason": "female gender agreement",
                             "src_quote": "Vashti said",
                             "category": "grammar",
@@ -2032,6 +2044,7 @@ fn f64_ru_full_json_ui_emits_no_human_stdout_lines() {
         semantic_status: "ran".into(),
         patch_status: "ran".into(),
         rusyntax_on: false,
+        stages: Default::default(),
     };
     let json_lines = super::finalization::ru_full_review_stdout_lines(
         crate::progress::UiMode::Json,
@@ -2125,7 +2138,15 @@ async fn h7_01_ru_full_routes_draft_bible_and_patch_judge_to_distinct_models() {
     let input = temp.path().join("h7-01.epub");
     let output = temp.path().join("h7-01.out.epub");
     let store_path = temp.path().join("h7-01.sqlite");
-    build_epub_fixture(&input, "en", &["Vashti said yes.".to_string()]);
+    build_epub_fixture(
+        &input,
+        "en",
+        &[
+            "Vashti said yes.".to_string(),
+            "A lengthy bureaucratic report describes the routine work of the whole department."
+                .to_string(),
+        ],
+    );
 
     let (draft_url, draft_requests, draft_server) =
         spawn_wave7_fixture(Wave7FixtureRole::Draft).await;
@@ -2198,11 +2219,26 @@ async fn h7_01_ru_full_routes_draft_bible_and_patch_judge_to_distinct_models() {
         !draft_requests.is_empty(),
         "draft endpoint must receive translation requests"
     );
+    // BF-18 contract: the cheap draft model runs translation and the fast
+    // queue for small case/gender fixes; verdicts and escalated fixes stay on
+    // the explicitly configured review model.
     assert!(
-        draft_requests.iter().all(|(model, prompt)| {
-            model == "draft-model" && !prompt.contains("Return strict JSON patches only")
-        }),
-        "draft endpoint leaked review work: {draft_requests:?}"
+        draft_requests
+            .iter()
+            .all(|(model, _)| model == "draft-model"),
+        "draft endpoint must only carry draft-model traffic: {draft_requests:?}"
+    );
+    assert!(
+        draft_requests
+            .iter()
+            .any(|(_, prompt)| prompt.contains("Return strict JSON patches only")),
+        "fast-queue propose must go to draft-model: {draft_requests:?}"
+    );
+    assert!(
+        draft_requests
+            .iter()
+            .all(|(_, prompt)| !prompt.contains("Return strict JSON verdict only")),
+        "fast-queue verdict is escalated to review-model: {draft_requests:?}"
     );
     assert!(
         bible_requests

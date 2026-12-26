@@ -24,6 +24,14 @@ pub struct AcceptancePassport {
     pub artifact_sha256: String,
     #[serde(rename = "blocks")]
     pub total_blocks: usize,
+    #[serde(default)]
+    pub src_blocks: usize,
+    #[serde(default)]
+    pub tgt_blocks: usize,
+    #[serde(default)]
+    pub compared: usize,
+    #[serde(default)]
+    pub coverage_ratio: f64,
     pub error_count: usize,
     pub warning_count: usize,
     pub criteria: Vec<CriterionStatus>,
@@ -35,6 +43,40 @@ pub struct PassportEvidence {
     pub decision_active: bool,
     pub rusyntax_active: bool,
     pub bible_active: bool,
+}
+
+/// Verified block-layout evidence for `AC-01` (completeness) and `AC-08`
+/// (order). Counts stay separate so a short target can never look "aligned".
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PassportCoverage {
+    pub src_blocks: usize,
+    pub tgt_blocks: usize,
+    pub compared: usize,
+    /// True only when a 1→2 block split was proven block-by-block.
+    pub split_proven: bool,
+    /// `Some(true)` verified order, `Some(false)` proven reorder, `None` unverified.
+    pub order_preserved: Option<bool>,
+}
+
+impl PassportCoverage {
+    pub fn aligned(src_blocks: usize, tgt_blocks: usize) -> Self {
+        let compared = src_blocks.min(tgt_blocks);
+        Self {
+            src_blocks,
+            tgt_blocks,
+            compared,
+            split_proven: false,
+            order_preserved: None,
+        }
+    }
+
+    pub fn coverage_ratio(&self) -> f64 {
+        if self.src_blocks == 0 {
+            0.0
+        } else {
+            self.compared as f64 / self.src_blocks as f64
+        }
+    }
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
@@ -88,9 +130,61 @@ pub fn build_passport_with_evidence(
     glossary_matched: usize,
     evidence: PassportEvidence,
 ) -> Result<AcceptancePassport, std::io::Error> {
+    let coverage = PassportCoverage::aligned(total_blocks, total_blocks);
+    build_passport_with_coverage(
+        source_path,
+        artifact_path,
+        total_blocks,
+        error_count,
+        warning_count,
+        glossary_expected,
+        glossary_matched,
+        evidence,
+        coverage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_passport_with_coverage(
+    source_path: &Path,
+    artifact_path: &Path,
+    total_blocks: usize,
+    error_count: usize,
+    warning_count: usize,
+    glossary_expected: usize,
+    glossary_matched: usize,
+    evidence: PassportEvidence,
+    coverage: PassportCoverage,
+) -> Result<AcceptancePassport, std::io::Error> {
     let source_sha256 = sha256_file(source_path)?;
     let artifact_sha256 = sha256_file(artifact_path)?;
-    let auto_ok = if error_count == 0 { "pass" } else { "fail" };
+    let coverage_ratio = coverage.coverage_ratio();
+    let aligned = coverage.src_blocks == coverage.tgt_blocks;
+    let complete_proven = coverage.src_blocks > 0
+        && coverage.compared >= coverage.src_blocks
+        && (aligned || coverage.split_proven);
+    let loss_proven = coverage.src_blocks > 0 && coverage.tgt_blocks < coverage.src_blocks;
+    let ac01_status = if complete_proven {
+        if error_count == 0 { "pass" } else { "fail" }
+    } else if loss_proven {
+        "fail"
+    } else {
+        "pending"
+    };
+    let ac01_evidence = format!(
+        "src_blocks={} tgt_blocks={} compared={} coverage_ratio={coverage_ratio:.3}; blocks={total_blocks} errors={error_count}",
+        coverage.src_blocks, coverage.tgt_blocks, coverage.compared
+    );
+    let ac08_status = match coverage.order_preserved {
+        Some(false) => "fail",
+        Some(true) if complete_proven => "pass",
+        _ => "pending",
+    };
+    let order_evidence = match coverage.order_preserved {
+        Some(true) => "order verified separately from SHA-256",
+        Some(false) => "block order reordered vs source",
+        None => "order unverified (not implied by SHA-256)",
+    };
     let style_evidence_ok =
         evidence.decision_active && evidence.rusyntax_active && evidence.bible_active;
     let style_status = if !style_evidence_ok {
@@ -110,8 +204,8 @@ pub fn build_passport_with_evidence(
         CriterionStatus {
             id: "AC-01".into(),
             name: "Полнота книги".into(),
-            status: auto_ok.into(),
-            evidence: format!("{total_blocks} blocks audited, errors={error_count}"),
+            status: ac01_status.into(),
+            evidence: ac01_evidence,
         },
         CriterionStatus {
             id: "AC-02".into(),
@@ -165,8 +259,8 @@ pub fn build_passport_with_evidence(
         CriterionStatus {
             id: "AC-08".into(),
             name: "Порядок и возобновление".into(),
-            status: "pass".into(),
-            evidence: "Bound to source/artifact SHA-256".into(),
+            status: ac08_status.into(),
+            evidence: format!("{order_evidence}; source/artifact SHA-256 bound"),
         },
         CriterionStatus {
             id: "AC-09".into(),
@@ -182,6 +276,10 @@ pub fn build_passport_with_evidence(
         artifact_path: artifact_path.display().to_string(),
         artifact_sha256,
         total_blocks,
+        src_blocks: coverage.src_blocks,
+        tgt_blocks: coverage.tgt_blocks,
+        compared: coverage.compared,
+        coverage_ratio,
         error_count,
         warning_count,
         criteria,
@@ -235,6 +333,97 @@ mod tests {
                 .status,
             "pass"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_b01_missing_swap_and_proven_split_keep_honest_passport_statuses() {
+        let dir = std::env::temp_dir().join("bookforge_acceptance_bf02");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.txt");
+        let art = dir.join("art.txt");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&art, b"artifact").unwrap();
+        let evidence = PassportEvidence::default();
+
+        // Sentence loss: 5 of 6 blocks -> AC-01 fail, AC-08 pending.
+        let loss = build_passport_with_coverage(
+            &src,
+            &art,
+            5,
+            0,
+            0,
+            0,
+            0,
+            evidence,
+            PassportCoverage {
+                src_blocks: 6,
+                tgt_blocks: 5,
+                compared: 0,
+                split_proven: false,
+                order_preserved: None,
+            },
+        )
+        .unwrap();
+        let status = |passport: &AcceptancePassport, id: &str| {
+            passport
+                .criteria
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(status(&loss, "AC-01"), "fail");
+        assert_eq!(status(&loss, "AC-08"), "pending");
+
+        // Two paragraphs swapped: AC-08 fail is separate from SHA-256.
+        let swap = build_passport_with_coverage(
+            &src,
+            &art,
+            2,
+            0,
+            0,
+            0,
+            0,
+            evidence,
+            PassportCoverage {
+                src_blocks: 2,
+                tgt_blocks: 2,
+                compared: 2,
+                split_proven: false,
+                order_preserved: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(status(&swap, "AC-01"), "pass");
+        assert_eq!(status(&swap, "AC-08"), "fail");
+
+        // Proven 1→2 split: AC-01 and AC-08 pass.
+        let split = build_passport_with_coverage(
+            &src,
+            &art,
+            6,
+            0,
+            0,
+            0,
+            0,
+            evidence,
+            PassportCoverage {
+                src_blocks: 5,
+                tgt_blocks: 6,
+                compared: 5,
+                split_proven: true,
+                order_preserved: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(status(&split, "AC-01"), "pass");
+        assert_eq!(status(&split, "AC-08"), "pass");
+        assert_eq!(split.src_blocks, 5);
+        assert_eq!(split.tgt_blocks, 6);
+        assert_eq!(split.compared, 5);
+        assert!((split.coverage_ratio - 1.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

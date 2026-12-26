@@ -7,7 +7,7 @@
 //! - Each candidate patch is verified independently by a judge against EN source.
 //! - Parse errors or malformed payloads fail closed (reject patch, keep intact prose).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -120,7 +120,10 @@ pub fn parse_patches(raw: &str, max_patches: usize) -> Vec<EditorialPatch> {
     env.patches
         .into_iter()
         .filter(|p| {
-            !p.bad_ru.trim().is_empty() && p.bad_ru != p.fixed_ru && !p.reason.trim().is_empty()
+            !p.bad_ru.trim().is_empty()
+                && !p.fixed_ru.trim().is_empty()
+                && p.bad_ru != p.fixed_ru
+                && !p.reason.trim().is_empty()
         })
         .take(max_patches.max(1))
         .collect()
@@ -338,6 +341,7 @@ pub fn parse_batched_patches(
             wire.block_id.trim().to_string()
         };
         if wire.bad_ru.trim().is_empty()
+            || wire.fixed_ru.trim().is_empty()
             || wire.bad_ru == wire.fixed_ru
             || wire.reason.trim().is_empty()
         {
@@ -549,6 +553,151 @@ pub fn apply_verified_patches_with_verdicts(
     )
 }
 
+/// Inline marker signature: per-id occurrence count (open + close) plus
+/// whether the `<mN>`/`</mN>` nesting is well-formed.
+fn inline_marker_signature(text: &str) -> (HashMap<String, usize>, bool) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut balanced = true;
+    let mut i = 0usize;
+    while i < text.len() {
+        if !text[i..].starts_with('<') {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let Some(rel_end) = text[i..].find('>') else {
+            break;
+        };
+        let end = i + rel_end;
+        let inner = &text[i + 1..end];
+        let (closing, id) = match inner.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (false, inner),
+        };
+        let is_marker = id.len() >= 2
+            && id.starts_with('m')
+            && id[1..].chars().all(|c| c.is_ascii_digit());
+        if !is_marker {
+            i = end + 1;
+            continue;
+        }
+        *counts.entry(id.to_string()).or_insert(0) += 1;
+        if closing {
+            match stack.pop() {
+                Some(open) if open == id => {}
+                _ => balanced = false,
+            }
+        } else {
+            stack.push(id.to_string());
+        }
+        i = end + 1;
+    }
+    if !stack.is_empty() {
+        balanced = false;
+    }
+    (counts, balanced)
+}
+
+/// Numeric tokens (with decimal/thousands separators) that a patch must not
+/// silently alter.
+fn protected_number_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut token = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            let is_digit = c.is_ascii_digit();
+            let is_decimal_sep =
+                matches!(c, '.' | ',') && i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+            let is_thousands_sep = matches!(c, ' ' | '\u{00a0}')
+                && i + 3 < chars.len()
+                && chars[i + 1..i + 4].iter().all(char::is_ascii_digit)
+                && (i + 4 >= chars.len() || !chars[i + 4].is_ascii_digit());
+            if is_digit || is_decimal_sep || is_thousands_sep {
+                token.push(c);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        out.push(token);
+    }
+    out.sort();
+    out
+}
+
+/// Validate the whole resulting block after a candidate patch: non-empty,
+/// marker multiset preserved and balanced, protected numbers unchanged.
+fn validate_patched_block(before: &str, after: &str) -> Result<(), &'static str> {
+    if after.trim().is_empty() {
+        return Err("empty_result_block");
+    }
+    let (before_markers, _) = inline_marker_signature(before);
+    let (after_markers, after_balanced) = inline_marker_signature(after);
+    if !after_balanced {
+        return Err("inline_marker_unbalanced");
+    }
+    if before_markers != after_markers {
+        return Err("inline_marker_mismatch");
+    }
+    let mut after_numbers = protected_number_tokens(after);
+    for token in protected_number_tokens(before) {
+        if let Some(pos) = after_numbers.iter().position(|candidate| *candidate == token) {
+            after_numbers.remove(pos);
+        } else {
+            return Err("protected_number_changed");
+        }
+    }
+    Ok(())
+}
+
+/// Indices of patches whose unique `bad_ru` spans overlap in the original
+/// draft. Overlapping patches are rejected together (no partial application).
+fn overlapping_patch_indices(draft: &str, patches: &[EditorialPatch]) -> HashSet<usize> {
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, patch) in patches.iter().enumerate() {
+        if patch.bad_ru.is_empty() || patch.bad_ru == patch.fixed_ru {
+            continue;
+        }
+        if draft.matches(&patch.bad_ru).count() != 1 {
+            continue;
+        }
+        if let Some(start) = draft.find(&patch.bad_ru) {
+            spans.push((start, start + patch.bad_ru.len(), idx));
+        }
+    }
+    let mut conflicts = HashSet::new();
+    for i in 0..spans.len() {
+        for j in (i + 1)..spans.len() {
+            let (s1, e1, _) = spans[i];
+            let (s2, e2, _) = spans[j];
+            if s1 < e2 && s2 < e1 {
+                conflicts.insert(spans[i].2);
+                conflicts.insert(spans[j].2);
+            }
+        }
+    }
+    conflicts
+}
+
+fn rejected_outcome(patch: EditorialPatch, reason: &str) -> PatchOutcome {
+    PatchOutcome {
+        patch,
+        status: PatchStatus::Rejected,
+        verdict: Some(JudgeVerdict {
+            approved: false,
+            reason: reason.to_string(),
+            confidence: 0.0,
+        }),
+    }
+}
+
 pub fn apply_verified_patches<F>(
     draft_ru: &str,
     patches: Vec<EditorialPatch>,
@@ -560,6 +709,7 @@ where
 {
     let mut current = draft_ru.to_string();
     let threshold = min_confidence.clamp(0.0, 1.0);
+    let conflicts = overlapping_patch_indices(draft_ru, &patches);
     let mut result = PatchApplyResult {
         text: String::new(),
         applied: 0,
@@ -568,7 +718,7 @@ where
         outcomes: Vec::new(),
     };
 
-    for patch in patches {
+    for (idx, patch) in patches.into_iter().enumerate() {
         if patch.bad_ru.is_empty() || patch.bad_ru == patch.fixed_ru {
             result.skipped += 1;
             result.outcomes.push(PatchOutcome {
@@ -576,6 +726,16 @@ where
                 status: PatchStatus::SkippedNoop,
                 verdict: None,
             });
+            continue;
+        }
+        if patch.fixed_ru.trim().is_empty() {
+            result.rejected += 1;
+            result.outcomes.push(rejected_outcome(patch, "empty_fixed_ru"));
+            continue;
+        }
+        if conflicts.contains(&idx) {
+            result.rejected += 1;
+            result.outcomes.push(rejected_outcome(patch, "overlapping_patches"));
             continue;
         }
         let count = current.matches(&patch.bad_ru).count();
@@ -597,9 +757,15 @@ where
             });
             continue;
         }
+        let candidate = current.replacen(&patch.bad_ru, &patch.fixed_ru, 1);
+        if let Err(reason) = validate_patched_block(&current, &candidate) {
+            result.rejected += 1;
+            result.outcomes.push(rejected_outcome(patch, reason));
+            continue;
+        }
         let verdict = judge_fn(&patch);
         if verdict.approved && verdict.confidence >= threshold {
-            current = current.replacen(&patch.bad_ru, &patch.fixed_ru, 1);
+            current = candidate;
             result.applied += 1;
             result.outcomes.push(PatchOutcome {
                 patch,
@@ -848,5 +1014,121 @@ mod tests {
         assert_eq!(res.applied, 1);
         assert_eq!(res.rejected, 1);
         assert_eq!(res.text, "Он сказал привет. Вашти сказала да. Привет!");
+    }
+
+    #[test]
+    fn t_a02_rejects_empty_fixed_and_marker_loss_even_at_high_confidence() {
+        let parsed = parse_patches(
+            r#"{"patches":[
+                {"bad_ru":"a","fixed_ru":"","reason":"r"},
+                {"bad_ru":"b","fixed_ru":"   ","reason":"r"},
+                {"bad_ru":"c","fixed_ru":"d","reason":"r"}
+            ]}"#,
+            10,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].bad_ru, "c");
+        let batched = parse_batched_patches(
+            r#"{"patches":[
+                {"block_id":"b1","bad_ru":"a","fixed_ru":"","reason":"r"},
+                {"block_id":"b1","bad_ru":"c","fixed_ru":"d","reason":"r"}
+            ]}"#,
+            Some("b1"),
+            10,
+        );
+        assert_eq!(batched.len(), 1);
+
+        let high = |_p: &EditorialPatch| JudgeVerdict {
+            approved: true,
+            reason: "ok".into(),
+            confidence: 0.99,
+        };
+        let empty = apply_verified_patches("Текст.", vec![patch("Текст", "   ")], high, 0.6);
+        assert_eq!(empty.applied, 0);
+        assert_eq!(empty.rejected, 1);
+        assert_eq!(empty.text, "Текст.");
+        assert_eq!(
+            empty.outcomes[0].verdict.as_ref().unwrap().reason,
+            "empty_fixed_ru"
+        );
+
+        let draft = "Я <m1>не</m1> вернусь.";
+        let marker_loss = apply_verified_patches(
+            draft,
+            vec![patch("Я <m1>не</m1> вернусь.", "Я вернусь.")],
+            high,
+            0.6,
+        );
+        assert_eq!(marker_loss.applied, 0);
+        assert_eq!(marker_loss.rejected, 1);
+        assert_eq!(marker_loss.text, draft);
+        assert_eq!(
+            marker_loss.outcomes[0].verdict.as_ref().unwrap().reason,
+            "inline_marker_mismatch"
+        );
+
+        let unbalanced = apply_verified_patches(
+            draft,
+            vec![patch("Я <m1>не</m1> вернусь.", "Я <m1>вернусь.")],
+            high,
+            0.6,
+        );
+        assert_eq!(unbalanced.applied, 0);
+        assert_eq!(
+            unbalanced.outcomes[0].verdict.as_ref().unwrap().reason,
+            "inline_marker_unbalanced"
+        );
+
+        let number_change = apply_verified_patches("Было 42.", vec![patch("42", "43")], high, 0.6);
+        assert_eq!(number_change.applied, 0);
+        assert_eq!(
+            number_change.outcomes[0].verdict.as_ref().unwrap().reason,
+            "protected_number_changed"
+        );
+    }
+
+    #[test]
+    fn t_a02_conflicting_overlapping_patches_rejected_without_partial_apply() {
+        let draft = "Он сказал привет.";
+        let patches = vec![
+            patch("Он сказал", "Он произнёс"),
+            patch("сказал привет", "сказал здравствуй"),
+        ];
+        let res = apply_verified_patches(
+            draft,
+            patches,
+            |_| JudgeVerdict {
+                approved: true,
+                reason: "ok".into(),
+                confidence: 0.99,
+            },
+            0.6,
+        );
+        assert_eq!(res.applied, 0);
+        assert_eq!(res.rejected, 2);
+        assert_eq!(res.text, draft);
+        assert!(res.outcomes.iter().all(|o| {
+            o.verdict.as_ref().unwrap().reason == "overlapping_patches"
+        }));
+
+        // Batched verdict path runs the same whole-block validation.
+        let mut verdicts = HashMap::new();
+        verdicts.insert(
+            ("Я <m1>не</m1> вернусь.".to_string(), "Я вернусь.".to_string()),
+            JudgeVerdict {
+                approved: true,
+                reason: "ok".into(),
+                confidence: 0.99,
+            },
+        );
+        let batched = apply_verified_patches_with_verdicts(
+            "Я <m1>не</m1> вернусь.",
+            vec![patch("Я <m1>не</m1> вернусь.", "Я вернусь.")],
+            &verdicts,
+            0.6,
+        );
+        assert_eq!(batched.applied, 0);
+        assert_eq!(batched.rejected, 1);
+        assert_eq!(batched.text, "Я <m1>не</m1> вернусь.");
     }
 }

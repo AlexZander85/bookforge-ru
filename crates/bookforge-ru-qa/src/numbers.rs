@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<num>\d{1,3}(?:[ \u{00a0}\u{202f}\u{2009},]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?P<suf>[KMB])?")
+    Regex::new(r"(?P<num>\d{1,3}(?:[ \u{00a0}\u{202f}\u{2009},]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?P<suf>[KkMB])?")
         .expect("valid regex")
 });
 static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -141,8 +141,55 @@ fn is_embedded_in_latin_term(text: &str, start: usize, end: usize) -> bool {
     let prev = text[..start].chars().next_back();
     let next = text[end..].chars().next();
     let prev_alnum = prev.is_some_and(|c| c.is_ascii_alphabetic());
-    let next_latin = next.is_some_and(|c| c.is_ascii_alphabetic() && !matches!(c, 'K' | 'M' | 'B'));
+    let next_latin = next.is_some_and(|c| c.is_ascii_alphabetic() && !matches!(c, 'K' | 'k' | 'M' | 'B'));
     prev_alnum || next_latin
+}
+
+/// Sign immediately before a numeric match (`-20`, `−20`), ignoring hyphens
+/// that join tokens (`5-10`, `well-known`). Both `-` and Unicode `−` normalize
+/// to `-`.
+fn sign_before(text: &str, start: usize) -> Option<char> {
+    let before = &text[..start];
+    let sign = before.chars().next_back()?;
+    if sign != '-' && sign != '\u{2212}' {
+        return None;
+    }
+    let prev = before[..before.len() - sign.len_utf8()].chars().next_back();
+    match prev {
+        None => Some('-'),
+        Some(c) if !c.is_alphanumeric() => Some('-'),
+        _ => None,
+    }
+}
+
+/// Canonical key for a numeric mention: sign + scaled value (`50K` → `50000`,
+/// `50 000` → `50000`, `50` → `50`, `−20` → `-20`).
+fn number_key(text: &str, num: &str, suf: Option<&str>, start: usize) -> String {
+    let base = normalize_number(num);
+    let scaled = match suf {
+        Some("K" | "k") => scale_decimal(&base, 1_000.0),
+        _ => base,
+    };
+    match sign_before(text, start) {
+        Some(sign) => format!("{sign}{scaled}"),
+        None => scaled,
+    }
+}
+
+fn scale_decimal(base: &str, multiplier: f64) -> String {
+    let Ok(value) = base.parse::<f64>() else {
+        return base.to_string();
+    };
+    let scaled = value * multiplier;
+    if !scaled.is_finite() {
+        return base.to_string();
+    }
+    if (scaled - scaled.round()).abs() < 1e-9 {
+        format!("{:.0}", scaled)
+    } else {
+        let s = format!("{scaled:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,14 +361,24 @@ fn token_matches_stem(token: &str, stem: &str) -> bool {
     soft_stem && t.starts_with(&s) && t.chars().count() <= s.chars().count() + 4
 }
 
-fn spelled_in_russian(norm_num: &str, ru_lower: &str) -> bool {
+/// Consume one still-unused Russian word token matching `norm_num`'s stems.
+/// Consuming prevents two source numbers (`12 ... 12`) from being closed by a
+/// single spelled-out word (`двенадцать`).
+fn spelled_in_russian_consume(norm_num: &str, pool: &mut [Option<String>]) -> bool {
     for (key, stems) in NUMBER_WORDS {
-        if *key == norm_num {
-            let tokens: Vec<&str> = RU_WORD_RE.find_iter(ru_lower).map(|m| m.as_str()).collect();
-            return stems
-                .iter()
-                .any(|stem| tokens.iter().any(|token| token_matches_stem(token, stem)));
+        if *key != norm_num {
+            continue;
         }
+        for slot in pool.iter_mut() {
+            let Some(token) = slot.as_deref() else {
+                continue;
+            };
+            if stems.iter().any(|stem| token_matches_stem(token, stem)) {
+                *slot = None;
+                return true;
+            }
+        }
+        return false;
     }
     false
 }
@@ -340,18 +397,31 @@ pub fn missing_numbers(src: &str, tgt: &str) -> Vec<String> {
     let mut tgt_counts: HashMap<String, usize> = HashMap::new();
     for cap in NUMBER_RE.captures_iter(tgt) {
         let Some(m) = cap.name("num") else { continue };
-        let key = normalize_number(m.as_str());
+        let full = cap.get(0).expect("group 0");
+        let key = number_key(tgt, m.as_str(), cap.name("suf").map(|s| s.as_str()), full.start());
         *tgt_counts.entry(key).or_insert(0) += 1;
     }
 
     let tgt_lower = tgt.to_lowercase();
+    let mut ru_word_pool: Vec<Option<String>> = RU_WORD_RE
+        .find_iter(&tgt_lower)
+        .map(|m| Some(normalize_yo_lower(m.as_str())))
+        .collect();
     let mut missing = Vec::new();
 
+    let mut tgt_time_used = vec![false; tgt_times.len()];
     for src_time in &src_times {
-        let matched = tgt_times
-            .iter()
-            .any(|tgt_time| time_matches(src_time, tgt_time))
-            || colloquial_time_matches(src_time, tgt);
+        let mut matched = false;
+        for (idx, tgt_time) in tgt_times.iter().enumerate() {
+            if !tgt_time_used[idx] && time_matches(src_time, tgt_time) {
+                tgt_time_used[idx] = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched && colloquial_time_matches(src_time, tgt) {
+            matched = true;
+        }
         if !matched {
             missing.push(format!("{}:{:02}", src_time.h, src_time.m));
         }
@@ -369,14 +439,19 @@ pub fn missing_numbers(src: &str, tgt: &str) -> Vec<String> {
         if is_embedded_in_latin_term(src, full.start(), full.end()) {
             continue;
         }
-        let norm = normalize_number(m.as_str());
+        let norm = number_key(
+            src,
+            m.as_str(),
+            cap.name("suf").map(|s| s.as_str()),
+            full.start(),
+        );
         if let Some(cnt) = tgt_counts.get_mut(&norm)
             && *cnt > 0
         {
             *cnt -= 1;
             continue;
         }
-        if spelled_in_russian(&norm, &tgt_lower) {
+        if spelled_in_russian_consume(&norm, &mut ru_word_pool) {
             continue;
         }
         if !missing.contains(&norm) {
@@ -424,5 +499,41 @@ mod tests {
             vec!["2"]
         );
         assert!(missing_numbers("There were 2 men.", "Два мужчины пришли.").is_empty());
+    }
+
+    #[test]
+    fn t_b05_sign_scale_and_consumed_numeral_words() {
+        // Sign: `-20` must not be closed by `20`; `−20` (U+2212) is a sign too.
+        assert_eq!(missing_numbers("It was -20 degrees.", "Было 20 градусов."), vec!["-20"]);
+        assert!(missing_numbers("It was -20 degrees.", "Было -20 градусов.").is_empty());
+        assert!(missing_numbers("It was −20 °C.", "Было −20 °C.").is_empty());
+        assert!(missing_numbers("It was −20 °C.", "Было -20 °C.").is_empty());
+        assert_eq!(missing_numbers("It was −20 °C.", "Было 20 °C."), vec!["-20"]);
+
+        // Scale: `50K` matches `50 000`, never bare `50`.
+        assert_eq!(missing_numbers("We had 50K units.", "У нас было 50 единиц."), vec!["50000"]);
+        assert!(missing_numbers("We had 50K units.", "У нас было 50 000 единиц.").is_empty());
+        assert_eq!(missing_numbers("We had 50K units.", "У нас было 50 000 единиц."), Vec::<String>::new());
+        assert_eq!(missing_numbers("We had 50 units.", "У нас было 50K единиц."), vec!["50"]);
+
+        // Spelled-out numerals are consumed: two `12` need two words.
+        assert_eq!(
+            missing_numbers("There were 12 and 12.", "Было двенадцать."),
+            vec!["12"]
+        );
+        assert!(
+            missing_numbers("There were 12 and 12.", "Было двенадцать и двенадцать.").is_empty()
+        );
+
+        // Times are consumed too: two `7:15` need two mentions.
+        assert_eq!(
+            missing_numbers("At 7:15 and 7:15.", "В 7:15."),
+            vec!["7:15"]
+        );
+        assert!(missing_numbers("At 7:15 and 7:15.", "В 7:15 и 7:15.").is_empty());
+
+        // Control: 42 → 43 is still flagged; zero spelled out is accepted.
+        assert_eq!(missing_numbers("There were 42.", "Было 43."), vec!["42"]);
+        assert!(missing_numbers("There were 0.", "Было ноль.").is_empty());
     }
 }

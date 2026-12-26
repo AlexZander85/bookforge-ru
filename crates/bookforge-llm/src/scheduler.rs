@@ -3125,6 +3125,7 @@ mod tests {
                 section_index: 0,
                 segment_index_in_section: 0,
                 total_segments_in_section: 1,
+                ..SegmentMetadata::default()
             },
             constraints: SegmentConstraints {
                 preserve_markers: Vec::new(),

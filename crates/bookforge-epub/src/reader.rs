@@ -133,7 +133,7 @@ pub fn classify_section_role(
 /// Strip a single trailing "<p><a href="toc.xhtml">Contents</a></p>" link
 /// block at the end of a body chapter (`[2094]`). Navigation documents
 /// themselves are untouched.
-fn strip_trailing_contents_link<'a>(xhtml: &'a str, href: &str) -> Cow<'a, str> {
+pub(crate) fn strip_trailing_contents_link<'a>(xhtml: &'a str, href: &str) -> Cow<'a, str> {
     if classify_section_role(href, None, None) != SectionRole::Body {
         return Cow::Borrowed(xhtml);
     }

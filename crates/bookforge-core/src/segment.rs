@@ -37,7 +37,7 @@ pub const CACHE_KEY_SCHEMA_VERSION: u32 = 3;
 /// different per-segment glossary selections, can never reuse a cache row.
 ///
 /// v3: isolate custom provider endpoints, including configured fallbacks.
-pub const CACHE_IDENTITY_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_IDENTITY_SCHEMA_VERSION: u32 = 4;
 /// Bumped when Segment / SegmentBlock layout changes incompatibly.
 pub const SEGMENT_SCHEMA_VERSION: u32 = 1;
 /// Stable label for the canonical unit checkpointed, retried, resumed, and
@@ -245,6 +245,11 @@ pub struct CacheIdentity {
     /// The actual rendered style-guide block substituted into the prompt
     /// (not just its config fingerprint).
     pub style_rendered: String,
+    /// Active per-chapter POV/voice card identity (section label + matching
+    /// `pov_map` rule) rendered into the user prompt. Different POVs must
+    /// never share a cache row even when source text and neighbors match.
+    #[serde(default)]
+    pub pov_card_rendered: String,
     /// The actual rendered entity-agreement block substituted into the
     /// prompt (not just its config fingerprint).
     pub entities_rendered: String,
@@ -312,6 +317,7 @@ impl CacheIdentity {
             context_after: args.segment.context.after.clone().unwrap_or_default(),
             glossary_rendered: String::new(),
             style_rendered: String::new(),
+            pov_card_rendered: String::new(),
             entities_rendered: String::new(),
             bilingual_mode: BilingualMode::Replace,
             bilingual_separator: String::new(),
@@ -493,6 +499,11 @@ impl CacheIdentity {
         );
         feed(
             &mut hasher,
+            "pov_card_rendered",
+            self.pov_card_rendered.as_bytes(),
+        );
+        feed(
+            &mut hasher,
             "entities_rendered",
             self.entities_rendered.as_bytes(),
         );
@@ -617,9 +628,24 @@ pub struct SegmentContext {
 pub struct SegmentMetadata {
     pub book_title: Option<String>,
     pub section_title: Option<String>,
+    #[serde(default)]
+    pub section_href: Option<String>,
     pub section_index: usize,
     pub segment_index_in_section: usize,
     pub total_segments_in_section: usize,
+}
+
+impl SegmentMetadata {
+    /// Unified chapter label shared with `ru_qa` (`title + href`), used for
+    /// POV/voice card rendering and cache identity so both paths resolve the
+    /// same `pov_map` rule with token boundaries.
+    pub fn section_label(&self) -> String {
+        format!(
+            "{} {}",
+            self.section_title.as_deref().unwrap_or(""),
+            self.section_href.as_deref().unwrap_or("")
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -821,6 +847,7 @@ fn push_segment(
     let metadata = SegmentMetadata {
         book_title: book.metadata.title.clone(),
         section_title: section.title.clone(),
+        section_href: Some(section.href.clone()),
         section_index,
         segment_index_in_section: 0,
         total_segments_in_section: 0,

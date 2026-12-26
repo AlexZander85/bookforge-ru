@@ -79,8 +79,11 @@ pub(crate) use finalization::mark_job_finished;
 #[cfg(test)]
 use finalization::suspicious_qa_candidates;
 pub(crate) use finalization::{
-    apply_double_check_corrections, job_was_stopped, persist_corrected_translations,
+    RuReviewStageArgs, apply_double_check_corrections, apply_ru_full_review_stage,
+    apply_russian_postprocess_to_translations, job_was_stopped, persist_corrected_translations,
     print_stopped_resume_hint, qa_reviews_for_mode_with_max_output_tokens,
+    record_review_stage_failure, summary_finished_with_failures,
+    sync_persisted_translation_text,
 };
 use finalization::{finish_translation_pipeline, mark_unfinished_segments_failed};
 use orchestration::human_stdout_enabled;

@@ -213,6 +213,54 @@ impl JobStore {
         Ok(())
     }
 
+    /// Update only the stored text and blocks of a translation (typography,
+    /// verified review patch, heading-memory reconciliation) without recording
+    /// a new provider success. `segments.status`, `attempts`, `error`, token
+    /// usage and durable QA findings are left untouched; only the text hash
+    /// follows the edited text. Frozen human corrections are never clobbered.
+    pub fn update_translation_text(&self, request: SaveTranslation<'_>) -> Result<()> {
+        let now = timestamp_string();
+        let translated_hash = stable_hash(request.translated_text);
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !segment_exists_on(&tx, request.job_id, request.segment_id)? {
+            return Err(StoreError::NotFound(format!(
+                "segment '{}' was not found in job '{}'",
+                request.segment_id, request.job_id
+            )));
+        }
+        if translation_is_human_corrected_on(&tx, request.job_id, request.segment_id)? {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO translations
+               (segment_id, job_id, translated_text, provider, model, prompt_version, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(job_id, segment_id) DO UPDATE SET
+               translated_text = excluded.translated_text,
+               provider = excluded.provider,
+               model = excluded.model,
+               prompt_version = excluded.prompt_version
+             WHERE human_corrected = 0",
+            params![
+                request.segment_id,
+                request.job_id,
+                request.translated_text,
+                request.provider,
+                request.model,
+                request.prompt_version,
+                now
+            ],
+        )?;
+        replace_block_translations(&tx, request.job_id, request.segment_id, request.blocks)?;
+        tx.execute(
+            "UPDATE segments SET translated_hash = ?1 WHERE job_id = ?2 AND id = ?3",
+            params![translated_hash, request.job_id, request.segment_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Save a preserved needs-review translation. Like
     /// [`JobStore::save_translation_with_findings`], the entire per-segment
     /// checkpoint commits as one `IMMEDIATE` transaction guarded against
@@ -794,9 +842,12 @@ impl JobStore {
         let conn = self.conn.borrow();
         let sql = format!(
             "SELECT id FROM segments
-             WHERE job_id = ?1 AND status IN ({})
+             WHERE job_id = ?1
+               AND (status IN ({})
+                    OR (status = '{}' AND lower(COALESCE(error, '')) LIKE '%interrupted by user%'))
              ORDER BY ordinal",
-            SegmentStatus::sql_set(SegmentStatus::resumable())
+            SegmentStatus::sql_set(SegmentStatus::resumable()),
+            SegmentStatus::NeedsReview.as_db_text()
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![job_id], |row| row.get::<_, String>(0))?;

@@ -24,7 +24,7 @@ GOAL:
 - Avoid obvious \"machine translation\" patterns and rigid English-like syntax.
 
 OUTPUT RULES:
-- Output ONLY the final Russian text. No English (besides stable proper names), no comments, no meta-text.
+- Output ONLY the final Russian text inside the JSON text field. No English (besides stable proper names), no comments, no meta-text outside the requested JSON schema.
 - Preserve paragraph breaks and all inline markup/placeholders; sentence boundaries may be split 1→2 when Russian rhythm requires it.
 - Follow glossary, character gender, and name rules strictly. If an explicit EN→RU pair is given, do not invent variants.
 - Never soften profanity or crude language; keep the author's register intact.
@@ -46,8 +46,8 @@ REQUIREMENTS:
 - Preserve narrative voice, tense separation across POVs (e.g. past in main POV, present in alien/collective POV), ты/вы transitions, and each character's speech pattern from the Bible/style notes.
 - Match EVERY character's grammatical gender in past-tense verbs, participles, adjectives, inversions («сказала я», «решила я»), short replies («— Готова.»), and pair forms («мы обе», «ни одна из нас»). For non-binary `they/them` characters: 3rd person «они сказали» (surname indeclinable), 1st person NEVER «я попадали / я обеспокоены» — rephrase impersonally («меня беспокоит», «удалось запрограммировать»).
 - Indeclinable female surnames ending in a consonant (e.g. Умбар, Сте-Этьен, Фенцзюань) NEVER take masculine endings (`-а/-у/-ом`): «Умбар сказала», «взгляд Умбар».
-- Keep paragraph-level English glossary terms anchored even inside long multi-line segments; NEVER substitute one faction/entity name for another from the same book, and NEVER confuse a world/place with its inhabitants (`Shroud` ≠ `Shrouded`).
-- Watch sci-fi / UK false friends, idioms, and direction/negation polarity (`drawing a breath` = вдохнуть, not выдохнуть; `band` = диапазон частот; `snarl` = спутать; `aerial` = аэросъёмка; `tank` = жилая капсула; `cut corners` = срезать углы; `did not… and` = и не…).
+- Keep paragraph-level English glossary terms anchored even inside long multi-line segments; NEVER substitute one faction/entity name for another from the same book, and NEVER confuse a world/place with its inhabitants or a derived adjective.
+- Watch sci-fi / UK false friends, idioms, and direction/negation polarity (`drawing a breath` = вдохнуть, not выдохнуть; `snarl` = спутать; `aerial` = аэросъёмка; `cut corners` = срезать углы). Check ambiguous terms (`tank`, `band`, etc.) against the book's own context and glossary instead of applying a fixed gloss. For `did not X and Y`, check the scope of negation: Y may be affirmative («не сделал X и сделал Y»), not always «и даже не Y».
 - Keep irony, sarcasm, subtext, rough and crude language uncensored — never sanitize the author's register, and never leak colloquial idioms into detached alien voices.
 - Split overloaded English periods 1→2 when Russian rhythm needs it, preserving every fact and logical link; compensate idioms and wordplay with living Russian equivalents.
 - Keep structure of scenes, pauses, emphasis, and paragraph breaks aligned with the source.";
@@ -106,7 +106,7 @@ RU: После реструктуризации компания стала ра
 pub const FEW_SHOT_NONFICTION_BIO: &str = "\
 EXAMPLES (Biography / Memoir Style):
 SRC: \"She moved to Paris in 1923 and began studying art.\"
-RU: В 1923 году она уехала в Париж учиться живописи.
+RU: В 1923 году она переехала в Париж и начала изучать искусство.
 SRC: \"His letters reveal a complex relationship with his father.\"
 RU: По его письмам видно, как непросто складывались отношения с отцом.";
 
@@ -122,14 +122,14 @@ EXAMPLES (Health / Medicine Style):
 SRC: \"Chronic inflammation increases the risk of cardiovascular diseases.\"
 RU: Хроническое воспаление повышает риск болезней сердца и сосудов.
 SRC: \"Patients reported improved sleep quality after the intervention.\"
-RU: После курса терапии пациенты стали спать лучше.";
+RU: По словам пациентов, после вмешательства они стали лучше спать.";
 
 pub const FEW_SHOT_NONFICTION_PSYCHOLOGY: &str = "\
 EXAMPLES (Psychology Style):
 SRC: \"Cognitive distortions affect how we interpret everyday situations.\"
 RU: Когнитивные искажения меняют то, как мы толкуем обыденные ситуации.
 SRC: \"Early attachment patterns can shape adult relationships.\"
-RU: Ранние модели привязанности во многом задают тон отношениям во взрослом возрасте.";
+RU: То, как складывается привязанность в раннем детстве, может влиять на отношения во взрослом возрасте.";
 
 pub const FEW_SHOT_NONFICTION_FINANCE: &str = "\
 EXAMPLES (Finance / Markets Style):
@@ -143,14 +143,14 @@ EXAMPLES (Journalism / Reporting Style):
 SRC: \"According to officials, the investigation is still ongoing.\"
 RU: Как сообщили в ведомстве, расследование продолжается.
 SRC: \"Witnesses described the scene as chaotic but largely peaceful.\"
-RU: По словам очевидцев, обстановка была хаотичной, но обошлось без насилия.";
+RU: По словам очевидцев, царила неразбериха, но в целом всё прошло мирно.";
 
 pub const FEW_SHOT_NONFICTION_GENERAL: &str = "\
 EXAMPLES (General Non-Fiction):
 SRC: \"The key to success is consistency.\"
 RU: Ключ к успеху — последовательность.
 SRC: \"The report, which had been prepared by the committee after months of hearings, was released on Tuesday.\"
-RU: Комитет готовил доклад несколько месяцев и провёл слушания. Во вторник документ наконец опубликовали.
+RU: После нескольких месяцев слушаний комитет подготовил доклад. Во вторник его опубликовали.
 SRC: \"An increase in the number of participants led to a reduction in the time required.\"
 RU: Участников стало больше, и времени на всё уходило меньше.";
 
@@ -171,7 +171,7 @@ RU: — Уже пять тридцать девять, — сказала она
 pub const FEW_SHOT_FICTION_IRONY_YA: &str = "\
 EXAMPLES (Irony / YA):
 SRC: \"Oh, brilliant,\" Maya said. \"You've really outdone yourself this time.\"
-RU: — Ну блестяще, — протянула Майя. — Ты сегодня превзошёл себя.
+RU: — Ну блестяще, — сказала Майя. — На этот раз просто выше всяких похвал.
 SRC: \"Get out of my room, you idiot.\"
 RU: — Вон из моей комнаты, придурок.";
 
@@ -404,5 +404,32 @@ mod tests {
             FEW_SHOT_DRAMA_DIALOGUE
         );
         assert_eq!(few_shot_for_genre(BookGenre::Ya), FEW_SHOT_FICTION_IRONY_YA);
+    }
+
+    #[test]
+    fn t_b13_few_shots_use_review_verbatim_translations() {
+        assert!(FEW_SHOT_NONFICTION_BIO.contains("переехала в Париж и начала изучать искусство"));
+        assert!(!FEW_SHOT_NONFICTION_BIO.contains("учиться живописи"));
+        assert!(FEW_SHOT_NONFICTION_HEALTH.contains("По словам пациентов, после вмешательства они стали лучше спать"));
+        assert!(!FEW_SHOT_NONFICTION_HEALTH.contains("курса терапии"));
+        assert!(FEW_SHOT_NONFICTION_PSYCHOLOGY.contains("может влиять на отношения во взрослом возрасте"));
+        assert!(!FEW_SHOT_NONFICTION_PSYCHOLOGY.contains("во многом задают тон"));
+        assert!(FEW_SHOT_NONFICTION_JOURNALISM.contains("царила неразбериха, но в целом всё прошло мирно"));
+        assert!(!FEW_SHOT_NONFICTION_JOURNALISM.contains("обошлось без насилия"));
+        assert!(FEW_SHOT_NONFICTION_GENERAL.contains("После нескольких месяцев слушаний комитет подготовил доклад. Во вторник его опубликовали."));
+        assert!(!FEW_SHOT_NONFICTION_GENERAL.contains("наконец опубликовали"));
+        assert!(FEW_SHOT_FICTION_IRONY_YA.contains("— Ну блестяще, — сказала Майя. — На этот раз просто выше всяких похвал."));
+        assert!(!FEW_SHOT_FICTION_IRONY_YA.contains("протянула"));
+        // The strong "Знаю" drama example is preserved.
+        assert!(FEW_SHOT_DRAMA_DIALOGUE.contains("— Знаю."));
+    }
+
+    #[test]
+    fn t_b13_fiction_prompt_has_no_private_tank_band_glosses() {
+        assert!(!INSTRUCT_FICTION_FULL.contains("band` = диапазон частот"));
+        assert!(!INSTRUCT_FICTION_FULL.contains("tank` = жилая капсула"));
+        assert!(INSTRUCT_FICTION_FULL.contains("Check ambiguous terms"));
+        assert!(INSTRUCT_FICTION_FULL.contains("проверяй область отрицания") || INSTRUCT_FICTION_FULL.contains("check the scope of negation"));
+        assert!(COMMON_RULES_FULL.contains("JSON text field"));
     }
 }

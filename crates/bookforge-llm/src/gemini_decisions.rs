@@ -116,14 +116,15 @@ pub struct TranslationDecisionReport {
     pub gender_error: f64,
     pub glossary_violation: f64,
     pub style_score: f64, // 0..3
-    /// Authorial voice / anti-generalization axis (`F21`); falls back to
-    /// `style_score` when the endpoint does not return it.
+    /// Authorial voice / anti-generalization axis (`F21`). `None` means the
+    /// endpoint did not evaluate it — never silently copied from `style_score`.
     #[serde(default)]
-    pub voice_score: f64, // 0..3
+    pub voice_score: Option<f64>, // 0..3
     /// Probability that RU contains a literal idiom calque, pun loss, false
-    /// friend, or missed literary allusion (`0..1`).
+    /// friend, or missed literary allusion (`0..1`). `None` means not evaluated
+    /// — never silently treated as `0.0`.
     #[serde(default)]
-    pub literal_idiom_or_missed_allusion: f64,
+    pub literal_idiom_or_missed_allusion: Option<f64>,
     pub needs_patch: f64,
     pub input_tokens: u64,
 }
@@ -131,19 +132,22 @@ pub struct TranslationDecisionReport {
 impl TranslationDecisionReport {
     /// One calibrated aggregate: `max` over the clamped probability axes plus
     /// the clamped `style_score` axis. Any non-finite input fails closed.
+    /// Missing optional axes are skipped (not evaluated), never treated as 0.0.
     pub fn has_issue(&self, min_risk: f64, min_style: f64) -> bool {
-        let clamps = [
+        let mut clamps = vec![
             self.has_omission,
             self.has_hallucination,
             self.gender_error,
             self.glossary_violation,
-            self.literal_idiom_or_missed_allusion,
             self.needs_patch,
         ];
+        if let Some(value) = self.literal_idiom_or_missed_allusion {
+            clamps.push(value);
+        }
         if !min_risk.is_finite()
             || !min_style.is_finite()
             || !self.style_score.is_finite()
-            || !self.voice_score.is_finite()
+            || self.voice_score.is_some_and(|value| !value.is_finite())
             || clamps.iter().any(|value| !value.is_finite())
         {
             return true;
@@ -153,36 +157,77 @@ impl TranslationDecisionReport {
             .map(|value| value.clamp(0.0, 1.0))
             .fold(0.0_f64, f64::max);
         let style = self.style_score.clamp(0.0, 3.0);
-        let voice = self.voice_score.clamp(0.0, 3.0);
         let min_risk = min_risk.clamp(0.0, 1.0);
         let min_style = min_style.clamp(0.0, 3.0);
         // `voice_score` runs lower on neutral/short headings and transitions
         // than `style_quality`; keep a looser floor so clean prose isn't
         // over-flagged (calibrated from live Mercy of Gods pilot: 51/53).
         let min_voice = (min_style - 0.7).clamp(0.0, 3.0);
-        risk >= min_risk
-            || (min_style > 0.0 && (style < min_style || (min_voice > 0.0 && voice < min_voice)))
-            || self.literal_idiom_or_missed_allusion.clamp(0.0, 1.0) >= 0.70
+        let style_flag = min_style > 0.0
+            && (style < min_style
+                || self
+                    .voice_score
+                    .is_some_and(|value| min_voice > 0.0 && value.clamp(0.0, 3.0) < min_voice));
+        let idiom_flag = self
+            .literal_idiom_or_missed_allusion
+            .is_some_and(|value| value.clamp(0.0, 1.0) >= 0.70);
+        risk >= min_risk || style_flag || idiom_flag
     }
 
     /// STYLE-06: route a long artistic paragraph with a dry voice
     /// (`voice_score < 1.8`) to Helium, excluding headings/short replies.
     pub fn wants_helium_idiom_review(&self, word_count: usize, is_heading_or_short: bool) -> bool {
-        self.literal_idiom_or_missed_allusion.is_finite()
-            && (self.literal_idiom_or_missed_allusion >= 0.70
-                || (!is_heading_or_short && word_count >= 50 && self.voice_score < 1.8))
+        let idiom_hit = self
+            .literal_idiom_or_missed_allusion
+            .is_some_and(|value| value.is_finite() && value >= 0.70);
+        let dry_voice = self
+            .voice_score
+            .is_some_and(|value| value.is_finite() && value < 1.8);
+        idiom_hit || (!is_heading_or_short && word_count >= 50 && dry_voice)
+    }
+
+    pub fn voice_evaluated(&self) -> bool {
+        self.voice_score.is_some()
+    }
+
+    pub fn idiom_evaluated(&self) -> bool {
+        self.literal_idiom_or_missed_allusion.is_some()
+    }
+
+    /// Optional axes the endpoint did not evaluate (coverage accounting).
+    pub fn missing_axes(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.voice_score.is_none() {
+            out.push("voice_score");
+        }
+        if self.literal_idiom_or_missed_allusion.is_none() {
+            out.push("literal_idiom_or_missed_allusion");
+        }
+        out
+    }
+
+    /// Fraction of the 8 decision axes that were actually evaluated.
+    pub fn coverage(&self) -> f64 {
+        let optional = usize::from(self.voice_score.is_some())
+            + usize::from(self.literal_idiom_or_missed_allusion.is_some());
+        (6 + optional) as f64 / 8.0
     }
 
     pub fn summary(&self) -> String {
+        let fmt_opt = |value: Option<f64>| {
+            value
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".to_string())
+        };
         format!(
-            "style={:.2}/3 voice={:.2}/3 omission={:.2} halluc={:.2} gender={:.2} glossary={:.2} idiom={:.2} needs_patch={:.2}",
+            "style={:.2}/3 voice={}/3 omission={:.2} halluc={:.2} gender={:.2} glossary={:.2} idiom={} needs_patch={:.2}",
             self.style_score,
-            self.voice_score,
+            fmt_opt(self.voice_score),
             self.has_omission,
             self.has_hallucination,
             self.gender_error,
             self.glossary_violation,
-            self.literal_idiom_or_missed_allusion,
+            fmt_opt(self.literal_idiom_or_missed_allusion),
             self.needs_patch
         )
     }
@@ -480,26 +525,26 @@ pub(crate) fn parse_translation_decision(
         }
     };
     let voice_score = match resp.answers.get("voice_score").and_then(|a| a.score) {
-        Some(value) if value.is_finite() => value,
+        Some(value) if value.is_finite() => Some(value),
         Some(_) => {
             return Err(LlmError::InvalidResponse(
                 "decision response has non-finite `voice_score`".to_string(),
             ));
         }
-        None => style_score,
+        None => None,
     };
     let literal_idiom_or_missed_allusion = match resp
         .answers
         .get("literal_idiom_or_missed_allusion")
         .and_then(|a| a.noul)
     {
-        Some(value) if value.is_finite() => value,
+        Some(value) if value.is_finite() => Some(value),
         Some(_) => {
             return Err(LlmError::InvalidResponse(
                 "decision response has non-finite `literal_idiom_or_missed_allusion`".to_string(),
             ));
         }
-        None => 0.0,
+        None => None,
     };
     Ok(TranslationDecisionReport {
         has_omission: required_noul(resp, "has_omission")?,
@@ -606,8 +651,8 @@ mod tests {
             gender_error: probabilities[2],
             glossary_violation: probabilities[3],
             style_score,
-            voice_score: style_score,
-            literal_idiom_or_missed_allusion: 0.0,
+            voice_score: Some(style_score),
+            literal_idiom_or_missed_allusion: Some(0.0),
             needs_patch: probabilities[4],
             input_tokens: 0,
         }
@@ -667,22 +712,66 @@ mod tests {
             gender_error: 0.16,
             glossary_violation: 0.02,
             style_score: 2.24,
-            voice_score: 1.76,
-            literal_idiom_or_missed_allusion: 0.0,
+            voice_score: Some(1.76),
+            literal_idiom_or_missed_allusion: Some(0.0),
             needs_patch: 0.09,
             input_tokens: 0,
         };
         assert!(!pilot_heading.has_issue(0.55, 2.2));
         let flat_voice = TranslationDecisionReport {
-            voice_score: 1.40,
+            voice_score: Some(1.40),
             ..pilot_heading
         };
         assert!(flat_voice.has_issue(0.55, 2.2));
         let missed_idiom = TranslationDecisionReport {
-            literal_idiom_or_missed_allusion: 0.72,
+            literal_idiom_or_missed_allusion: Some(0.72),
             ..pilot_heading
         };
         assert!(missed_idiom.has_issue(0.55, 2.2));
+    }
+
+    #[test]
+    fn t_b20_missing_voice_and_idiom_are_not_evaluated() {
+        let parsed = parse_translation_decision(&complete_answers_json()).expect("complete ok");
+        assert_eq!(parsed.voice_score, None);
+        assert_eq!(parsed.literal_idiom_or_missed_allusion, None);
+        assert!(!parsed.voice_evaluated());
+        assert!(!parsed.idiom_evaluated());
+        assert_eq!(
+            parsed.missing_axes(),
+            vec!["voice_score", "literal_idiom_or_missed_allusion"]
+        );
+        assert!((parsed.coverage() - 0.75).abs() < 1e-9);
+        assert!(parsed.summary().contains("voice=n/a"), "{}", parsed.summary());
+        assert!(parsed.summary().contains("idiom=n/a"), "{}", parsed.summary());
+        // Missing voice is neither copied from style_score (2.9) nor 0.0.
+        assert_ne!(parsed.voice_score, Some(2.9));
+        assert_ne!(parsed.voice_score, Some(0.0));
+        assert_ne!(parsed.literal_idiom_or_missed_allusion, Some(0.0));
+        assert!(!parsed.has_issue(0.55, 2.2));
+        assert!(!parsed.wants_helium_idiom_review(100, false));
+
+        // A response with voice_score but no idiom axis reports 7/8 coverage.
+        let mut with_voice = complete_answers_json();
+        with_voice
+            .answers
+            .insert(
+                "voice_score".to_string(),
+                DecisionAnswer {
+                    kind: "score".to_string(),
+                    noul: None,
+                    choice: None,
+                    score: Some(1.5),
+                    confidence: 0.8,
+                    probabilities: HashMap::new(),
+                },
+            );
+        let parsed = parse_translation_decision(&with_voice).expect("voice ok");
+        assert_eq!(parsed.voice_score, Some(1.5));
+        assert_eq!(parsed.literal_idiom_or_missed_allusion, None);
+        assert_eq!(parsed.missing_axes(), vec!["literal_idiom_or_missed_allusion"]);
+        assert!((parsed.coverage() - 0.875).abs() < 1e-9);
+        assert!(parsed.wants_helium_idiom_review(100, false));
     }
 
     #[test]

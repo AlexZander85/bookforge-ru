@@ -33,6 +33,12 @@ where
     P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
 {
     translations.sort_by_key(|t| t.ordinal);
+    // W2-03/BF-14: heading reconciliation ran inside the translation engine
+    // after per-segment checkpoints were saved. Sync any rewritten block text
+    // to SQLite through the narrow text-update path (no attempts bump, no
+    // error/status reset, no QA findings wipe).
+    let _ = sync_persisted_translation_text(store, &job.id, run_config, translations);
+    let mut review_failed = false;
 
     let pause_signal = run_config.pause_signal.clone().unwrap_or_default();
     let mut controlled_run_config = run_config.clone();
@@ -189,11 +195,14 @@ where
 
     // D1/F01/F64: the coherent `--ru-full` editorial stage runs BEFORE the
     // final EPUB publication, with ledger observer + cancellation attached.
-    if cli_args.ru_full {
+    let mut review_report: Option<crate::commands::ru_qa::ReviewJobReport> = None;
+    if cli_args.ru_full && !snapshot.finalize.ru_review_complete {
+        let review_args = ru_review_stage_args_from_translate(cli_args);
         match apply_ru_full_review_stage(
             provider,
             cancel_token,
-            cli_args,
+            &review_args,
+            segments,
             translations,
             store,
             job,
@@ -205,7 +214,12 @@ where
         )
         .await
         {
-            Ok(_) => {}
+            Ok(report) => {
+                snapshot.finalize.ru_review_complete = true;
+                snapshot.finalize.ru_full = true;
+                review_report = Some(report);
+                store.update_job_config_snapshot(&job.id, snapshot)?;
+            }
             Err(err) => {
                 if let Some(reason) = ledger.budget_exceeded_reason() {
                     crate::accounting::finalize_budget_exceeded_stop(
@@ -226,13 +240,15 @@ where
                     crate::exit_code::request(crate::exit_code::INTERRUPTED);
                     return Ok(());
                 }
+                review_failed = true;
+                record_review_stage_failure(store, &job.id, segments, &err);
                 if human_stdout_enabled(cli_args.ui) {
                     eprintln!(
-                        "warn: automatic ru-qa review-job failed for job {}: {err}",
+                        "error: automatic ru-qa review-job failed for job {}: {err}",
                         job.id
                     );
                 } else {
-                    tracing::warn!(
+                    tracing::error!(
                         job_id = %job.id,
                         error = %err,
                         "automatic ru-qa review-job failed"
@@ -243,12 +259,18 @@ where
     }
 
     // LIT-09/F09: safe Russian typography is applied after translation and
-    // after any surgical review patches, before the EPUB is published.
-    if bookforge_llm::is_russian_target(&config.target_language) {
-        let changed = apply_russian_postprocess_to_translations(translations);
+    // after any surgical review patches, before the EPUB is published. Only
+    // provider-succeeded segments are eligible; fallback source blocks and
+    // needs_review/failed rows must never be rewritten into successes.
+    if bookforge_llm::is_russian_target(&config.target_language)
+        && !snapshot.finalize.typography_complete
+    {
+        let changed = apply_russian_postprocess_to_translations(translations, segments);
         if !changed.is_empty() {
             persist_corrected_translations(store, &job.id, run_config, translations, &changed)?;
         }
+        snapshot.finalize.typography_complete = true;
+        store.update_job_config_snapshot(&job.id, snapshot)?;
     }
 
     // The performance report reads the JSONL log while the reporter is still running.
@@ -286,10 +308,18 @@ where
     }
     if cli_args.ru_full {
         let passport_path = config.output.with_extension("passport.json");
+        let passport_context = crate::commands::ru_qa::PassportReviewContext {
+            report: review_report.as_ref(),
+            review_failed,
+            ru_syntax_model: None,
+        };
         if let Err(err) = crate::commands::ru_qa::write_epub_passport(
             &job.input_path,
             &config.output,
             &passport_path,
+            store,
+            job,
+            &passport_context,
         ) {
             tracing::warn!(
                 job_id = %job.id,
@@ -301,6 +331,9 @@ where
     let summary = store
         .summary(&job.id)?
         .ok_or_else(|| anyhow::anyhow!("job '{}' summary unavailable", job.id))?;
+    if review_failed {
+        let _ = store.mark_job_needs_review(&job.id);
+    }
     reconfigure::clear_overrides_for_job(&job.id)?;
     progress.emit(bookforge_core::ProgressEvent::ArtifactWritten {
         path: config.output.display().to_string(),
@@ -317,13 +350,78 @@ where
         timestamp_ms: bookforge_core::progress::now_ms(),
     });
 
-    // UI-21: finishing with unresolved segments is not a clean success. The
-    // artifacts are written, but scripts can distinguish this outcome from 0.
-    if summary.failed > 0 || summary.needs_review > 0 {
+    // UI-21: finishing with unresolved segments or a failed automatic review
+    // is not a clean success. The artifacts are written, but scripts can
+    // distinguish this outcome from 0.
+    if review_failed || summary_finished_with_failures(&summary, review_failed) {
         crate::exit_code::request(crate::exit_code::COMPLETED_WITH_FAILURES);
     }
 
     Ok(())
+}
+
+/// A completed run is only a clean success when every segment is resolved and
+/// the persisted job status agrees (`needs_review`/`failed` -> exit 3).
+pub(crate) fn summary_finished_with_failures(
+    summary: &bookforge_store::JobSummary,
+    extra_failure: bool,
+) -> bool {
+    extra_failure
+        || summary.failed > 0
+        || summary.needs_review > 0
+        || matches!(summary.status.as_str(), "needs_review" | "failed")
+}
+
+pub(crate) fn record_review_stage_failure(
+    store: &JobStore,
+    job_id: &str,
+    segments: &[Segment],
+    error: &anyhow::Error,
+) {
+    let Some(segment) = segments.first() else {
+        return;
+    };
+    let message = format!("automatic ru-qa review-job failed: {error}");
+    let input = bookforge_store::EditorialQaFindingInput {
+        segment_id: &segment.id.0,
+        block_id: segment.block_ids.first().map(|id| id.0.as_str()),
+        kind: "review_failed",
+        severity: "high",
+        message: &message,
+        source_excerpt: None,
+        translation_excerpt: None,
+        suggested_translation: None,
+        reviewer_model: Some("bookforge-ru-qa"),
+    };
+    let _ = store.replace_editorial_findings_in_namespace(
+        job_id,
+        "editorial_review_job",
+        &[input],
+    );
+}
+
+pub(crate) struct RuReviewStageArgs<'a> {
+    pub double_check_provider: Option<&'a str>,
+    pub double_check_model: Option<&'a str>,
+    pub double_check_base_url: Option<&'a str>,
+    pub double_check_api_key_env: Option<&'a str>,
+    pub double_check_reasoning: Option<bookforge_core::ReasoningMode>,
+    pub decision_judge: bool,
+    pub gemini_proxy: Option<&'a str>,
+    pub human_stdout: bool,
+}
+
+fn ru_review_stage_args_from_translate(cli_args: &TranslateArgs) -> RuReviewStageArgs<'_> {
+    RuReviewStageArgs {
+        double_check_provider: cli_args.double_check_provider.as_deref(),
+        double_check_model: cli_args.double_check_model.as_deref(),
+        double_check_base_url: cli_args.double_check_base_url.as_deref(),
+        double_check_api_key_env: cli_args.double_check_api_key_env.as_deref(),
+        double_check_reasoning: cli_args.double_check_reasoning,
+        decision_judge: cli_args.decision_judge,
+        gemini_proxy: cli_args.gemini_proxy.as_deref(),
+        human_stdout: human_stdout_enabled(cli_args.ui),
+    }
 }
 
 /// D1/F01: run the coherent RU editorial stage (pure-Rust QA + screener +
@@ -333,7 +431,8 @@ where
 pub(crate) async fn apply_ru_full_review_stage<P>(
     provider: &P,
     cancel_token: &tokio_util::sync::CancellationToken,
-    cli_args: &TranslateArgs,
+    review: &RuReviewStageArgs<'_>,
+    segments: &[Segment],
     translations: &mut [SegmentTranslation],
     store: &JobStore,
     job: &JobRecord,
@@ -351,8 +450,8 @@ where
         ru_syntax_model: None,
         do_semantic: true,
         do_patch: true,
-        do_decision: run_config.provider != "mock" && cli_args.decision_judge,
-        gemini_proxy: cli_args.gemini_proxy.as_deref(),
+        do_decision: run_config.provider != "mock" && review.decision_judge,
+        gemini_proxy: review.gemini_proxy,
         min_confidence: 0.65,
         min_risk: 0.55,
         min_style: 2.2,
@@ -363,24 +462,25 @@ where
         decision_endpoint_override: None,
         patch_batch_token_target: None,
         decision_scope: crate::commands::ru_qa::DecisionScope::Targeted,
+        automatic_review: true,
         enable_spell_batch: true,
-        is_nonfiction: false,
+        is_nonfiction: is_nonfiction_for_review(run_config, snapshot),
     };
     let review_endpoint = ReviewEndpoint {
-        provider: cli_args.double_check_provider.as_deref(),
-        model: cli_args.double_check_model.as_deref(),
-        base_url: cli_args.double_check_base_url.as_deref(),
-        api_key_env: cli_args.double_check_api_key_env.as_deref(),
+        provider: review.double_check_provider,
+        model: review.double_check_model,
+        base_url: review.double_check_base_url,
+        api_key_env: review.double_check_api_key_env,
     };
     let primary_observed = provider
         .clone()
         .attach_attempt_observer(review_observer.clone());
-    let post_changed = apply_russian_postprocess_to_translations(translations);
+    let post_changed = apply_russian_postprocess_to_translations(translations, segments);
     if !post_changed.is_empty() {
         persist_corrected_translations(store, &job.id, run_config, translations, &post_changed)?;
     }
     let outcome = if review_endpoint.is_overridden() {
-        let review_reasoning = cli_args
+        let review_reasoning = review
             .double_check_reasoning
             .unwrap_or(settings.provider.reasoning_mode);
         let (review_provider, review_config) = configured_review_provider::<P>(
@@ -389,7 +489,7 @@ where
             run_config,
             review_endpoint,
             review_reasoning,
-            cli_args.gemini_proxy.as_deref(),
+            review.gemini_proxy,
             cancel_token.clone(),
             review_observer,
         )?;
@@ -416,21 +516,45 @@ where
         )
         .await?
     };
-    let changed = apply_review_patches_to_translations(translations, &outcome.applied_patches);
+    let changed =
+        apply_review_patches_to_translations(translations, &outcome.applied_patches, segments);
     if !changed.is_empty() {
         // Persist patched segments without wiping unrelated findings in the
         // review namespace on unpatched segments.
         persist_corrected_translations(store, &job.id, run_config, translations, &changed)?;
     }
-    for line in ru_full_review_stdout_lines(
-        cli_args.ui,
-        &job.id,
-        &outcome.report,
-        outcome.report.rusyntax_on,
-    ) {
-        println!("{line}");
+    if review.human_stdout {
+        for line in ru_full_review_stdout_lines(
+            crate::progress::UiMode::Auto,
+            &job.id,
+            &outcome.report,
+            outcome.report.rusyntax_on,
+        ) {
+            println!("{line}");
+        }
     }
     Ok(outcome.report)
+}
+
+fn is_nonfiction_for_review(
+    run_config: &TranslationRunConfig,
+    snapshot: &RunConfigSnapshot,
+) -> bool {
+    run_config
+        .style
+        .as_ref()
+        .and_then(|style| style.sheet.as_ref().and_then(|sheet| sheet.genre))
+        .or_else(|| {
+            snapshot
+                .finalize
+                .style_sheet
+                .as_ref()
+                .and_then(|sheet| sheet.genre)
+        })
+        .or_else(|| {
+            bookforge_llm::ru_prompts::genre_from_style_block(&snapshot.style_rendered_block)
+        })
+        .is_some_and(bookforge_core::style::BookGenre::is_nonfiction)
 }
 
 /// F64: `--ui json` must keep stdout as pure JSONL, so the automatic review
@@ -451,9 +575,18 @@ pub(crate) fn ru_full_review_stdout_lines(
 /// Apply safe Russian typography (`LIT-09`/`F09`) to every translated block.
 pub(crate) fn apply_russian_postprocess_to_translations(
     translations: &mut [SegmentTranslation],
+    segments: &[Segment],
 ) -> Vec<String> {
+    let by_id: std::collections::HashMap<&str, &Segment> = segments
+        .iter()
+        .map(|segment| (segment.id.0.as_str(), segment))
+        .collect();
     let mut changed = std::collections::BTreeSet::new();
     for translation in translations.iter_mut() {
+        let segment = by_id.get(translation.segment_id.0.as_str()).copied();
+        if !translation_editable(translation, segment) {
+            continue;
+        }
         for block in translation.blocks.iter_mut() {
             let fixed = bookforge_ru_qa::postprocess_russian_text(&block.text);
             if fixed != block.text {
@@ -465,10 +598,56 @@ pub(crate) fn apply_russian_postprocess_to_translations(
     changed.into_iter().collect()
 }
 
+/// Editing passes (typography, verified patches) apply only to provider-
+/// succeeded segments that actually carry translated text — never to
+/// needs_review/failed rows or untranslated source fallback blocks.
+fn translation_editable(translation: &SegmentTranslation, segment: Option<&Segment>) -> bool {
+    translation.status == SegmentStatus::Succeeded && !is_source_fallback(translation, segment)
+}
+
+fn is_source_fallback(translation: &SegmentTranslation, segment: Option<&Segment>) -> bool {
+    let Some(segment) = segment else {
+        return false;
+    };
+    if translation.blocks.is_empty() {
+        return true;
+    }
+    if segment.source.blocks.is_empty() {
+        return translation
+            .blocks
+            .iter()
+            .all(|block| block.text == segment.source.text);
+    }
+    let mut compared = 0usize;
+    for block in &translation.blocks {
+        let Some(source) = segment
+            .source
+            .blocks
+            .iter()
+            .find(|source| source.block_id == block.block_id)
+        else {
+            if !block.text.trim().is_empty() {
+                return false;
+            }
+            continue;
+        };
+        if block.text != source.text {
+            return false;
+        }
+        compared += 1;
+    }
+    compared > 0
+}
+
 pub(crate) fn apply_review_patches_to_translations(
     translations: &mut [SegmentTranslation],
     patches: &[crate::commands::ru_qa::AppliedBlockPatch],
+    segments: &[Segment],
 ) -> Vec<String> {
+    let by_id: std::collections::HashMap<&str, &Segment> = segments
+        .iter()
+        .map(|segment| (segment.id.0.as_str(), segment))
+        .collect();
     let mut changed = std::collections::BTreeSet::new();
     for patch in patches {
         let Some(translation) = translations
@@ -477,6 +656,10 @@ pub(crate) fn apply_review_patches_to_translations(
         else {
             continue;
         };
+        let segment = by_id.get(translation.segment_id.0.as_str()).copied();
+        if !translation_editable(translation, segment) {
+            continue;
+        }
         let Some(block) = translation
             .blocks
             .iter_mut()
@@ -913,7 +1096,7 @@ pub(crate) fn persist_corrected_translations(
             continue;
         };
         let joined = translation.joined_text();
-        store.save_translation(SaveTranslation {
+        store.update_translation_text(SaveTranslation {
             job_id,
             segment_id: &translation.segment_id.0,
             translated_text: &joined,
@@ -929,6 +1112,43 @@ pub(crate) fn persist_corrected_translations(
     }
 
     Ok(())
+}
+
+/// Sync in-memory block text that differs from the saved rows (for example
+/// heading-memory reconciliation performed after per-segment checkpoints)
+/// through the narrow text-update path. Succeeded segments only; status,
+/// attempts, error and QA findings are preserved.
+pub(crate) fn sync_persisted_translation_text(
+    store: &JobStore,
+    job_id: &str,
+    config: &TranslationRunConfig,
+    translations: &[SegmentTranslation],
+) -> Result<usize> {
+    let stored = store.load_block_translations(job_id)?;
+    let mut saved: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::with_capacity(stored.len());
+    for block in stored {
+        saved.insert((block.segment_id, block.block_id), block.text);
+    }
+    let mut changed_segments = Vec::new();
+    for translation in translations {
+        if translation.status != SegmentStatus::Succeeded {
+            continue;
+        }
+        let differs = translation.blocks.iter().any(|block| {
+            saved
+                .get(&(translation.segment_id.0.clone(), block.block_id.0.clone()))
+                .is_none_or(|stored_text| stored_text != &block.text)
+        });
+        if differs {
+            changed_segments.push(translation.segment_id.0.clone());
+        }
+    }
+    if changed_segments.is_empty() {
+        return Ok(0);
+    }
+    persist_corrected_translations(store, job_id, config, translations, &changed_segments)?;
+    Ok(changed_segments.len())
 }
 
 pub(crate) async fn qa_reviews_for_mode_with_max_output_tokens<P>(
@@ -1193,12 +1413,167 @@ mod suspicious_tests {
             "translate_segment",
             SegmentStatus::Succeeded,
         )];
-        let changed = apply_russian_postprocess_to_translations(&mut translations);
+        let changed = apply_russian_postprocess_to_translations(
+            &mut translations,
+            std::slice::from_ref(&segment),
+        );
         assert_eq!(changed, vec!["typo".to_string()]);
         assert_eq!(
             translations[0].blocks[0].text,
             "— Привет… Он любит свою работу."
         );
+    }
+
+    #[test]
+    fn exit_status_flags_counts_job_status_and_review_failure() {
+        let clean = bookforge_store::JobSummary {
+            id: "job".to_string(),
+            status: "succeeded".to_string(),
+            total_segments: 2,
+            succeeded: 2,
+            ..Default::default()
+        };
+        assert!(!summary_finished_with_failures(&clean, false));
+        assert!(summary_finished_with_failures(&clean, true));
+
+        let failed = bookforge_store::JobSummary {
+            failed: 1,
+            ..clean.clone()
+        };
+        assert!(summary_finished_with_failures(&failed, false));
+
+        let needs_review = bookforge_store::JobSummary {
+            needs_review: 1,
+            ..clean.clone()
+        };
+        assert!(summary_finished_with_failures(&needs_review, false));
+
+        let status_needs_review = bookforge_store::JobSummary {
+            status: "needs_review".to_string(),
+            ..clean.clone()
+        };
+        assert!(summary_finished_with_failures(&status_needs_review, false));
+
+        let status_failed = bookforge_store::JobSummary {
+            status: "failed".to_string(),
+            ..clean
+        };
+        assert!(summary_finished_with_failures(&status_failed, false));
+    }
+
+    #[test]
+    fn sync_persisted_translation_text_updates_only_rewritten_text() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let input = temp.path().join("sync.epub");
+        std::fs::write(&input, b"epub bytes").expect("input writes");
+        let store = JobStore::open(temp.path().join("sync.sqlite")).expect("store opens");
+        let job = store
+            .create_job(CreateJob {
+                input: &input,
+                output: &temp.path().join("out.epub"),
+                source_lang: Some("English"),
+                target_lang: "Italian",
+                provider: "mock",
+                model: "mock-identity",
+                base_url: None,
+                api_key_env: None,
+                book_id: None,
+                series_id: None,
+            })
+            .expect("job creates");
+        let segment = test_segment("sync_seg", 0, "Hello");
+        store
+            .insert_segments(
+                &job.id,
+                std::slice::from_ref(&segment),
+                "v1",
+                "mock",
+                "mock-identity",
+                "ns",
+            )
+            .expect("segments insert");
+        store
+            .save_translation(SaveTranslation {
+                job_id: &job.id,
+                segment_id: &segment.id.0,
+                translated_text: "Старое",
+                blocks: &[BlockTranslation {
+                    block_id: segment.block_ids[0].clone(),
+                    text: "Старое".to_string(),
+                }],
+                provider: "mock",
+                model: "mock-identity",
+                prompt_version: "v1",
+                input_tokens: Some(1),
+                input_cached_tokens: Some(0),
+                output_tokens: Some(1),
+                tokens_estimated: false,
+            })
+            .expect("translation saves");
+        let before = store.segment_records(&job.id).expect("records");
+        let mut translation = test_translation(
+            &segment,
+            "Новое",
+            "translate_segment",
+            SegmentStatus::Succeeded,
+        );
+        translation.blocks[0].text = "Новое".to_string();
+        let updated = sync_persisted_translation_text(
+            &store,
+            &job.id,
+            &test_run_config(),
+            std::slice::from_ref(&translation),
+        )
+        .expect("sync succeeds");
+        assert_eq!(updated, 1);
+        let stored = store
+            .load_block_translations(&job.id)
+            .expect("blocks load");
+        assert_eq!(stored[0].text, "Новое");
+        let after = store.segment_records(&job.id).expect("records");
+        assert_eq!(after[0].status, "succeeded");
+        assert_eq!(after[0].attempts, before[0].attempts);
+        assert_eq!(after[0].error, before[0].error);
+        // Second sync is a no-op.
+        let again = sync_persisted_translation_text(
+            &store,
+            &job.id,
+            &test_run_config(),
+            std::slice::from_ref(&translation),
+        )
+        .expect("sync succeeds");
+        assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn postprocess_skips_needs_review_and_source_fallback_segments() {
+        let source = test_segment("broken", 0, "It was snowing...");
+        let mut translations = vec![test_translation(
+            &source,
+            "It was snowing...",
+            "translate_segment",
+            SegmentStatus::NeedsReview,
+        )];
+        let changed = apply_russian_postprocess_to_translations(
+            &mut translations,
+            std::slice::from_ref(&source),
+        );
+        assert!(changed.is_empty());
+        assert_eq!(translations[0].blocks[0].text, "It was snowing...");
+
+        let mut fallback = vec![test_translation(
+            &source,
+            "It was snowing...",
+            "translate_segment",
+            SegmentStatus::Succeeded,
+        )];
+        fallback[0].blocks[0].text = source.source.text.clone();
+        let changed = apply_russian_postprocess_to_translations(
+            &mut fallback,
+            std::slice::from_ref(&source),
+        );
+        assert!(changed.is_empty());
+        assert_eq!(fallback[0].blocks[0].text, source.source.text);
     }
 
     #[test]

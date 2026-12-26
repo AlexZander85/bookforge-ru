@@ -49,9 +49,12 @@ use bookforge_core::segment::{compute_cache_namespace, compute_cache_namespace_v
 use super::translate::mark_job_finished;
 use super::translate::{
     CacheContext, CheckpointRunContext, FallbackPassConfig, ProgressRequestProvider,
-    apply_cached_translations, apply_double_check_corrections, job_was_stopped, mock_mode,
-    persist_corrected_translations, print_stopped_resume_hint,
-    qa_reviews_for_mode_with_max_output_tokens, run_checkpointed_translation, run_fallback_pass,
+    RuReviewStageArgs, apply_cached_translations, apply_double_check_corrections,
+    apply_ru_full_review_stage, apply_russian_postprocess_to_translations, job_was_stopped,
+    mock_mode, persist_corrected_translations, print_stopped_resume_hint,
+    qa_reviews_for_mode_with_max_output_tokens, record_review_stage_failure,
+    run_checkpointed_translation, run_fallback_pass, summary_finished_with_failures,
+    sync_persisted_translation_text,
 };
 
 #[derive(Debug, Args)]
@@ -856,7 +859,7 @@ async fn run_pipeline(
         progress.clone(),
     );
 
-    if !pending_segments.is_empty() {
+    let fresh_translations = if !pending_segments.is_empty() {
         match job.provider.as_str() {
             "mock" => {
                 let provider =
@@ -906,8 +909,14 @@ async fn run_pipeline(
                 .await
             }
             provider => anyhow::bail!("cannot resume unsupported provider '{provider}'"),
-        }?;
-    }
+        }?
+    } else {
+        Vec::new()
+    };
+    // BF-14: heading-memory reconciliation ran inside the engine after the
+    // per-segment checkpoints; sync any rewritten text without bumping
+    // attempts or resetting status/error.
+    let _ = sync_persisted_translation_text(store, &job.id, &run_config, &fresh_translations);
     if let Some(reason) = ledger.budget_exceeded_reason() {
         crate::accounting::finalize_budget_exceeded_stop(store, &job.id, &reason, print_stdout)?;
         return Ok(());
@@ -1064,7 +1073,6 @@ async fn run_pipeline(
         )?;
         snapshot.finalize.double_check_complete = true;
         store.update_job_config_snapshot(&job.id, snapshot)?;
-        stored_blocks = store.load_block_translations(&job.id)?;
         if matches!(
             control_poller
                 .wait_until_running_or_stopped(&pause_signal)
@@ -1074,6 +1082,89 @@ async fn run_pipeline(
             return Ok(());
         }
     }
+    // BF-03: the `--ru-full` editorial stage, Russian typography and the
+    // acceptance passport are part of the shared finalization. A resume that
+    // interrupted before them must run them exactly once (flags persisted in
+    // the snapshot prevent double application).
+    let mut review_failed = false;
+    let mut review_report: Option<crate::commands::ru_qa::ReviewJobReport> = None;
+    if snapshot.finalize.ru_full && !snapshot.finalize.ru_review_complete {
+        let provider = build_resume_provider(job, snapshot, &settings, stop_cancel_token.clone())?;
+        let dc = snapshot.settings.double_check.clone();
+        let review_args = RuReviewStageArgs {
+            double_check_provider: args
+                .double_check_provider
+                .as_deref()
+                .or(dc.provider.as_deref()),
+            double_check_model: args.double_check_model.as_deref().or(dc.model.as_deref()),
+            double_check_base_url: args
+                .double_check_base_url
+                .as_deref()
+                .or(dc.base_url.as_deref()),
+            double_check_api_key_env: args
+                .double_check_api_key_env
+                .as_deref()
+                .or(dc.api_key_env.as_deref()),
+            double_check_reasoning: dc.reasoning_mode,
+            decision_judge: snapshot.finalize.decision_judge,
+            gemini_proxy: None,
+            human_stdout: print_stdout,
+        };
+        match apply_ru_full_review_stage(
+            &provider,
+            &stop_cancel_token,
+            &review_args,
+            &segments,
+            &mut translations,
+            store,
+            job,
+            &run_config,
+            snapshot,
+            &settings,
+            ledger.observer(bookforge_llm::AttemptPhase::Qa),
+            None,
+        )
+        .await
+        {
+            Ok(report) => {
+                snapshot.finalize.ru_review_complete = true;
+                review_report = Some(report);
+                store.update_job_config_snapshot(&job.id, snapshot)?;
+            }
+            Err(err) => {
+                if let Some(reason) = ledger.budget_exceeded_reason() {
+                    crate::accounting::finalize_budget_exceeded_stop(
+                        store,
+                        &job.id,
+                        &reason,
+                        print_stdout,
+                    )?;
+                    return Ok(());
+                }
+                if stop_cancel_token.is_cancelled() || pause_signal.is_stopped() {
+                    return Ok(());
+                }
+                review_failed = true;
+                record_review_stage_failure(store, &job.id, &segments, &err);
+                tracing::error!(
+                    job_id = %job.id,
+                    error = %err,
+                    "automatic ru-qa review-job failed on resume"
+                );
+            }
+        }
+    }
+    if bookforge_llm::is_russian_target(&snapshot.target_language)
+        && !snapshot.finalize.typography_complete
+    {
+        let changed = apply_russian_postprocess_to_translations(&mut translations, &segments);
+        if !changed.is_empty() {
+            persist_corrected_translations(store, &job.id, &run_config, &translations, &changed)?;
+        }
+        snapshot.finalize.typography_complete = true;
+        store.update_job_config_snapshot(&job.id, snapshot)?;
+    }
+    stored_blocks = store.load_block_translations(&job.id)?;
     // The performance report reads the JSONL log while the reporter is still running.
     progress.flush().await?;
     let block_translations = rebuild_block_translations(&segments, &stored_blocks, &translations);
@@ -1162,13 +1253,121 @@ async fn run_pipeline(
         );
     }
 
-    // UI-21: completing with unresolved segments is not a clean success; the
-    // output EPUB is rebuilt, but scripts must be able to tell the difference.
-    if summary.failed > 0 || summary.needs_review > 0 {
+    if snapshot.finalize.ru_full {
+        let passport_path = artifact.with_extension("passport.json");
+        let passport_context = crate::commands::ru_qa::PassportReviewContext {
+            report: review_report.as_ref(),
+            review_failed,
+            ru_syntax_model: None,
+        };
+        if let Err(err) = crate::commands::ru_qa::write_epub_passport(
+            &job.input_path,
+            &artifact,
+            &passport_path,
+            store,
+            &job,
+            &passport_context,
+        ) {
+            tracing::warn!(
+                job_id = %job.id,
+                error = %err,
+                "ru-full acceptance passport write failed on resume"
+            );
+        }
+    }
+    if review_failed {
+        let _ = store.mark_job_needs_review(&job.id);
+    }
+
+    // UI-21: completing with unresolved segments or a failed automatic review
+    // is not a clean success; the output EPUB is rebuilt, but scripts must be
+    // able to tell the difference.
+    if summary_finished_with_failures(&summary, review_failed) {
         crate::exit_code::request(crate::exit_code::COMPLETED_WITH_FAILURES);
     }
 
     Ok(())
+}
+
+#[derive(Clone)]
+enum ResumeProvider {
+    Mock(MockProvider),
+    OpenAi(OpenAiCompatibleProvider),
+}
+
+impl bookforge_llm::LlmProvider for ResumeProvider {
+    async fn complete(
+        &self,
+        request: bookforge_llm::CompletionRequest,
+    ) -> std::result::Result<bookforge_llm::CompletionResponse, bookforge_llm::LlmError> {
+        match self {
+            Self::Mock(provider) => provider.complete(request).await,
+            Self::OpenAi(provider) => provider.complete(request).await,
+        }
+    }
+
+    fn capabilities(&self) -> bookforge_llm::ProviderCapabilities {
+        match self {
+            Self::Mock(provider) => provider.capabilities(),
+            Self::OpenAi(provider) => provider.capabilities(),
+        }
+    }
+
+    fn is_reasoning(&self) -> bool {
+        match self {
+            Self::Mock(provider) => provider.is_reasoning(),
+            Self::OpenAi(provider) => provider.is_reasoning(),
+        }
+    }
+
+    fn quota_fallback_used(&self) -> bool {
+        match self {
+            Self::Mock(provider) => provider.quota_fallback_used(),
+            Self::OpenAi(provider) => provider.quota_fallback_used(),
+        }
+    }
+}
+
+impl crate::accounting::AttachAttemptObserver for ResumeProvider {
+    fn attach_attempt_observer(
+        self,
+        observer: Arc<dyn bookforge_llm::WireAttemptObserver>,
+    ) -> Self {
+        match self {
+            Self::Mock(provider) => Self::Mock(
+                crate::accounting::AttachAttemptObserver::attach_attempt_observer(
+                    provider, observer,
+                ),
+            ),
+            Self::OpenAi(provider) => Self::OpenAi(
+                crate::accounting::AttachAttemptObserver::attach_attempt_observer(
+                    provider, observer,
+                ),
+            ),
+        }
+    }
+}
+
+/// Build the job's primary provider for the resumed RU review stage.
+fn build_resume_provider(
+    job: &JobRecord,
+    snapshot: &RunConfigSnapshot,
+    settings: &ResolvedRunSettings,
+    cancel_token: tokio_util::sync::CancellationToken,
+) -> Result<ResumeProvider> {
+    match job.provider.as_str() {
+        "mock" => Ok(ResumeProvider::Mock(MockProvider::new(
+            mock_mode(&snapshot.model),
+            &snapshot.target_language,
+        ))),
+        provider if bookforge_core::providers::is_supported_cloud_provider(provider) => {
+            let provider_config = openai_compatible_config(job, snapshot, settings)?;
+            Ok(ResumeProvider::OpenAi(
+                OpenAiCompatibleProvider::new_with_cancel(provider_config, cancel_token)?,
+            ))
+        }
+        provider => anyhow::bail!("cannot resume unsupported provider '{provider}'"),
+    }
 }
 
 /// Publish the job's saved checkpoint totals after the resume's cache scan, so
@@ -1346,7 +1545,8 @@ fn snapshot_context_run_config(snapshot: &RunConfigSnapshot) -> ContextRunConfig
 }
 
 fn style_run_config_from_snapshot(snapshot: &RunConfigSnapshot) -> Option<StyleRunConfig> {
-    if snapshot.style_rendered_block.is_empty() {
+    let sheet = snapshot.finalize.style_sheet.clone();
+    if snapshot.style_rendered_block.is_empty() && sheet.is_none() {
         None
     } else {
         Some(StyleRunConfig {
@@ -1354,8 +1554,9 @@ fn style_run_config_from_snapshot(snapshot: &RunConfigSnapshot) -> Option<StyleR
             fingerprint: snapshot.style_fingerprint.clone(),
             genre: bookforge_llm::ru_prompts::genre_from_style_block(
                 &snapshot.style_rendered_block,
-            ),
-            sheet: None,
+            )
+            .or_else(|| sheet.as_ref().and_then(|sheet| sheet.genre)),
+            sheet,
         })
     }
 }
@@ -3265,6 +3466,31 @@ mod tests {
             .expect("a compatible resume should run");
         assert!(!control.exists());
         assert_eq!(job_status(&fixture), "succeeded");
+    }
+
+    #[test]
+    fn style_run_config_from_snapshot_restores_full_sheet_and_ru_flags() {
+        use bookforge_core::style::built_in_style_for_target;
+        let mut fixture = resume_fixture(TranslationProfile::V1Fast.resolve(), 1);
+        let sheet = built_in_style_for_target("Russian").expect("built-in Russian sheet");
+        fixture.snapshot.style_fingerprint = "ru-style".to_string();
+        fixture.snapshot.style_rendered_block = "=== Active style guide ===".to_string();
+        fixture.snapshot.finalize.style_sheet = Some(sheet.clone());
+        fixture.snapshot.finalize.ru_full = true;
+        fixture.snapshot.finalize.typography_complete = true;
+        fixture.snapshot.finalize.ru_review_complete = true;
+        fixture
+            .store
+            .update_job_config_snapshot(&fixture.job.id, &fixture.snapshot)
+            .expect("snapshot should persist");
+        let loaded = fixture
+            .store
+            .load_job_config_snapshot(&fixture.job.id)
+            .expect("snapshot load")
+            .expect("snapshot exists");
+        assert!(loaded.finalize.ru_full);
+        let restored = style_run_config_from_snapshot(&loaded).expect("style run config");
+        assert_eq!(restored.sheet, Some(sheet));
     }
 
     fn resume_fixture(settings: ResolvedRunSettings, segment_count: usize) -> ResumeFixture {

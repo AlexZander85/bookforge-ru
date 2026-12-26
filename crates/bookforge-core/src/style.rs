@@ -328,7 +328,31 @@ pub struct StyleSheet {
     pub indeclinable_female_names: Vec<String>,
 }
 
-/// Match a chapter title or href against `pov_map` (`|`-separated patterns, case-insensitive).
+fn token_boundary_matches(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let begin = start + offset;
+        let end = begin + needle.len();
+        let before_ok = haystack[..begin]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Match a chapter title or href against `pov_map` (`|`-separated patterns,
+/// case-insensitive) on token boundaries, preferring the most specific
+/// (longest) matched pattern. `Chapter 1` never matches `Chapter 10` and
+/// `LIGHT` never matches `FLIGHT`.
 pub fn active_pov_for_chapter<'a>(
     sheet: &'a StyleSheet,
     section_label: &str,
@@ -337,12 +361,20 @@ pub fn active_pov_for_chapter<'a>(
     if label.is_empty() {
         return None;
     }
-    sheet.pov_map.iter().find(|rule| {
-        rule.chapter_pattern.split('|').any(|pat| {
-            let p = pat.trim().to_lowercase();
-            !p.is_empty() && label.contains(&p)
-        })
-    })
+    let mut best: Option<(usize, &'a PovRule)> = None;
+    for rule in &sheet.pov_map {
+        for pat in rule.chapter_pattern.split('|') {
+            let pattern = pat.trim().to_lowercase();
+            if pattern.is_empty() || !token_boundary_matches(&label, &pattern) {
+                continue;
+            }
+            let specificity = pattern.chars().count();
+            if best.is_none_or(|(best_specificity, _)| specificity > best_specificity) {
+                best = Some((specificity, rule));
+            }
+        }
+    }
+    best.map(|(_, rule)| rule)
 }
 
 /// Effective narrator gender for a chapter, preferring `pov_map` over global `narrator_gender`.
@@ -1342,6 +1374,81 @@ mod tests {
             BookGenre::from_hint("health psychology")
                 .unwrap()
                 .is_nonfiction()
+        );
+    }
+
+    #[test]
+    fn active_pov_matches_token_boundaries_and_prefers_most_specific() {
+        let mut book = sheet(GlossaryScopeKind::Book, "Russian");
+        book.pov_map = vec![
+            PovRule {
+                chapter_pattern: "Chapter 1".to_string(),
+                narrator: Some("first".to_string()),
+                ..Default::default()
+            },
+            PovRule {
+                chapter_pattern: "Chapter 10".to_string(),
+                narrator: Some("tenth".to_string()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            active_pov_for_chapter(&book, "Chapter 10 ch10.xhtml")
+                .and_then(|pov| pov.narrator.as_deref()),
+            Some("tenth")
+        );
+        assert_eq!(
+            active_pov_for_chapter(&book, "Chapter 1 ch01.xhtml")
+                .and_then(|pov| pov.narrator.as_deref()),
+            Some("first")
+        );
+        assert!(
+            active_pov_for_chapter(&book, "Chapter 100 ch100.xhtml").is_none(),
+            "Chapter 1 must not match inside Chapter 100"
+        );
+
+        book.pov_map = vec![
+            PovRule {
+                chapter_pattern: "LIGHT".to_string(),
+                narrator: Some("light".to_string()),
+                ..Default::default()
+            },
+            PovRule {
+                chapter_pattern: "1.1 LIGHT".to_string(),
+                narrator: Some("specific".to_string()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            active_pov_for_chapter(&book, "FLIGHT f2.xhtml")
+                .and_then(|pov| pov.narrator.as_deref()),
+            None,
+            "LIGHT must not match inside FLIGHT"
+        );
+        assert_eq!(
+            active_pov_for_chapter(&book, "1.1 LIGHT l1.xhtml")
+                .and_then(|pov| pov.narrator.as_deref()),
+            Some("specific"),
+            "the most specific (longest) pattern wins"
+        );
+
+        book.pov_map = vec![
+            PovRule {
+                chapter_pattern: "AB".to_string(),
+                narrator: Some("first-tie".to_string()),
+                ..Default::default()
+            },
+            PovRule {
+                chapter_pattern: "CD".to_string(),
+                narrator: Some("second-tie".to_string()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            active_pov_for_chapter(&book, "AB CD")
+                .and_then(|pov| pov.narrator.as_deref()),
+            Some("first-tie"),
+            "equal specificity keeps rule order"
         );
     }
 

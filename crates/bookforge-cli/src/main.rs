@@ -193,37 +193,41 @@ fn parse_cli() -> Cli {
 }
 
 async fn run_command(command: Command, cancel_token: CancellationToken) -> Result<()> {
+    // BF-07: large command futures are boxed so the debug Windows build with
+    // the default 1 MiB thread stack never overflows polling the dispatcher.
     match command {
-        Command::Convert(args) => convert::run(args).await,
-        Command::Reflow(args) => reflow::run(args).await,
-        Command::Inspect(args) => inspect::run(args).await,
-        Command::Audiobook(args) => audiobook::run(args, cancel_token).await,
-        Command::Estimate(args) => estimate::run(args).await,
-        Command::Plan(args) => plan::run(args).await,
-        Command::Bible(args) => bible::run(args, cancel_token).await,
-        Command::Translate(args) => translate::run(*args, cancel_token).await,
-        Command::Pause(args) => control_commands::pause(args).await,
-        Command::Reconfigure(args) => reconfigure::run(args).await,
-        Command::Resume(args) => resume::run(args, cancel_token).await,
-        Command::Stop(args) => control_commands::stop(args).await,
-        Command::Correct(args) => correct::run(args).await,
-        Command::Review(args) => review::run(args).await,
-        Command::EditorialReview(args) => editorial_review::run(args, cancel_token).await,
-        Command::RuQa(args) => ru_qa::run(args).await,
-        Command::IngestFlags(args) => ingest_flags::run(args).await,
-        Command::Glossary(args) => glossary::run(args).await,
-        Command::Retry(args) => retry::run(args, cancel_token).await,
-        Command::Validate(args) => validate::run(args).await,
-        Command::Benchmark(args) => translate::run_benchmark(*args).await,
-        Command::Doctor(args) => doctor::run(args).await,
-        Command::Entities(args) => entity::run(args).await,
-        Command::Status(args) => status::run(args).await,
-        Command::Style(args) => style::run(args).await,
-        Command::Tail(args) => tail::run(args).await,
+        Command::Convert(args) => Box::pin(convert::run(args)).await,
+        Command::Reflow(args) => Box::pin(reflow::run(args)).await,
+        Command::Inspect(args) => Box::pin(inspect::run(args)).await,
+        Command::Audiobook(args) => Box::pin(audiobook::run(args, cancel_token)).await,
+        Command::Estimate(args) => Box::pin(estimate::run(args)).await,
+        Command::Plan(args) => Box::pin(plan::run(args)).await,
+        Command::Bible(args) => Box::pin(bible::run(args, cancel_token)).await,
+        Command::Translate(args) => Box::pin(translate::run(*args, cancel_token)).await,
+        Command::Pause(args) => Box::pin(control_commands::pause(args)).await,
+        Command::Reconfigure(args) => Box::pin(reconfigure::run(args)).await,
+        Command::Resume(args) => Box::pin(resume::run(args, cancel_token)).await,
+        Command::Stop(args) => Box::pin(control_commands::stop(args)).await,
+        Command::Correct(args) => Box::pin(correct::run(args)).await,
+        Command::Review(args) => Box::pin(review::run(args)).await,
+        Command::EditorialReview(args) => {
+            Box::pin(editorial_review::run(args, cancel_token)).await
+        }
+        Command::RuQa(args) => Box::pin(ru_qa::run(args)).await,
+        Command::IngestFlags(args) => Box::pin(ingest_flags::run(args)).await,
+        Command::Glossary(args) => Box::pin(glossary::run(args)).await,
+        Command::Retry(args) => Box::pin(retry::run(args, cancel_token)).await,
+        Command::Validate(args) => Box::pin(validate::run(args)).await,
+        Command::Benchmark(args) => Box::pin(translate::run_benchmark(*args)).await,
+        Command::Doctor(args) => Box::pin(doctor::run(args)).await,
+        Command::Entities(args) => Box::pin(entity::run(args)).await,
+        Command::Status(args) => Box::pin(status::run(args)).await,
+        Command::Style(args) => Box::pin(style::run(args)).await,
+        Command::Tail(args) => Box::pin(tail::run(args)).await,
         #[cfg(feature = "tui")]
-        Command::Watch(args) => watch::run(args).await,
+        Command::Watch(args) => Box::pin(watch::run(args)).await,
         #[cfg(feature = "serve")]
-        Command::Serve(args) => serve::run(args).await,
+        Command::Serve(args) => Box::pin(serve::run(args)).await,
     }
 }
 

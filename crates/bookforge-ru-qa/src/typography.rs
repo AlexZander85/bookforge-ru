@@ -5,8 +5,9 @@ use crate::{MqmDimension, RuQaFinding, Severity};
 use regex::Regex;
 use std::sync::LazyLock;
 
-static DIALOGUE_HYPHEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)(^|[ \t]+)-([^0-9\s—\-])").expect("valid regex"));
+static DIALOGUE_HYPHEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^([ \t]*)-([A-ZА-ЯЁ«"„]|[A-Za-zА-Яа-яЁё]{2})"#).expect("valid regex")
+});
 static CALQUE_MAN_WHO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"был\s+человеком\s*,?\s+который").expect("valid regex"));
 static CALQUE_BECAME_MAN_WHO: LazyLock<Regex> =
@@ -17,7 +18,9 @@ static EXTRA_NEWLINES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\n{3,}").expect("valid regex"));
 static COLLAPSE_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("valid regex"));
 static INVISIBLE_UNICODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\u{200b}\u{200c}\u{200d}\u{feff}\u{2060}\u{200e}\u{200f}\u{0300}\u{0301}]")
+    // Combining acute/grave accents (`\u{0300}`/`\u{0301}`) are intentionally
+    // preserved: they carry lexical stress (`за́мок` vs `замо́к`).
+    Regex::new(r"[\u{200b}\u{200c}\u{200d}\u{feff}\u{2060}\u{200e}\u{200f}]")
         .expect("valid regex")
 });
 static BEZS_PREFIX_RE: LazyLock<Regex> =
@@ -43,7 +46,7 @@ static DIALOGUE_IN_QUOTES_RE: LazyLock<Regex> =
 static CYR_WORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[А-Яа-яЁё]+").expect("valid regex"));
 
-const SPEECH_ATTRIBUTION_VERBS: &[&str] = &[
+pub(crate) const SPEECH_ATTRIBUTION_VERBS: &[&str] = &[
     "сказал",
     "сказала",
     "сказали",
@@ -324,12 +327,6 @@ pub fn postprocess_russian_text_with_yo(text: &str, yo_policy: YoPolicy) -> Stri
         })
         .into_owned();
     out = DIALOGUE_HYPHEN.replace_all(&out, "$1— $2").into_owned();
-    out = CALQUE_MAN_WHO
-        .replace_all(&out, "был тем, кто")
-        .into_owned();
-    out = CALQUE_BECAME_MAN_WHO
-        .replace_all(&out, "стал тем, кто")
-        .into_owned();
     out = SPACE_BEFORE_PUNCT.replace_all(&out, "$1").into_owned();
     out = out.replace("...", "…");
     out = normalize_quotes(&out);
@@ -531,6 +528,20 @@ pub fn check_typography(text: &str) -> Vec<TypographyIssue> {
             snippet: m.as_str().chars().take(120).collect(),
         });
     }
+    // Advisory only: `был человеком, который` / `стал человеком, который`
+    // are calques, but rewriting them unconditionally changes meaning.
+    if let Some(m) = CALQUE_MAN_WHO.find(text) {
+        issues.push(TypographyIssue {
+            code: "HINT-CALQUE-MAN-WHO",
+            snippet: m.as_str().to_string(),
+        });
+    }
+    if let Some(m) = CALQUE_BECAME_MAN_WHO.find(text) {
+        issues.push(TypographyIssue {
+            code: "HINT-CALQUE-BECAME-MAN-WHO",
+            snippet: m.as_str().to_string(),
+        });
+    }
     issues
 }
 
@@ -550,6 +561,38 @@ fn latin_name_pair_usable(latin: &str, cyrillic: &str) -> bool {
             .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '\'')
 }
 
+/// Common English words that double as given names/surnames. Auto-replacing
+/// them blindly (`Rose` → `Роуз`) corrupts ordinary prose, so they stay
+/// advisory-only (`check_latin_name_leaks` still flags them).
+const AMBIGUOUS_LATIN_COMMON_WORDS: &[&str] = &[
+    "angel", "art", "bill", "bob", "carter", "chase", "cole", "cody", "dawn", "dean", "drew",
+    "dylan", "faith", "frank", "glen", "grace", "grant", "hope", "hunter", "jack", "joy", "kyle",
+    "lance", "logan", "mark", "mason", "may", "miles", "neil", "page", "parker", "paul", "reed",
+    "river", "rose", "sean", "seth", "stone", "storm", "summer", "todd", "tyler", "wade",
+    "walker", "ward", "wayne", "will", "winter",
+];
+
+fn latin_name_pair_ambiguous(latin: &str, pairs: &[(String, String)], text: &str) -> bool {
+    let key = latin.trim().to_lowercase();
+    if AMBIGUOUS_LATIN_COMMON_WORDS.contains(&key.as_str()) {
+        return true;
+    }
+    let mut canonicals: Vec<String> = pairs
+        .iter()
+        .filter(|(l, _)| l.trim().to_lowercase() == key)
+        .map(|(_, c)| c.trim().to_lowercase())
+        .collect();
+    canonicals.sort();
+    canonicals.dedup();
+    if canonicals.len() > 1 {
+        return true;
+    }
+    // If the lowercase form already occurs in the text, the capitalized token
+    // may be a sentence-initial common word rather than the proper name.
+    Regex::new(&format!(r"(?u)\b{}\b", regex::escape(&key)))
+        .is_ok_and(|re| re.is_match(text))
+}
+
 /// Safe post-processing for exact Nominative Latin name leaks (`Garveneer` →
 /// `Гарвенир`). Only pairs with a Cyrillic canonical name and a Latin key of
 /// at least 6 characters are eligible; oblique forms such as `Garveneerа` or
@@ -562,6 +605,9 @@ pub fn fix_latin_name_leaks(text: &str, pairs: &[(String, String)]) -> String {
     let mut out = text.to_string();
     for (latin, cyrillic) in pairs {
         if !latin_name_pair_usable(latin, cyrillic) {
+            continue;
+        }
+        if latin_name_pair_ambiguous(latin, pairs, text) {
             continue;
         }
         let key = latin.trim();
@@ -654,7 +700,7 @@ mod tests {
     fn audit_typography_fixes_bezs_accent_german_quotes_and_inline() {
         assert_eq!(
             postprocess_russian_text("В безсветной бездне я его наду́ю."),
-            "В\u{00a0}бессветной бездне я его надую."
+            "В\u{00a0}бессветной бездне я его наду́ю."
         );
         assert_eq!(
             postprocess_russian_text("Он сказал: „Спецпроектов“."),
@@ -759,5 +805,54 @@ mod tests {
         // Short Latin keys (< 6) are never touched.
         let short = vec![("Pod".to_string(), "Капсула".to_string())];
         assert_eq!(fix_latin_name_leaks("Pod here.", &short), "Pod here.");
+    }
+
+    #[test]
+    fn t_a03_dialogue_hyphen_strict_accents_and_calque_hints() {
+        let untouched = "Ключ -v, выражение -x, число -20 и за́мок.";
+        assert_eq!(postprocess_russian_text(untouched), untouched);
+        assert_eq!(
+            postprocess_russian_text("-Привет, — сказал он."),
+            "— Привет,\u{00a0}— сказал он."
+        );
+        let man = "Он был человеком, который знал.";
+        assert_eq!(postprocess_russian_text(man), man);
+        let hints = check_typography(man);
+        assert!(
+            hints.iter().any(|i| i.code == "HINT-CALQUE-MAN-WHO"),
+            "{hints:?}"
+        );
+        // Idempotency: a second pass must be byte-identical.
+        for sample in [untouched, "-Привет, — сказал он.", man] {
+            let once = postprocess_russian_text(sample);
+            assert_eq!(postprocess_russian_text(&once), once, "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn t_a03_ambiguous_latin_names_are_not_auto_replaced() {
+        let conflicting = vec![
+            ("Garveneer".to_string(), "Гарвенир".to_string()),
+            ("Garveneer".to_string(), "Гарвенира".to_string()),
+        ];
+        assert_eq!(
+            fix_latin_name_leaks("Мы вернулись на Garveneer.", &conflicting),
+            "Мы вернулись на Garveneer."
+        );
+        let common = vec![("Rose".to_string(), "Роуз".to_string())];
+        assert_eq!(
+            fix_latin_name_leaks("Rose looked at the rose.", &common),
+            "Rose looked at the rose."
+        );
+        assert_eq!(
+            fix_latin_name_leaks("Rose smiled.", &common),
+            "Rose smiled."
+        );
+        // Unambiguous invented names still get fixed.
+        let unique = vec![("Garveneer".to_string(), "Гарвенир".to_string())];
+        assert_eq!(
+            fix_latin_name_leaks("Мы вернулись на Garveneer.", &unique),
+            "Мы вернулись на Гарвенир."
+        );
     }
 }

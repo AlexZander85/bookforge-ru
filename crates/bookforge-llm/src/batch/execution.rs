@@ -617,6 +617,17 @@ where
             })
             .collect::<HashMap<_, _>>(),
     );
+    // Unified section label (`title + href`) for POV/voice card rendering,
+    // identical to `ru_qa`'s `section_label`.
+    let section_labels = Arc::new(
+        segments
+            .iter()
+            .filter_map(|segment| {
+                let label = segment.metadata.section_label();
+                (!label.trim().is_empty()).then(|| (segment.id.0.clone(), label))
+            })
+            .collect::<HashMap<_, _>>(),
+    );
     let config = Arc::new(config.clone());
     let pause_signal = config.pause_signal.clone();
     let initial_concurrency = config.scheduler.concurrency.max(1);
@@ -770,12 +781,26 @@ where
                 let mut batch = normalized.remove(0);
                 // W2-03: duplicates of already-translated short headings are
                 // answered from the heading memory without a provider call.
+                // BF-12: return every remaining split piece to the queue
+                // BEFORE the heading-memory fast path so an early `continue`
+                // for an all-known-heading chunk can never drop siblings.
+                for extra in normalized.into_iter().rev() {
+                    pending_queue.push_front(extra);
+                }
                 if batch.kind == BatchKind::Translation {
                     let mut cached = Vec::new();
                     {
                         let tm = heading_tm.lock().expect("heading tm lock");
                         batch.items.retain(|item| {
-                            if !heading_tm::is_heading_item(&item.kind, &item.source_text) {
+                            let priority = segments_by_id
+                                .get(item.segment_id.0.as_str())
+                                .map(|segment| heading_tm::segment_section_priority(segment))
+                                .unwrap_or(1);
+                            if !heading_tm::is_heading_item_for_section(
+                                &item.kind,
+                                &item.source_text,
+                                priority,
+                            ) {
                                 return true;
                             }
                             let Some(target) = tm.get(&item.source_text) else {
@@ -844,9 +869,6 @@ where
                     // Children go to the front, ahead of any sibling pieces
                     // the sizer repack already queued, preserving document
                     // order within the section.
-                    for extra in normalized.into_iter().rev() {
-                        pending_queue.push_front(extra);
-                    }
                     for part in split.into_iter().rev() {
                         pending_queue.push_front(part);
                     }
@@ -858,15 +880,13 @@ where
                     .filter_map(|item| compact_retry_attempts_by_item.get(&item.item_id).copied())
                     .max()
                     .unwrap_or(0);
-                for extra in normalized.into_iter().rev() {
-                    pending_queue.push_front(extra);
-                }
                 progress.emit(bookforge_core::ProgressEvent::BatchQueued {
                     batch_id: batch.id.clone(),
                     item_count: batch.items.len(),
                     timestamp_ms: bookforge_core::progress::now_ms(),
                 });
 
+                let edge_context = batch_edge_context(&batch, segments);
                 let provider = provider.clone();
                 let library = library.clone();
                 let config = config.clone();
@@ -875,6 +895,7 @@ where
                 let progress = progress.clone();
                 let request_limiter = request_limiter.clone();
                 let section_titles = section_titles.clone();
+                let section_labels = section_labels.clone();
                 let pause_signal = pause_signal.clone();
                 let active_requests = active_requests.clone();
                 let in_flight_batches = in_flight_batches.clone();
@@ -1033,6 +1054,8 @@ where
                             context_pairs,
                             validate_source_copy,
                             section_titles: &section_titles,
+                            section_labels: &section_labels,
+                            edge_context: &edge_context,
                             compact_retry_attempt,
                         },
                         announce_request,
@@ -1213,13 +1236,17 @@ where
                     {
                         let mut tm = heading_tm.lock().expect("heading tm lock");
                         for item in &batch.items {
-                            if !heading_tm::is_heading_item(&item.kind, &item.source_text) {
-                                continue;
-                            }
                             let priority = segments_by_id
                                 .get(item.segment_id.0.as_str())
                                 .map(|segment| heading_tm::segment_section_priority(segment))
                                 .unwrap_or(1);
+                            if !heading_tm::is_heading_item_for_section(
+                                &item.kind,
+                                &item.source_text,
+                                priority,
+                            ) {
+                                continue;
+                            }
                             if let Some(translation) = batch_result
                                 .translations
                                 .iter()
@@ -2784,7 +2811,69 @@ pub(super) struct BatchTranslationRequest<'a> {
     pub context_pairs: Vec<crate::scheduler::CompletedContext>,
     pub validate_source_copy: bool,
     pub section_titles: &'a HashMap<String, String>,
+    pub section_labels: &'a HashMap<String, String>,
+    pub edge_context: &'a str,
     pub compact_retry_attempt: usize,
+}
+
+/// L02: short read-only window of up to two EN source blocks immediately
+/// before the first and after the last block of a batch. Rendered into the
+/// user message tail only; never into the cached system prefix.
+fn batch_edge_context(batch: &TranslationBatch, segments: &[Segment]) -> String {
+    let mut ordered_segments: Vec<&Segment> = segments.iter().collect();
+    ordered_segments.sort_by_key(|segment| segment.ordinal);
+    let ordered: Vec<(&Segment, &str, &str)> = ordered_segments
+        .iter()
+        .flat_map(|segment| {
+            segment.source.blocks.iter().map(move |block| {
+                (
+                    *segment,
+                    block.block_id.0.as_str(),
+                    block.text.as_str(),
+                )
+            })
+        })
+        .collect();
+    if ordered.is_empty() {
+        return String::new();
+    }
+    let item_blocks: std::collections::HashSet<&str> = batch
+        .items
+        .iter()
+        .map(|item| item.block_id.0.as_str())
+        .collect();
+    let positions: Vec<usize> = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, block_id, _))| item_blocks.contains(block_id))
+        .map(|(index, _)| index)
+        .collect();
+    let (Some(&first), Some(&last)) = (positions.first(), positions.last()) else {
+        return String::new();
+    };
+    let before_start = first.saturating_sub(2);
+    let after_end = (last + 3).min(ordered.len());
+    let mut window = Vec::new();
+    for (segment, _, text) in &ordered[before_start..first] {
+        if !text.trim().is_empty() {
+            window.push((segment.id.0.as_str(), text.trim()));
+        }
+    }
+    for (segment, _, text) in &ordered[(last + 1).min(ordered.len())..after_end] {
+        if !text.trim().is_empty() {
+            window.push((segment.id.0.as_str(), text.trim()));
+        }
+    }
+    if window.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "READ-ONLY NEIGHBOR CONTEXT (EN; do not translate, use only for speaker/gender continuity):",
+    );
+    for (segment_id, text) in window {
+        out.push_str(&format!("\n[{segment_id}] {text}"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2815,6 +2904,8 @@ async fn translate_one_batch_with_evidence(
         context_pairs,
         validate_source_copy,
         section_titles,
+        section_labels,
+        edge_context,
         compact_retry_attempt,
     } = request;
     let context_block = crate::scheduler::render_context_pairs(&context_pairs);
@@ -2824,6 +2915,11 @@ async fn translate_one_batch_with_evidence(
         .iter()
         .find_map(|item| section_titles.get(&item.segment_id.0))
         .map(String::as_str);
+    let section_label = batch
+        .items
+        .iter()
+        .find_map(|item| section_labels.get(&item.segment_id.0))
+        .map(String::as_str);
     let rendered = match render_batch_prompt_for_section(
         &batch,
         config,
@@ -2831,6 +2927,8 @@ async fn translate_one_batch_with_evidence(
         &context_block,
         compact_retry_attempt,
         section_title,
+        section_label,
+        Some(edge_context),
     ) {
         Ok(rendered) => rendered,
         Err(error) => {

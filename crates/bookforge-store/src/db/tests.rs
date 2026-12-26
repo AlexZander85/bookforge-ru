@@ -987,6 +987,140 @@ fn resumable_segment_ids_includes_failed_retry_pending_and_pending() {
 }
 
 #[test]
+fn resumable_segment_ids_include_user_interrupted_needs_review_only() {
+    let db_path = temp_path("resumable_interrupted.sqlite");
+    let input_path = temp_path("input_interrupted.epub");
+    fs::write(&input_path, b"epub bytes").expect("input fixture should be writable");
+    let store = JobStore::open(&db_path).expect("store should open");
+    let job = store
+        .create_job(CreateJob {
+            input: &input_path,
+            output: &temp_path("output.epub"),
+            source_lang: Some("English"),
+            target_lang: "Russian",
+            provider: "mock",
+            model: "mock-prefix",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .expect("job should be created");
+    let segments = vec![segment("seg_interrupted", 0), segment("seg_review", 1)];
+    store
+        .insert_segments(&job.id, &segments, "v1", "mock", "mock-prefix", "test_ns")
+        .expect("segments should insert");
+    {
+        let conn = store.conn.borrow();
+        conn.execute(
+            "UPDATE segments SET status = 'needs_review', error = ?1 WHERE job_id = ?2 AND id = ?3",
+            params![
+                "batch translation checkpoint failure: provider error: interrupted by user",
+                job.id,
+                "seg_interrupted"
+            ],
+        )
+        .expect("interrupted status should update");
+        conn.execute(
+            "UPDATE segments SET status = 'needs_review', error = ?1 WHERE job_id = ?2 AND id = ?3",
+            params!["validation failed: numeric loss", job.id, "seg_review"],
+        )
+        .expect("review status should update");
+    }
+
+    let ids = store
+        .resumable_segment_ids(&job.id)
+        .expect("resumable ids should load");
+
+    assert_eq!(ids, vec!["seg_interrupted"]);
+    let _ = fs::remove_file(db_path);
+    let _ = fs::remove_file(input_path);
+}
+
+#[test]
+fn update_translation_text_preserves_status_attempts_error_and_findings() {
+    let db_path = temp_path("update_text_guard.sqlite");
+    let input_path = temp_path("input_update_text.epub");
+    fs::write(&input_path, b"epub bytes").expect("input fixture should be writable");
+    let store = JobStore::open(&db_path).expect("store should open");
+    let job = store
+        .create_job(CreateJob {
+            input: &input_path,
+            output: &temp_path("output.epub"),
+            source_lang: Some("English"),
+            target_lang: "Russian",
+            provider: "mock",
+            model: "mock-prefix",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .expect("job should be created");
+    let segments = vec![segment("seg_a", 0)];
+    store
+        .insert_segments(&job.id, &segments, "v1", "mock", "mock-prefix", "test_ns")
+        .expect("segments should insert");
+    store
+        .save_needs_review(SaveNeedsReview {
+            job_id: &job.id,
+            segment_id: "seg_a",
+            preserved_text: "It was snowing...",
+            blocks: &[BlockTranslation {
+                block_id: BlockId("b_000000".to_string()),
+                text: "It was snowing...".to_string(),
+            }],
+            provider: "mock",
+            model: "mock-prefix",
+            prompt_version: "v1",
+            error: "provider error: interrupted by user",
+            input_tokens: Some(5),
+            input_cached_tokens: Some(0),
+            output_tokens: Some(5),
+            tokens_estimated: false,
+        })
+        .expect("needs review save should succeed");
+    let before = store.segment_records(&job.id).expect("records");
+    let before_findings = store.segment_qa_findings(&job.id).expect("findings");
+
+    store
+        .update_translation_text(SaveTranslation {
+            job_id: &job.id,
+            segment_id: "seg_a",
+            translated_text: "It was snowing…",
+            blocks: &[BlockTranslation {
+                block_id: BlockId("b_000000".to_string()),
+                text: "It was snowing…".to_string(),
+            }],
+            provider: "mock",
+            model: "mock-prefix",
+            prompt_version: "v1",
+            input_tokens: Some(999),
+            input_cached_tokens: Some(0),
+            output_tokens: Some(999),
+            tokens_estimated: false,
+        })
+        .expect("text update should succeed");
+
+    let after = store.segment_records(&job.id).expect("records");
+    assert_eq!(after[0].status, "needs_review");
+    assert_eq!(after[0].attempts, before[0].attempts);
+    assert_eq!(after[0].error, before[0].error);
+    let after_findings = store.segment_qa_findings(&job.id).expect("findings");
+    assert_eq!(
+        after_findings.len(),
+        before_findings.len(),
+        "QA findings must survive a text-only update"
+    );
+    let stored = store
+        .load_block_translations(&job.id)
+        .expect("blocks should load");
+    assert_eq!(stored[0].text, "It was snowing…");
+    let _ = fs::remove_file(db_path);
+    let _ = fs::remove_file(input_path);
+}
+
+#[test]
 fn cached_translation_requires_matching_cache_namespace() {
     let db_path = temp_path("ns_match.sqlite");
     let (store, _job, seg) = build_seeded_store_with_translation(&db_path, "ns_one", &["b_000000"]);
@@ -5156,6 +5290,101 @@ fn retry_segments_is_atomic_and_rejects_missing_jobs_without_partial_mutation() 
 
 /// A snapshot whose settings fully match the CLI's `mock`/`mock-prefix` test
 /// jobs, so structured cache identities built from it are stable across tests.
+#[test]
+fn cache_fingerprint_includes_active_pov_card_for_same_source_text() {
+    let db_path = temp_path("pov_fingerprint.sqlite");
+    let input_path = temp_path("pov_fingerprint_input.epub");
+    fs::write(&input_path, b"epub bytes").expect("input fixture should be writable");
+    let store = JobStore::open(&db_path).expect("store opens");
+    let job = store
+        .create_job(CreateJob {
+            input: &input_path,
+            output: &temp_path("pov_fingerprint_output.epub"),
+            source_lang: Some("English"),
+            target_lang: "Russian",
+            provider: "mock",
+            model: "mock-prefix",
+            base_url: None,
+            api_key_env: None,
+            book_id: None,
+            series_id: None,
+        })
+        .expect("job should be created");
+    let mut snapshot = snapshot_fixture();
+    snapshot.target_language = "Russian".to_string();
+    snapshot.style_fingerprint = "same-sheet-fingerprint".to_string();
+    let mut sheet =
+        bookforge_core::style::built_in_style_for_target("Russian").expect("built-in sheet");
+    sheet.pov_map = vec![
+        bookforge_core::style::PovRule {
+            chapter_pattern: "Chapter 1".to_string(),
+            narrator_gender: Some("f".to_string()),
+            ..Default::default()
+        },
+        bookforge_core::style::PovRule {
+            chapter_pattern: "Chapter 2".to_string(),
+            narrator_gender: Some("m".to_string()),
+            ..Default::default()
+        },
+    ];
+    snapshot.finalize.style_sheet = Some(sheet);
+    store
+        .update_job_config_snapshot(&job.id, &snapshot)
+        .expect("snapshot should persist");
+
+    let mut first = segment("seg_one", 0);
+    first.source.text = "I was ready.".to_string();
+    first.source.blocks[0].text = "I was ready.".to_string();
+    first.checksum = "same_source_hash".to_string();
+    first.metadata.section_title = Some("Chapter 1".to_string());
+    first.metadata.section_href = Some("ch1.xhtml".to_string());
+    let mut second = first.clone();
+    second.id = SegmentId("seg_two".to_string());
+    second.metadata.section_title = Some("Chapter 2".to_string());
+    second.metadata.section_href = Some("ch2.xhtml".to_string());
+    let segments = vec![first, second];
+    store
+        .insert_segments(&job.id, &segments, "v1", "mock", "mock-prefix", "pov_ns")
+        .expect("segments should insert");
+
+    let expected = store
+        .expected_cache_fingerprints(
+            &job.id,
+            &segments,
+            &segments,
+            "mock",
+            "mock-prefix",
+            "v1",
+            "pov_ns",
+        )
+        .expect("fingerprints should load");
+    assert_ne!(
+        expected["seg_one"], expected["seg_two"],
+        "same source text under different POV chapters must not share a cache key"
+    );
+    let stamped = store.conn.borrow();
+    let fp_one: String = stamped
+        .query_row(
+            "SELECT cache_fingerprint FROM segments WHERE job_id = ?1 AND id = 'seg_one'",
+            params![job.id],
+            |row| row.get(0),
+        )
+        .expect("stamped fingerprint");
+    let fp_two: String = stamped
+        .query_row(
+            "SELECT cache_fingerprint FROM segments WHERE job_id = ?1 AND id = 'seg_two'",
+            params![job.id],
+            |row| row.get(0),
+        )
+        .expect("stamped fingerprint");
+    assert_eq!(fp_one, expected["seg_one"]);
+    assert_eq!(fp_two, expected["seg_two"]);
+    drop(stamped);
+    drop(store);
+    let _ = fs::remove_file(db_path);
+    let _ = fs::remove_file(input_path);
+}
+
 fn snapshot_fixture() -> RunConfigSnapshot {
     let settings = bookforge_core::TranslationProfile::Balanced.resolve();
     RunConfigSnapshot {

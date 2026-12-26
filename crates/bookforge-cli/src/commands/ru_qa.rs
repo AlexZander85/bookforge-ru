@@ -17,8 +17,8 @@ use bookforge_llm::{
     is_russian_target, judge_pair_semantic, resolve_gemini_proxy,
 };
 use bookforge_ru_qa::{
-    LegacyBible, MasterGlossary, MorphEngine, PassportEvidence, RuFeatureOptions, RuSyntaxChecker,
-    Severity, audit_pair, audit_pair_with_syntax, build_passport_with_evidence,
+    LegacyBible, MasterGlossary, MorphEngine, MqmDimension, PassportEvidence, RuFeatureOptions,
+    RuQaFinding, RuSyntaxChecker, Severity, audit_pair, audit_pair_with_syntax,
     check_adjacent_gender_slips_with_morph, check_book_term_drift,
     check_first_person_gender_slips_with_morph, check_forbidden_variants,
     check_indeclinable_female_surnames, check_latin_name_leaks, check_nonbinary_first_person_slips,
@@ -26,9 +26,10 @@ use bookforge_ru_qa::{
     check_tu_vy_matrix_drift, fix_latin_name_leaks, index_en_candidates, select_best_term_strict,
     verify_bible_genders_en,
 };
+use bookforge_ru_qa::acceptance::{PassportCoverage, build_passport_with_coverage};
 use bookforge_store::{EditorialQaFindingInput, JobStore};
 use clap::{Args, Subcommand};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -678,6 +679,31 @@ fn run_import_master_glossary(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReviewStageCounters {
+    pub planned: usize,
+    pub executed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+impl ReviewStageCounters {
+    fn line(&self) -> String {
+        format!(
+            "planned={} executed={} failed={} skipped={}",
+            self.planned, self.executed, self.failed, self.skipped
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReviewStageCounts {
+    pub decision: ReviewStageCounters,
+    pub semantic_fallback: ReviewStageCounters,
+    pub patch_judge: ReviewStageCounters,
+    pub spell_batch: ReviewStageCounters,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ReviewJobReport {
     pub blocks_audited: usize,
@@ -687,19 +713,24 @@ pub(crate) struct ReviewJobReport {
     pub semantic_status: String,
     pub patch_status: String,
     pub rusyntax_on: bool,
+    pub stages: ReviewStageCounts,
 }
 
 impl ReviewJobReport {
     pub(crate) fn summary_line(&self, job_id: &str, rusyntax_on: bool) -> String {
         format!(
-            "ReviewJob {job_id}: audited {} blocks (rusyntax={}, decision={}, semantic={}, patch={}) -> saved {} findings ({} patches applied) into Review Studio v2",
+            "ReviewJob {job_id}: audited {} blocks (rusyntax={}, decision={}, semantic={}, patch={}) -> saved {} findings ({} patches applied) into Review Studio v2 [decision {}, semantic {}, patch {}, spell {}]",
             self.blocks_audited,
             if rusyntax_on { "ON" } else { "OFF" },
             self.decision_status,
             self.semantic_status,
             self.patch_status,
             self.findings_saved,
-            self.patches_applied
+            self.patches_applied,
+            self.stages.decision.line(),
+            self.stages.semantic_fallback.line(),
+            self.stages.patch_judge.line(),
+            self.stages.spell_batch.line()
         )
     }
 }
@@ -755,6 +786,8 @@ pub(crate) struct ReviewJobOptions<'a> {
     pub patch_batch_token_target: Option<usize>,
     /// `Targeted` audits flagged/risky blocks + 5% control sample; `Full` audits all blocks.
     pub decision_scope: DecisionScope,
+    /// Automatic review keeps the same sample on fallback. Explicit review-job remains exhaustive.
+    pub automatic_review: bool,
     /// Run a single-request dictionary spellcheck on unique `SPELL-UNKNOWN` words via fast provider.
     pub enable_spell_batch: bool,
     /// Suppress literary `KANC`/`GOV`/`STAMP` escalations to Helium on nonfiction books.
@@ -769,6 +802,35 @@ struct ReviewBlock {
     kind: String,
     source: String,
     target: String,
+}
+
+fn review_edit_coverage(blocks: &[ReviewBlock], patches: &[AppliedBlockPatch]) -> String {
+    let changed: HashSet<_> = patches
+        .iter()
+        .map(|p| (&p.segment_id, &p.block_id))
+        .collect();
+    let paragraphs: HashSet<_> = blocks
+        .iter()
+        .filter(|b| {
+            b.section_role == SectionRole::Body
+                && b.kind == "paragraph"
+                && !b.source.trim().is_empty()
+                && !b.target.trim().is_empty()
+        })
+        .map(|b| (&b.segment_id, &b.block_id))
+        .collect();
+    let total = paragraphs.len();
+    if total == 0 {
+        return "review edits: no paired body paragraphs".into();
+    }
+    let count = paragraphs.intersection(&changed).count();
+    let pct = 100.0 * count as f64 / total as f64;
+    let excess = if count > total / 10 {
+        " (above 10% target)"
+    } else {
+        ""
+    };
+    format!("review edits: {count}/{total} body paragraphs ({pct:.1}%){excess}")
 }
 
 struct ReviewFinding {
@@ -1235,6 +1297,7 @@ fn is_copyright_role(role: SectionRole) -> bool {
     matches!(role, SectionRole::Copyright)
 }
 
+#[allow(dead_code)]
 fn is_style_debt_hint_code(code: &str) -> bool {
     matches!(
         code,
@@ -1313,6 +1376,7 @@ fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> Pa
         | "GLOSSARY-FORBIDDEN"
         | "REGISTER-CLASH"
         | "REGISTER-COLLOQUIAL"
+        | "REGISTER-FORBIDDEN"
         | "CALQUE-ABSTRACT"
         | "PAIR-GENDER-SLIP"
         | "ADDRESSEE-GENDER-SLIP"
@@ -1358,8 +1422,72 @@ fn is_risky_prose_for_decision(source: &str, target: &str) -> bool {
     low.contains(" я ") || low.starts_with("я ") || low.contains(" мне ") || low.contains(" меня ")
 }
 
-fn round_robin_by_section(blocks: &[ReviewBlock], candidates: Vec<usize>) -> Vec<usize> {
-    let mut by_section: std::collections::BTreeMap<&str, Vec<usize>> =
+/// Short ironic replies are excluded from the long-paragraph dry-voice gate
+/// but must still reach editorial review on their own signal.
+fn is_short_ironic_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('—')
+        || trimmed.starts_with('«')
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('-'))
+    {
+        return false;
+    }
+    let low = trimmed.to_lowercase();
+    low.contains('!')
+        || low.contains('?')
+        || low.contains('…')
+        || [
+            "блестящ",
+            "конечно",
+            "как же",
+            "ну да",
+            "прекрасн",
+            "замечательн",
+            "спасибо",
+            "ирон",
+            "насмеш",
+        ]
+        .iter()
+        .any(|marker| low.contains(marker))
+}
+
+/// Unified STYLE-06 predicate (`BF-17`/`L11`): the decision report owns the
+/// thresholds (`idiom >= 0.70`, `voice < 1.8`, `words >= 50`); short ironic
+/// replies get their own advisory route.
+fn wants_style06_for_block(
+    block: &ReviewBlock,
+    report: &bookforge_llm::TranslationDecisionReport,
+) -> bool {
+    let word_count = block.target.split_whitespace().count();
+    let is_heading = matches!(
+        block.kind.as_str(),
+        "heading" | "title" | "subtitle" | "page_furniture"
+    );
+    let trimmed = block.target.trim_start();
+    let is_short_reply =
+        word_count < 12 && (trimmed.starts_with('—') || trimmed.starts_with('«'));
+    let short_ironic = is_short_reply && is_short_ironic_reply(&block.target);
+    report.wants_helium_idiom_review(
+        word_count,
+        is_heading || (is_short_reply && !short_ironic),
+    ) || (short_ironic
+        && (report.voice_score.is_some_and(|voice| voice < 1.8)
+            || report
+                .literal_idiom_or_missed_allusion
+                .is_some_and(|literal| literal >= 0.70)))
+}
+
+fn contains_word_case_insensitive(text: &str, word: &str) -> bool {
+    let needle = word.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '\'' | '’')))
+        .any(|token| token.to_lowercase() == needle)
+}
+
+fn round_robin_by_section(blocks: &[ReviewBlock], candidates: Vec<usize>) -> Vec<usize> {    let mut by_section: std::collections::BTreeMap<&str, Vec<usize>> =
         std::collections::BTreeMap::new();
     for idx in candidates {
         by_section
@@ -1416,14 +1544,26 @@ fn select_decision_indices_with_context(
     }
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
-    let flagged = nonempty
+    let flagged: Vec<usize> = nonempty
         .iter()
         .copied()
         .filter(|&idx| substantive_flagged.get(idx).copied().unwrap_or(false))
         .collect();
+    // L08: when flags would consume the whole `cap`, reserve ~10% of the
+    // budget for a random stratified control sample of clean (unflagged)
+    // blocks from every chapter/POV. Inclusion probability stays
+    // `reserved / clean_pool` (proportional stratified sampling).
+    let flagged_count = flagged.len();
+    let clean_pool = nonempty.len().saturating_sub(flagged_count);
+    let reserve = if flagged_count >= cap && clean_pool > 0 && cap >= 10 {
+        (cap / 10).max(1).min(clean_pool)
+    } else {
+        0
+    };
+    let priority_cap = cap.saturating_sub(reserve);
     for idx in round_robin_by_section(blocks, flagged)
         .into_iter()
-        .take(cap)
+        .take(priority_cap)
     {
         seen.insert(idx);
         selected.push(idx);
@@ -1470,7 +1610,7 @@ fn select_decision_indices_with_context(
         }
     }
     for idx in round_robin_by_section(blocks, boosted) {
-        if selected.len() >= cap {
+        if selected.len() >= priority_cap {
             break;
         }
         if seen.insert(idx) {
@@ -1499,7 +1639,7 @@ fn select_decision_indices_with_context(
         }
     }
     for idx in round_robin_by_section(blocks, boundary_or_ratio) {
-        if selected.len() >= cap {
+        if selected.len() >= priority_cap {
             break;
         }
         if seen.insert(idx) {
@@ -1512,7 +1652,7 @@ fn select_decision_indices_with_context(
         .filter(|&idx| is_risky_prose_for_decision(&blocks[idx].source, &blocks[idx].target))
         .collect();
     for idx in round_robin_by_section(blocks, risky) {
-        if selected.len() >= cap {
+        if selected.len() >= priority_cap {
             break;
         }
         if seen.insert(idx) {
@@ -1522,38 +1662,178 @@ fn select_decision_indices_with_context(
     let clean: Vec<_> = nonempty
         .iter()
         .copied()
-        .filter(|idx| !seen.contains(idx))
+        .filter(|idx| !seen.contains(idx) && !substantive_flagged.get(*idx).copied().unwrap_or(false))
         .collect();
-    let slots = clean
-        .len()
-        .div_ceil(20)
-        .min(cap.saturating_sub(selected.len()));
+    let remaining_slots = cap.saturating_sub(selected.len());
+    let slots = if reserve > 0 {
+        reserve.min(remaining_slots).min(clean.len())
+    } else {
+        clean.len().div_ceil(20).min(remaining_slots)
+    };
     if slots > 0 {
-        let mut covered: HashSet<_> = selected.iter().map(|&i| &blocks[i].section_label).collect();
-        let mut samples = Vec::new();
-        for &idx in &clean {
-            if covered.insert(&blocks[idx].section_label) {
-                samples.push(idx);
+        let covered_labels: HashSet<&str> = selected
+            .iter()
+            .map(|&idx| blocks[idx].section_label.as_str())
+            .collect();
+        let sampled = stratified_clean_sample(
+            blocks,
+            &clean,
+            slots,
+            style_sheet,
+            &covered_labels,
+        );
+        for idx in sampled {
+            if seen.insert(idx) {
+                selected.push(idx);
             }
         }
-        // Keep the existing 5% budget, giving short uncovered chapters first choice.
-        let step = samples.len().max(slots);
-        for i in 0..slots.min(samples.len()) {
-            let idx = samples[i * step / slots];
-            seen.insert(idx);
-            selected.push(idx);
-        }
-        let spare = slots.saturating_sub(samples.len());
-        selected.extend(
-            clean
-                .into_iter()
+    }
+    if reserve > 0 && selected.len() < cap {
+        for idx in round_robin_by_section(
+            blocks,
+            nonempty
+                .iter()
+                .copied()
                 .filter(|idx| !seen.contains(idx))
-                .step_by(20)
-                .take(spare),
-        );
+                .collect(),
+        ) {
+            if selected.len() >= cap {
+                break;
+            }
+            if seen.insert(idx) {
+                selected.push(idx);
+            }
+        }
     }
     selected.sort_unstable();
     selected
+}
+
+fn stable_hash_u64(value: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn stratified_clean_sample(
+    blocks: &[ReviewBlock],
+    clean: &[usize],
+    slots: usize,
+    style_sheet: Option<&bookforge_core::style::StyleSheet>,
+    covered_labels: &HashSet<&str>,
+) -> Vec<usize> {
+    if clean.is_empty() || slots == 0 {
+        return Vec::new();
+    }
+    let mut by_stratum: std::collections::BTreeMap<(String, String), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for &idx in clean {
+        let block = &blocks[idx];
+        let pov = style_sheet
+            .and_then(|sheet| {
+                bookforge_core::style::active_pov_for_chapter(sheet, &block.section_label)
+            })
+            .map(|rule| rule.chapter_pattern.clone())
+            .unwrap_or_default();
+        by_stratum
+            .entry((block.section_label.clone(), pov))
+            .or_default()
+            .push(idx);
+    }
+    let mut strata: Vec<((String, String), Vec<usize>)> = by_stratum.into_iter().collect();
+    for (_, stratum) in &mut strata {
+        stratum.sort_by_key(|idx| {
+            stable_hash_u64(&format!(
+                "{}:{}",
+                blocks[*idx].segment_id, blocks[*idx].block_id
+            ))
+        });
+    }
+    strata.sort_by(|left, right| {
+        let left_covered = covered_labels.contains(left.0 .0.as_str());
+        let right_covered = covered_labels.contains(right.0 .0.as_str());
+        left_covered
+            .cmp(&right_covered)
+            .then_with(|| stable_hash_u64(&left.0 .0).cmp(&stable_hash_u64(&right.0 .0)))
+            .then_with(|| left.0 .1.cmp(&right.0 .1))
+    });
+    if slots < strata.len() {
+        return strata
+            .iter()
+            .take(slots)
+            .filter_map(|(_, stratum)| stratum.first().copied())
+            .collect();
+    }
+    let total = clean.len() as f64;
+    let quota = slots as f64;
+    let mut assignment: Vec<usize> = vec![0; strata.len()];
+    let mut assigned = 0usize;
+    // First give every POV/chapter stratum one slot when the budget allows.
+    for (i, (_, stratum)) in strata.iter().enumerate() {
+        if assigned >= slots {
+            break;
+        }
+        if !stratum.is_empty() && slots >= strata.len() {
+            assignment[i] = 1;
+            assigned += 1;
+        }
+    }
+    // Distribute the rest proportionally (π = slots / pool), largest remainder.
+    let mut remainders: Vec<(f64, usize)> = Vec::new();
+    while assigned < slots {
+        let mut progressed = false;
+        for (i, (_, stratum)) in strata.iter().enumerate() {
+            let ideal = quota * stratum.len() as f64 / total;
+            let target = ideal.floor() as usize;
+            if assignment[i] < stratum.len() && assignment[i] < target {
+                assignment[i] += 1;
+                assigned += 1;
+                progressed = true;
+                if assigned >= slots {
+                    break;
+                }
+            }
+        }
+        if progressed {
+            continue;
+        }
+        for (i, (_, stratum)) in strata.iter().enumerate() {
+            let ideal = quota * stratum.len() as f64 / total;
+            remainders.push((ideal - assignment[i] as f64, i));
+            if stratum.is_empty() {
+                remainders.pop();
+            }
+        }
+        remainders.sort_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        let mut added = false;
+        for (_, i) in remainders.drain(..) {
+            if assigned >= slots {
+                break;
+            }
+            if assignment[i] < strata[i].1.len() {
+                assignment[i] += 1;
+                assigned += 1;
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(slots);
+    for ((_, stratum), count) in strata.iter().zip(assignment) {
+        out.extend(stratum.iter().copied().take(count));
+    }
+    out
 }
 
 fn parse_rhythm_score_from_snippet(snippet: &str) -> Option<f64> {
@@ -1568,9 +1848,13 @@ fn parse_spell_batch_corrections(raw: &str, allowed: &HashSet<String>) -> Vec<(S
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let start = trimmed.find('{').unwrap_or(0);
-    let end = trimmed.rfind('}').map(|i| i + 1).unwrap_or(trimmed.len());
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[start..end]) else {
+    let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
+        return Vec::new();
+    };
+    if start >= end {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) else {
         return Vec::new();
     };
     let Some(arr) = val.get("typos").and_then(|v| v.as_array()) else {
@@ -1611,6 +1895,7 @@ fn parse_spell_batch_corrections(raw: &str, allowed: &HashSet<String>) -> Vec<(S
     out
 }
 
+#[cfg(test)]
 fn replace_whole_word_case_preserving(
     text: &str,
     target_lower: &str,
@@ -1653,6 +1938,84 @@ fn replace_whole_word_case_preserving(
         }
     }
     (out, hits)
+}
+
+/// Guarded global spell-batch replacement: never touches capitalized tokens
+/// (proper names/homonyms), protected Bible terms, or words that occur
+/// capitalized elsewhere in the book (ambiguous case split).
+fn replace_spell_word_guarded(
+    text: &str,
+    target_lower: &str,
+    replacement: &str,
+    protected: &HashSet<String>,
+) -> (String, usize) {
+    if target_lower.is_empty() || protected.contains(target_lower) {
+        return (text.to_string(), 0);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if ch.is_alphabetic() {
+            let start = i;
+            i += ch.len_utf8();
+            while i < text.len() {
+                let nc = text[i..].chars().next().unwrap();
+                if nc.is_alphabetic() {
+                    i += nc.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &text[start..i];
+            if word.chars().next().is_some_and(char::is_uppercase) {
+                out.push_str(word);
+            } else if word.to_lowercase() == target_lower {
+                hits += 1;
+                out.push_str(&replacement.to_lowercase());
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    (out, hits)
+}
+
+/// Lowercase tokens that appear capitalized (mid-word uppercase initial) in
+/// any chapter: names or ambiguous homonyms that a global spell batch must not
+/// rewrite without contextual confirmation.
+fn capitalized_book_tokens(blocks: &[ReviewBlock]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for block in blocks {
+        let text = &block.target;
+        let mut chars = text.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if !ch.is_alphabetic() {
+                continue;
+            }
+            let start = idx;
+            let mut end = idx + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                if next_ch.is_alphabetic() {
+                    end = next_idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if ch.is_uppercase() {
+                let word = text[start..end].to_lowercase();
+                if !word.is_empty() {
+                    out.insert(word);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn parse_max_patch_batches(raw: Option<&str>) -> usize {
@@ -1956,7 +2319,13 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         .sections
         .iter()
         .flat_map(|s| {
-            let label = format!("{} {}", s.title.as_deref().unwrap_or(""), s.href);
+            // T-A06: identical label to translation (`SegmentMetadata::section_label`).
+            let label = bookforge_core::segment::SegmentMetadata {
+                section_title: s.title.clone(),
+                section_href: Some(s.href.clone()),
+                ..Default::default()
+            }
+            .section_label();
             let role = classify_section_role(&s.href, None, s.title.as_deref());
             s.block_ids
                 .iter()
@@ -2044,12 +2413,10 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         (None, "disabled".to_string())
     };
     let mut decision_fallback: Option<&'static str> = None;
-    let mut semantic_ran = false;
-    let mut patch_status = if options.do_patch {
-        "ran".to_string()
-    } else {
-        "disabled".to_string()
-    };
+    let mut semantic_attempts = 0usize;
+    let mut semantic_inconclusive = 0usize;
+    let mut stages = ReviewStageCounts::default();
+    let mut patch_status: String;
 
     // Pass 1: Pure-Rust offline QA first (~20s, 0 API) so targeted `decision-2`
     // and the smart `PatchRoute` queues know every block's real signals upfront.
@@ -2122,6 +2489,22 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             .as_ref()
             .and_then(|s| s.genre)
             .is_some_and(|g| g.is_nonfiction());
+    let radar_hints: Vec<(String, String)> =
+        bookforge_llm::idiom_radar::scan_radar_from_blocks(&src_book.blocks)
+            .map(|report| {
+                report
+                    .hits
+                    .into_iter()
+                    .map(|hit| {
+                        let hint = hit
+                            .hint_ru
+                            .unwrap_or_else(|| format!("natural Russian adaptation for '{}'", hit.term));
+                        (hit.term.trim().to_lowercase(), hint)
+                    })
+                    .filter(|(term, _)| !term.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let mut style_card = build_style_card_for_section(
@@ -2138,6 +2521,23 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 "attribution"
             };
             style_card.push_str(&format!("\nSpeaker ({source}): {speaker}"));
+        }
+        let source_lower = block.source.to_lowercase();
+        if let Some((term, hint)) = radar_hints
+            .iter()
+            .find(|(term, _)| !term.is_empty() && source_lower.contains(term.as_str()))
+        {
+            style_card.push_str(&format!("\nIdiom/allusion radar: [{term}] → {hint}"));
+            findings.push(ReviewFinding {
+                segment_id: block.segment_id.clone(),
+                block_id: block.block_id.clone(),
+                kind: "IDIOM-RADAR".to_string(),
+                severity: "low".to_string(),
+                message: format!("Idiom/allusion radar candidate [{term}] → {hint}"),
+                snippet: term.clone(),
+                suggested_translation: None,
+                reviewer_model: "bookforge-ru-qa/idiom-radar".to_string(),
+            });
         }
         block_style_cards.push(style_card);
         let style_sheet = bible.style_sheet.as_ref();
@@ -2170,9 +2570,6 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             ru_syntax.as_ref(),
             en_syntax.as_ref(),
         );
-        let mut style_debt_hint_count = 0usize;
-        let mut style_debt_hint_notes: Vec<String> = Vec::new();
-        let mut had_style_debt_finding = false;
         let mut finding_codes: HashSet<String> = HashSet::new();
         for f in rep.findings {
             finding_codes.insert(f.code.clone());
@@ -2198,16 +2595,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     }
                     continue;
                 }
-                if is_style_debt_hint_code(&f.code) {
-                    style_debt_hint_count += 1;
-                    if style_debt_hint_notes.len() < 6 {
-                        style_debt_hint_notes.push(format!("{}({})", f.code, f.snippet));
-                    }
-                }
                 continue;
-            }
-            if f.code == "STYLE-DEBT" {
-                had_style_debt_finding = true;
             }
             if f.code == "SCRIPT-LATIN" && is_copyright_role(block.section_role) {
                 continue;
@@ -2257,30 +2645,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 reviewer_model: "bookforge-ru-qa".to_string(),
             });
         }
-        if !had_style_debt_finding
-            && style_debt_hint_count >= 3
-            && block.target.split_whitespace().count() >= 50
-        {
-            let summary = format!(
-                "Dense translationese/style debt ({style_debt_hint_count} hits): {}",
-                style_debt_hint_notes.join(", ")
-            );
-            block_he_flag[block_index] = true;
-            substantive_flagged[block_index] = true;
-            block_issues[block_index].push(format!("[STYLE-DEBT] {summary}"));
-            findings.push(ReviewFinding {
-                segment_id: block.segment_id.clone(),
-                block_id: block.block_id.clone(),
-                kind: "STYLE-DEBT".to_string(),
-                severity: "medium".to_string(),
-                message: summary,
-                snippet: style_debt_hint_notes.join(", "),
-                suggested_translation: None,
-                reviewer_model: "bookforge-ru-qa".to_string(),
-            });
-        }
         // W2-05 / STYLE-04: structured tu/vy matrix drift + detached-register
-        // colloquial guard. `STYLE-DEBT` arrives from the library check above.
+        // colloquial guard. `STYLE-DEBT` arrives once from the library check
+        // above (single source of truth, `BF-16`).
         let narrator_gender_value = style_sheet
             .and_then(|s| bookforge_core::style::effective_narrator_gender(s, &block.section_label))
             .or(bible.narrator_gender.as_deref());
@@ -2313,6 +2680,25 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             extra_findings.extend(check_register_colloquial(&block.target, Some(register)));
         }
         extra_findings.extend(check_latin_name_leaks(&block.target, &bible.name_pairs));
+        let forbidden_words = style_sheet
+            .map(|s| {
+                bookforge_core::style::effective_forbidden_register_words(s, &block.section_label)
+            })
+            .unwrap_or(&[]);
+        for word in forbidden_words {
+            let trimmed = word.trim();
+            if !trimmed.is_empty() && contains_word_case_insensitive(&block.target, trimmed) {
+                extra_findings.push(RuQaFinding {
+                    code: "REGISTER-FORBIDDEN".into(),
+                    dimension: MqmDimension::Terminology,
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Forbidden register word '{trimmed}' for this POV/chapter (Book Bible/style sheet)"
+                    ),
+                    snippet: trimmed.to_string(),
+                });
+            }
+        }
         extra_findings.retain(|f| finding_codes.insert(f.code.clone()));
         for f in extra_findings {
             let sev = match f.severity {
@@ -2436,6 +2822,60 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         }
     }
 
+    // BF-16: cross-block STYLE-ECHO window (three adjacent body blocks). The
+    // library check handles paragraphs inside one block; this covers three
+    // separate <p> blocks and honors Book Bible `echo_exceptions` refrains.
+    let echo_candidates: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.section_role == SectionRole::Body && !b.target.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let mut reported_echo: HashSet<(String, String)> = HashSet::new();
+    for window in echo_candidates.windows(3) {
+        let (a, b, c) = (window[0], window[1], window[2]);
+        let style_sheet = bible.style_sheet.as_ref();
+        let label = &blocks[c].section_label;
+        let strict = style_sheet.is_some_and(|s| {
+            bookforge_core::style::effective_strict_echo_guard(s, label)
+        });
+        let allowed = style_sheet
+            .map(|s| bookforge_core::style::effective_echo_exceptions(s, label))
+            .unwrap_or(&[]);
+        let texts = [
+            blocks[a].target.as_str(),
+            blocks[b].target.as_str(),
+            blocks[c].target.as_str(),
+        ];
+        for echo in bookforge_ru_qa::check_style_echo(&texts, Some(&morph), strict, allowed) {
+            let word = echo
+                .snippet
+                .split('\'')
+                .nth(1)
+                .unwrap_or(echo.snippet.as_str())
+                .to_lowercase();
+            let normalized_word = word.replace('ё', "е");
+            let exempt = allowed.iter().any(|allowed_word| {
+                allowed_word.trim().to_lowercase().replace('ё', "е") == normalized_word
+            }) || normalized_word.is_empty();
+            if exempt || !reported_echo.insert((blocks[c].block_id.clone(), normalized_word)) {
+                continue;
+            }
+            let message = format!("Echo across three neighboring blocks: {}", echo.snippet);
+            block_issues[c].push(format!("[STYLE-ECHO] {message}"));
+            findings.push(ReviewFinding {
+                segment_id: blocks[c].segment_id.clone(),
+                block_id: blocks[c].block_id.clone(),
+                kind: "STYLE-ECHO".to_string(),
+                severity: "low".to_string(),
+                message,
+                snippet: echo.snippet,
+                suggested_translation: None,
+                reviewer_model: "bookforge-ru-qa".to_string(),
+            });
+        }
+    }
+
     // Book-level transliteration, numeric-ID format, and casing drift audit.
     let all_targets: Vec<&str> = blocks.iter().map(|b| b.target.as_str()).collect();
     for drift in check_book_term_drift(&all_targets, &bible.glossary) {
@@ -2494,6 +2934,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     > = (0..blocks.len()).map(|_| None).collect();
     if let Some(dc) = decision_client.as_ref() {
         let total = decision_indices.len();
+        stages.decision.planned = total;
         let est_mins = (total as f64 / 83.0).ceil() as usize;
         if total > 0 {
             let scope_label = match options.decision_scope {
@@ -2581,49 +3022,78 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         }
     }
 
+    // Count decision outcomes before pass 3 consumes `decision_results`.
+    {
+        let mut executed = 0usize;
+        let mut failed = 0usize;
+        for res in &decision_results {
+            match res {
+                Some(Ok(_)) => executed += 1,
+                Some(Err(_)) => failed += 1,
+                None => {}
+            }
+        }
+        stages.decision.executed = executed;
+        stages.decision.failed = failed;
+        stages.decision.skipped = stages
+            .decision
+            .planned
+            .saturating_sub(executed + failed);
+        if options.do_decision && decision_client.is_some() && stages.decision.planned == 0 {
+            decision_status = "skipped (0 candidates)".to_string();
+        } else if stages.decision.failed > 0 && stages.decision.executed == 0 {
+            decision_status = format!("failed ({} decision calls failed)", stages.decision.failed);
+        } else if stages.decision.failed > 0 {
+            decision_status.push_str(&format!(" ({} failed)", stages.decision.failed));
+        }
+    }
+
     // Pass 3: Merge `decision-2` / fallback `semantic_judge` and route into queues.
-    // STYLE-06: (literal_idiom_or_missed_allusion >= 0.70 || voice_score < 1.8
-    // on a long artistic paragraph) -> top 15-20 driest/least idiomatic blocks.
-    let mut style06_candidates: Vec<(usize, f64, f64, usize)> = Vec::new();
+    if decision_fallback.is_none() {
+        decision_fallback = decision_results.iter().flatten().find_map(|result| {
+            result
+                .as_ref()
+                .err()
+                .and_then(decision_contract_fallback_reason)
+        });
+    }
+    let targeted = options.automatic_review && options.decision_scope == DecisionScope::Targeted;
+    let aborted = targeted
+        && decision_results.iter().flatten().any(|result| {
+            result
+                .as_ref()
+                .err()
+                .and_then(decision_contract_fallback_reason)
+                .is_some()
+        });
+    // STYLE-06: unified `wants_helium_idiom_review` predicate from
+    // `gemini_decisions` (idiom >= 0.70, dry voice < 1.8 on >= 50 words),
+    // plus standalone short ironic replies.
+    let mut style06_candidates: Vec<(usize, Option<f64>, Option<f64>, usize)> = Vec::new();
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
+        let already_screened = matches!(decision_results[block_index], Some(Ok(_)));
         if let Some(res) = decision_results[block_index].take()
-            && decision_fallback.is_none()
+            && (decision_fallback.is_none() || targeted)
             && has_src_tgt
         {
             match res {
                 Ok(drep) => {
                     let word_count = block.target.split_whitespace().count();
-                    let is_heading = matches!(
-                        block.kind.as_str(),
-                        "heading" | "title" | "subtitle" | "page_furniture"
-                    );
-                    let is_short_reply = word_count < 12
-                        && (block.target.trim_start().starts_with('—')
-                            || block.target.trim_start().starts_with('«'));
                     let literal = drep.literal_idiom_or_missed_allusion;
-                    let wants_style06 = (literal >= 0.70 && !is_heading)
-                        || (!is_heading
-                            && !is_short_reply
-                            && word_count >= 50
-                            && drep.voice_score < 1.8);
-                    if wants_style06 {
-                        style06_candidates.push((
-                            block_index,
-                            literal,
-                            drep.voice_score,
-                            word_count,
-                        ));
+                    let voice = drep.voice_score;
+                    if wants_style06_for_block(block, &drep) {
+                        style06_candidates.push((block_index, literal, voice, word_count));
                     }
                     if drep.has_issue(options.min_risk, options.min_style) {
                         let summary = drep.summary();
                         block_issues[block_index].push(format!("gemini-decision-2: {summary}"));
                         let style_collapse = drep.style_score < 1.5
-                            || drep.voice_score < 1.2
+                            || voice.is_some_and(|value| value < 1.2)
                             || (block_low_rhythm[block_index] && drep.style_score < 1.8)
                             || ((drep.has_omission >= 0.70 || drep.has_hallucination >= 0.70)
-                                && drep.voice_score < 2.0);
+                                && voice.is_some_and(|value| value < 2.0));
                         let risk_high = drep.has_omission >= 0.75
                             || drep.has_hallucination >= 0.75
                             || drep.gender_error >= 0.75
@@ -2672,13 +3142,17 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         }
         let run_semantic = options.do_semantic
             && has_src_tgt
-            && (decision_client.is_none() || decision_fallback.is_some());
+            && (decision_client.is_none() || decision_fallback.is_some() || aborted)
+            && (!targeted
+                || (!already_screened && decision_indices.binary_search(&block_index).is_ok()));
         if run_semantic {
             check_review_cancel(&options)?;
-            semantic_ran = true;
+            semantic_attempts += 1;
+            stages.semantic_fallback.planned += 1;
             match judge_pair_semantic(semantic_provider, &morph, &block.source, &block.target).await
             {
                 Ok(SemanticVerdict::No) => {
+                    stages.semantic_fallback.executed += 1;
                     let message = "Count-guided semantic judge answered 'no'".to_string();
                     block_ds_flag[block_index] = true;
                     block_issues[block_index]
@@ -2694,32 +3168,59 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         reviewer_model: reviewer_label.to_string(),
                     });
                 }
-                Ok(_) => {}
+                Ok(SemanticVerdict::Yes) => {
+                    stages.semantic_fallback.executed += 1;
+                }
+                Ok(SemanticVerdict::Unknown) => {
+                    stages.semantic_fallback.executed += 1;
+                    semantic_inconclusive += 1;
+                }
                 Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
-                Err(_) => {}
+                Err(err) => {
+                    stages.semantic_fallback.failed += 1;
+                    semantic_inconclusive += 1;
+                    tracing::warn!(
+                        job_id = %job_id,
+                        error = %err,
+                        "semantic_judge call failed"
+                    );
+                }
             }
         }
     }
+    stages.semantic_fallback.skipped = stages
+        .semantic_fallback
+        .planned
+        .saturating_sub(stages.semantic_fallback.executed + stages.semantic_fallback.failed);
 
     // STYLE-06 cap: only the top 15-20 driest/most literal blocks go to Helium
     // (still inside `max_helium_batches = 3`).
     style06_candidates.sort_by(|left, right| {
         right
             .1
-            .partial_cmp(&left.1)
+            .unwrap_or(f64::NEG_INFINITY)
+            .partial_cmp(&left.1.unwrap_or(f64::NEG_INFINITY))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| {
                 left.2
-                    .partial_cmp(&right.2)
+                    .unwrap_or(f64::INFINITY)
+                    .partial_cmp(&right.2.unwrap_or(f64::INFINITY))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| right.3.cmp(&left.3))
     });
+    let fmt_opt = |value: Option<f64>| {
+        value
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "n/a".to_string())
+    };
     for (block_index, literal, voice, word_count) in style06_candidates.into_iter().take(20) {
         block_he_flag[block_index] = true;
         substantive_flagged[block_index] = true;
+        let literal_text = fmt_opt(literal);
+        let voice_text = fmt_opt(voice);
         block_issues[block_index].push(format!(
-            "[STYLE-06] literal_idiom={literal:.2}, voice={voice:.2}, words={word_count}"
+            "[STYLE-06] literal_idiom={literal_text}, voice={voice_text}, words={word_count}"
         ));
         let block = &blocks[block_index];
         findings.push(ReviewFinding {
@@ -2728,7 +3229,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             kind: "STYLE-06".to_string(),
             severity: "high".to_string(),
             message: format!(
-                "Literal idiom / dry literary voice candidate (idiom={literal:.2}, voice={voice:.2})"
+                "Literal idiom / dry literary voice candidate (idiom={literal_text}, voice={voice_text})"
             ),
             snippet: block.target.chars().take(120).collect(),
             suggested_translation: None,
@@ -2792,6 +3293,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
 
     // Pass 4A: 1-request dictionary spellcheck on unique `SPELL-UNKNOWN` words (fast provider).
     if options.do_patch && options.enable_spell_batch && !unknown_spell_words.is_empty() {
+        stages.spell_batch.planned = 1;
         let word_list = unknown_spell_words.join(", ");
         let req = CompletionRequest {
             system: "Return strict JSON typo corrections only.".to_string(),
@@ -2812,7 +3314,28 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         };
         match semantic_provider.complete(req).await {
             Ok(resp) => {
-                let fixes = parse_spell_batch_corrections(&resp.content, &unknown_spell_seen);
+                stages.spell_batch.executed = 1;
+                let parsed = parse_spell_batch_corrections(&resp.content, &unknown_spell_seen);
+                let mut protected: HashSet<String> = prep_dnt
+                    .iter()
+                    .map(|word| word.trim().to_lowercase())
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                for (source, target) in &bible.glossary {
+                    protected.insert(source.trim().to_lowercase());
+                    protected.insert(target.trim().to_lowercase());
+                }
+                for (source, target) in &bible.name_pairs {
+                    protected.insert(source.trim().to_lowercase());
+                    protected.insert(target.trim().to_lowercase());
+                }
+                let capitalized = capitalized_book_tokens(&blocks);
+                let fixes: Vec<(String, String)> = parsed
+                    .into_iter()
+                    .filter(|(bad, _)| {
+                        !protected.contains(bad) && !capitalized.contains(bad)
+                    })
+                    .collect();
                 if !fixes.is_empty() {
                     let mut fixed_blocks = 0usize;
                     for block in &mut blocks {
@@ -2820,7 +3343,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         let mut changed_notes = Vec::new();
                         for (bad, good) in &fixes {
                             let (next, hits) =
-                                replace_whole_word_case_preserving(&updated, bad, good);
+                                replace_spell_word_guarded(&updated, bad, good, &protected);
                             if hits > 0 {
                                 updated = next;
                                 changed_notes.push(format!("{bad}→{good}"));
@@ -2858,6 +3381,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             }
             Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
             Err(err) => {
+                stages.spell_batch.failed = 1;
                 tracing::warn!(
                     job_id = %job_id,
                     error = %err,
@@ -2865,6 +3389,8 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 );
             }
         }
+    } else if options.do_patch && options.enable_spell_batch {
+        stages.spell_batch.skipped = 1;
     }
 
     let mut escalated_to_helium: Vec<FlaggedBlock> = Vec::new();
@@ -2909,6 +3435,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             );
             block_batches.truncate(max_batches);
         }
+        stages.patch_judge.skipped += total_untrimmed.saturating_sub(block_batches.len());
         let total_batches = block_batches.len();
         tracing::info!(
             target: "bookforge::ru_qa",
@@ -2997,8 +3524,10 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             } else {
                 patch_provider.complete(req).await
             };
+            stages.patch_judge.planned += 1;
             let response = match propose_res {
                 Ok(response) => {
+                    stages.patch_judge.executed += 1;
                     tracing::info!(
                         target: "bookforge::ru_qa",
                         job_id = %job_id,
@@ -3014,6 +3543,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 }
                 Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
                 Err(err) => {
+                    stages.patch_judge.failed += 1;
                     tracing::warn!(
                         job_id = %job_id,
                         queue = queue_name,
@@ -3078,6 +3608,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     {
                         let judge_context =
                             build_judge_context(&glossary_block, &flagged_block.style_card);
+                        stages.patch_judge.planned += 1;
                         match dc
                             .judge_patch_calibrated_with_context(
                                 &block.source,
@@ -3089,6 +3620,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                             .await
                         {
                             Ok((approved, prob)) => {
+                                stages.patch_judge.executed += 1;
                                 verdicts.insert(
                                     (
                                         block.block_id.clone(),
@@ -3104,6 +3636,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                             }
                             Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
                             Err(err) => {
+                                stages.patch_judge.failed += 1;
                                 if let Some(reason) = decision_contract_fallback_reason(&err) {
                                     tracing::warn!(
                                         job_id = %job_id,
@@ -3204,8 +3737,10 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     } else {
                         patch_provider.complete(req).await
                     };
+                    stages.patch_judge.planned += 1;
                     match judge_res {
                         Ok(response) => {
+                            stages.patch_judge.executed += 1;
                             let parsed = bookforge_llm::parse_batched_judge_verdicts(
                                 &response.content,
                                 &judge_items,
@@ -3214,6 +3749,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         }
                         Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
                         Err(err) => {
+                            stages.patch_judge.failed += 1;
                             tracing::warn!(
                                 job_id = %job_id,
                                 queue = queue_name,
@@ -3256,6 +3792,28 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     &block_verdicts,
                     options.min_confidence,
                 );
+                for outcome in applied.outcomes.iter().filter(|outcome| {
+                    outcome.status == bookforge_llm::PatchStatus::Rejected
+                }) {
+                    let reason = outcome
+                        .verdict
+                        .as_ref()
+                        .map(|verdict| verdict.reason.clone())
+                        .unwrap_or_else(|| "rejected".to_string());
+                    let message = format!("Patch rejected by structural validation: {reason}");
+                    block_issues[flagged_block.block_index]
+                        .push(format!("[PATCH-REJECTED] {message}"));
+                    findings.push(ReviewFinding {
+                        segment_id: block.segment_id.clone(),
+                        block_id: block.block_id.clone(),
+                        kind: "patch_rejected".to_string(),
+                        severity: "low".to_string(),
+                        message,
+                        snippet: outcome.patch.bad_ru.chars().take(80).collect(),
+                        suggested_translation: None,
+                        reviewer_model: reviewer_label.to_string(),
+                    });
+                }
                 if applied.applied > 0
                     && let Some(reason) = bookforge_ru_qa::literary::utility::edit_violation(
                         &block.target,
@@ -3312,16 +3870,36 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             );
         }
         if !is_fast_queue && patch_provider.quota_fallback_used() {
-            patch_status = "ran (fallback to draft provider after quota exhaustion)".to_string();
             tracing::warn!(
                 job_id = %job_id,
                 "patch_judge provider quota exhausted; remaining batches used the draft provider"
             );
         }
     }
-    if options.do_patch && patch_provider.quota_fallback_used() {
-        patch_status = "ran (fallback to draft provider after quota exhaustion)".to_string();
-    }
+    let quota_fallback = options.do_patch && patch_provider.quota_fallback_used();
+    patch_status = if !options.do_patch {
+        "disabled".to_string()
+    } else if stages.patch_judge.planned == 0 {
+        "skipped (no patch candidates)".to_string()
+    } else if stages.patch_judge.executed == 0 {
+        format!(
+            "failed ({} planned, {} failed)",
+            stages.patch_judge.planned, stages.patch_judge.failed
+        )
+    } else {
+        let mut status = if stages.patch_judge.failed > 0 {
+            format!(
+                "partial ({} of {} calls answered, {} failed)",
+                stages.patch_judge.executed, stages.patch_judge.planned, stages.patch_judge.failed
+            )
+        } else {
+            "ran".to_string()
+        };
+        if quota_fallback {
+            status.push_str(" (fallback to draft provider after quota exhaustion)");
+        }
+        status
+    };
 
     if !applied_patches.is_empty() || findings.iter().any(|f| f.kind == "patch_held") {
         saved = save_editorial_findings_snapshot(&store_path, &job_id_owned, &findings).await?;
@@ -3331,11 +3909,28 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     }
     let semantic_status = if !options.do_semantic {
         "disabled".to_string()
-    } else if semantic_ran || decision_client.is_none() {
-        "ran".to_string()
+    } else if targeted {
+        format!(
+            "targeted: {semantic_attempts} semantic calls, {semantic_inconclusive} inconclusive, {} failed, {} blocks selected",
+            stages.semantic_fallback.failed,
+            decision_indices.len()
+        )
+    } else if semantic_attempts > 0 || decision_client.is_none() {
+        if stages.semantic_fallback.failed > 0 {
+            format!(
+                "ran ({} of {} semantic calls failed)",
+                stages.semantic_fallback.failed, stages.semantic_fallback.planned
+            )
+        } else {
+            "ran".to_string()
+        }
     } else {
         "skipped (decision active)".to_string()
     };
+    if options.automatic_review {
+        let coverage = review_edit_coverage(&blocks, &applied_patches);
+        patch_status.push_str(&format!("; {coverage}"));
+    }
     let report = ReviewJobReport {
         blocks_audited: blocks.len(),
         findings_saved: saved,
@@ -3344,6 +3939,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         semantic_status,
         patch_status,
         rusyntax_on: ru_syntax.is_some(),
+        stages,
     };
     if options.human_stdout {
         println!("{}", report.summary_line(job_id, report.rusyntax_on));
@@ -3433,6 +4029,7 @@ pub(crate) async fn run_review_job(
         decision_endpoint_override: None,
         patch_batch_token_target: None,
         decision_scope,
+        automatic_review: false,
         enable_spell_batch: true,
         is_nonfiction: false,
     };
@@ -3562,6 +4159,172 @@ pub(crate) async fn run_review_job(
     }
     Ok(())
 }
+fn anchor_tokens(text: &str) -> BTreeSet<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = BTreeSet::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start >= 1 {
+                out.insert(chars[start..i].iter().collect::<String>());
+            }
+        } else if chars[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphabetic()
+                    || (matches!(chars[i], '\'' | '’')
+                        && i + 1 < chars.len()
+                        && chars[i + 1].is_ascii_alphabetic()))
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect::<String>().to_lowercase();
+            if word.chars().count() >= 4 {
+                out.insert(word);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn filtered_anchors_pair(
+    src_texts: &[String],
+    tgt_texts: &[String],
+) -> (Vec<BTreeSet<String>>, Vec<BTreeSet<String>>) {
+    let src_raw: Vec<BTreeSet<String>> = src_texts.iter().map(|text| anchor_tokens(text)).collect();
+    let tgt_raw: Vec<BTreeSet<String>> = tgt_texts.iter().map(|text| anchor_tokens(text)).collect();
+    let src_vocab: HashSet<&String> = src_raw.iter().flatten().collect();
+    let tgt_vocab: HashSet<&String> = tgt_raw.iter().flatten().collect();
+    let shared: HashSet<String> = src_vocab
+        .intersection(&tgt_vocab)
+        .map(|anchor| (*anchor).clone())
+        .collect();
+    let filter = |raw: Vec<BTreeSet<String>>| -> Vec<BTreeSet<String>> {
+        raw.into_iter()
+            .map(|set| {
+                set.into_iter()
+                    .filter(|anchor| shared.contains(anchor))
+                    .collect()
+            })
+            .collect()
+    };
+    (filter(src_raw), filter(tgt_raw))
+}
+
+fn unique_anchor_index(anchors: &[BTreeSet<String>]) -> HashMap<String, usize> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for set in anchors {
+        for anchor in set {
+            *counts.entry(anchor.as_str()).or_default() += 1;
+        }
+    }
+    let mut index = HashMap::new();
+    for (block_idx, set) in anchors.iter().enumerate() {
+        for anchor in set {
+            if counts.get(anchor.as_str()) == Some(&1) {
+                index.insert(anchor.clone(), block_idx);
+            }
+        }
+    }
+    index
+}
+
+/// Verify RG-01 layout honesty: derive `src_blocks`, `tgt_blocks`, `compared`,
+/// `split_proven` (only when a full 1→2 DP alignment is proven via shared
+/// numeric/name anchors) and `order_preserved` (only via anchor mapping).
+fn analyze_text_coverage(src_texts: &[String], tgt_texts: &[String]) -> PassportCoverage {
+    let mut coverage = PassportCoverage {
+        src_blocks: src_texts.len(),
+        tgt_blocks: tgt_texts.len(),
+        compared: 0,
+        split_proven: false,
+        order_preserved: None,
+    };
+    if src_texts.is_empty() && tgt_texts.is_empty() {
+        return coverage;
+    }
+    let (src_anchors, tgt_anchors) = filtered_anchors_pair(src_texts, tgt_texts);
+    if src_texts.len() == tgt_texts.len() {
+        coverage.compared = src_texts.len();
+        let src_unique = unique_anchor_index(&src_anchors);
+        let tgt_unique = unique_anchor_index(&tgt_anchors);
+        let mut mapped: std::collections::BTreeMap<usize, usize> =
+            std::collections::BTreeMap::new();
+        let mut conflicts = false;
+        for (anchor, &src_idx) in &src_unique {
+            let Some(&tgt_idx) = tgt_unique.get(anchor) else {
+                continue;
+            };
+            if let Some(existing) = mapped.insert(src_idx, tgt_idx)
+                && existing != tgt_idx
+            {
+                conflicts = true;
+            }
+        }
+        let pairs: Vec<(usize, usize)> = mapped.into_iter().collect();
+        if pairs.len() >= 2 {
+            let values: Vec<usize> = pairs.iter().map(|(_, target_idx)| *target_idx).collect();
+            let inverted = values.windows(2).any(|pair| pair[0] > pair[1]);
+            if inverted {
+                coverage.order_preserved = Some(false);
+            } else if !conflicts
+                && pairs.len() == src_texts.len()
+                && pairs
+                    .iter()
+                    .enumerate()
+                    .all(|(expected, &(_, target_idx))| target_idx == expected)
+            {
+                coverage.order_preserved = Some(true);
+            }
+        }
+        return coverage;
+    }
+    if tgt_texts.len() > src_texts.len() {
+        let extra = tgt_texts.len() - src_texts.len();
+        if extra <= 256 && !src_texts.is_empty() {
+            let mut reachable = vec![vec![false; extra + 1]; src_texts.len() + 1];
+            reachable[0][0] = true;
+            for src_idx in 0..src_texts.len() {
+                for d in 0..=extra {
+                    if !reachable[src_idx][d] {
+                        continue;
+                    }
+                    let tgt_idx = src_idx + d;
+                    if tgt_idx >= tgt_texts.len() {
+                        continue;
+                    }
+                    let src_set = &src_anchors[src_idx];
+                    let tgt_set = &tgt_anchors[tgt_idx];
+                    if !src_set.is_empty() && src_set == tgt_set {
+                        reachable[src_idx + 1][d] = true;
+                    }
+                    if tgt_idx + 1 < tgt_texts.len() && d < extra {
+                        let first = &tgt_anchors[tgt_idx];
+                        let second = &tgt_anchors[tgt_idx + 1];
+                        let union: BTreeSet<String> =
+                            first.union(second).cloned().collect();
+                        if !src_set.is_empty() && union == *src_set {
+                            reachable[src_idx + 1][d + 1] = true;
+                        }
+                    }
+                }
+            }
+            if reachable[src_texts.len()][extra] {
+                coverage.split_proven = true;
+                coverage.compared = src_texts.len();
+                coverage.order_preserved = Some(true);
+            }
+        }
+    }
+    coverage
+}
+
 fn run_epub_audit(
     source: &Path,
     target: &Path,
@@ -3593,6 +4356,9 @@ fn run_epub_audit(
     let protected_latin = build_protected_latin(&glossary);
 
     let aligned = src_book.blocks.len() == tgt_book.blocks.len();
+    let src_texts: Vec<String> = src_book.blocks.iter().map(block_text).collect();
+    let tgt_texts: Vec<String> = tgt_book.blocks.iter().map(block_text).collect();
+    let coverage = analyze_text_coverage(&src_texts, &tgt_texts);
     let pairs = tgt_book.blocks.len();
     let mut errors = 0usize;
     let mut warnings = 0usize;
@@ -3695,7 +4461,7 @@ fn run_epub_audit(
         );
     }
 
-    let passport = build_passport_with_evidence(
+    let passport = build_passport_with_coverage(
         source,
         target,
         pairs,
@@ -3708,6 +4474,7 @@ fn run_epub_audit(
             rusyntax_active: ru_syntax.is_some(),
             bible_active: !characters.is_empty() || !glossary.is_empty(),
         },
+        coverage,
     )?;
 
     println!(
@@ -3717,10 +4484,17 @@ fn run_epub_audit(
         if ru_syntax.is_some() { "ON" } else { "OFF" }
     );
     println!(
-        "  blocks: src={} tgt={} compared={}",
-        src_book.blocks.len(),
-        tgt_book.blocks.len(),
-        pairs
+        "  blocks: src={} tgt={} compared={} coverage={:.3} split_proven={} order={}",
+        coverage.src_blocks,
+        coverage.tgt_blocks,
+        coverage.compared,
+        coverage.coverage_ratio(),
+        coverage.split_proven,
+        match coverage.order_preserved {
+            Some(true) => "preserved",
+            Some(false) => "reordered",
+            None => "unverified",
+        }
     );
     println!(
         "  findings: errors={errors} warnings={warnings} hints={hints} gender_slips={gender_slips}"
@@ -3751,20 +4525,35 @@ fn run_epub_audit(
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct PassportReviewContext<'a> {
+    pub report: Option<&'a ReviewJobReport>,
+    pub review_failed: bool,
+    pub ru_syntax_model: Option<&'a Path>,
+}
+
 /// D1 final pipeline step: write the AC-01..AC-09 acceptance passport bound to
 /// the published EPUB without printing anything to stdout.
 pub(crate) fn write_epub_passport(
     source: &Path,
     artifact: &Path,
     out_path: &Path,
+    store: &JobStore,
+    job: &bookforge_store::JobRecord,
+    review: &PassportReviewContext<'_>,
 ) -> Result<bookforge_ru_qa::AcceptancePassport> {
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
     let src_book = bookforge_epub::read_book(source)
         .with_context(|| format!("reading {}", source.display()))?;
     let tgt_book = bookforge_epub::read_book(artifact)
         .with_context(|| format!("reading {}", artifact.display()))?;
-    let aligned = src_book.blocks.len() == tgt_book.blocks.len();
-    let protected = HashSet::new();
+    let bible = load_bible_context(store, job, None)?;
+    let glossary = bible.glossary.clone();
+    let protected_latin = build_protected_latin(&glossary);
+    let src_texts: Vec<String> = src_book.blocks.iter().map(block_text).collect();
+    let tgt_texts: Vec<String> = tgt_book.blocks.iter().map(block_text).collect();
+    let coverage = analyze_text_coverage(&src_texts, &tgt_texts);
+    let aligned = coverage.src_blocks == coverage.tgt_blocks;
     let mut errors = 0usize;
     let mut warnings = 0usize;
     let mut glossary_expected = 0usize;
@@ -3779,7 +4568,7 @@ pub(crate) fn write_epub_passport(
         if src.trim().is_empty() && tgt.trim().is_empty() {
             continue;
         }
-        let rep = audit_pair(&src, &tgt, &[], &protected, &morph);
+        let rep = audit_pair(&src, &tgt, &glossary, &protected_latin, &morph);
         glossary_expected += rep.glossary_expected;
         glossary_matched += rep.glossary_matched;
         for finding in rep.findings {
@@ -3790,7 +4579,14 @@ pub(crate) fn write_epub_passport(
             }
         }
     }
-    let passport = build_passport_with_evidence(
+    let ru_syntax_active = load_ru_syntax(review.ru_syntax_model).is_some();
+    let decision_active = !review.review_failed
+        && review
+            .report
+            .is_some_and(|report| report.stages.decision.executed > 0);
+    let bible_active =
+        !glossary.is_empty() || !bible.characters.is_empty() || bible.style_sheet.is_some();
+    let passport = build_passport_with_coverage(
         source,
         artifact,
         tgt_book.blocks.len(),
@@ -3798,7 +4594,12 @@ pub(crate) fn write_epub_passport(
         warnings,
         glossary_expected,
         glossary_matched,
-        PassportEvidence::default(),
+        PassportEvidence {
+            decision_active,
+            rusyntax_active: ru_syntax_active,
+            bible_active,
+        },
+        coverage,
     )?;
     let payload = serde_json::to_string_pretty(&passport)?;
     fs::write(out_path, payload)?;
@@ -3818,7 +4619,7 @@ mod review_job_tests {
         CompletionResponse, FinishReason, ProviderCapabilities, WireAttemptFinish,
         WireAttemptObserver, WireAttemptOutcome, WireAttemptStart,
     };
-    use bookforge_store::{CreateJob, NewEntity, SaveTranslation};
+    use bookforge_store::{CreateJob, NewEntity, NewStyleSheet, SaveTranslation};
     use std::io::Write as _;
     use std::sync::{Arc, Mutex};
 
@@ -3828,6 +4629,8 @@ mod review_job_tests {
         semantic: String,
         proposal: Option<String>,
         verdict: Option<String>,
+        spell: Option<String>,
+        fail_semantic: bool,
         observer: Option<Arc<dyn WireAttemptObserver>>,
         cancel: Option<tokio_util::sync::CancellationToken>,
     }
@@ -3839,6 +4642,8 @@ mod review_job_tests {
                 semantic: semantic.to_string(),
                 proposal: None,
                 verdict: None,
+                spell: None,
+                fail_semantic: false,
                 observer: None,
                 cancel: None,
             }
@@ -3851,6 +4656,16 @@ mod review_job_tests {
 
         fn with_verdict(mut self, verdict: &str) -> Self {
             self.verdict = Some(verdict.to_string());
+            self
+        }
+
+        fn with_spell(mut self, spell: &str) -> Self {
+            self.spell = Some(spell.to_string());
+            self
+        }
+
+        fn with_failing_semantic(mut self) -> Self {
+            self.fail_semantic = true;
             self
         }
 
@@ -3903,7 +4718,14 @@ mod review_job_tests {
                 .expect("requests mutex")
                 .push(request.clone());
             let system = &request.system;
-            let content = if system.contains("compare an English passage") {
+            if self.fail_semantic && system.contains("compare an English passage") {
+                return Err(bookforge_llm::LlmError::Provider(
+                    "semantic service down".to_string(),
+                ));
+            }
+            let content = if system.contains("Return strict JSON typo corrections only") {
+                self.spell.clone().unwrap_or_else(|| r#"{"typos":[]}"#.to_string())
+            } else if system.contains("compare an English passage") {
                 self.semantic.clone()
             } else if system.contains("Return strict JSON patches only") {
                 self.proposal
@@ -4179,6 +5001,7 @@ mod review_job_tests {
             decision_endpoint_override: None,
             patch_batch_token_target: None,
             decision_scope: DecisionScope::Targeted,
+            automatic_review: false,
             enable_spell_batch: true,
             is_nonfiction: false,
         }
@@ -4520,6 +5343,56 @@ mod review_job_tests {
             F61_BLOCKING_TASKS.load(std::sync::atomic::Ordering::SeqCst) > before,
             "review-job sync IO must run through spawn_blocking"
         );
+    }
+
+    #[tokio::test]
+    async fn draft_automatic_semantic_fallback_keeps_the_targeted_sample() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["It was winter."; 40],
+            &["Стояла зима."; 40],
+        );
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.automatic_review = true;
+        opts.do_decision = true;
+        opts.do_patch = false;
+        let result =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        assert_eq!(result.report.blocks_audited, 40);
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert!(result.report.semantic_status.contains("2 semantic calls"));
+        assert!(result.report.patch_status.contains("0/40"));
+    }
+
+    #[test]
+    fn draft_edit_rate_counts_each_paragraph_once() {
+        let mut blocks: Vec<_> = (0..11)
+            .map(|i| ReviewBlock {
+                segment_id: "s".into(),
+                block_id: i.to_string(),
+                section_label: "scene".into(),
+                section_role: SectionRole::Body,
+                kind: "paragraph".into(),
+                source: "He ran.".into(),
+                target: "Он бежал.".into(),
+            })
+            .collect();
+        blocks[10].kind = "heading".into();
+        let patch = |id: &str| AppliedBlockPatch {
+            segment_id: "s".into(),
+            block_id: id.into(),
+            text: "Он побежал.".into(),
+        };
+        assert_eq!(
+            review_edit_coverage(&blocks, &[patch("0"), patch("0"), patch("10")]),
+            "review edits: 1/10 body paragraphs (10.0%)"
+        );
+        assert!(review_edit_coverage(&blocks, &[patch("0"), patch("1")]).contains("above 10%"));
+        assert!(review_edit_coverage(&[], &[]).contains("no paired"));
     }
 
     #[tokio::test]
@@ -5593,5 +6466,827 @@ mod review_job_tests {
                 "{code}"
             );
         }
+    }
+
+    fn add_book_style(store: &JobStore, book_id: &str, toml: &str) {
+        store
+            .upsert_style_sheet(&NewStyleSheet {
+                scope_kind: GlossaryScopeKind::Book,
+                scope_id: Some(book_id),
+                target_language: "Russian",
+                content_toml: toml,
+                fingerprint: "test-style-fp",
+            })
+            .expect("style inserted");
+    }
+
+    #[derive(Clone)]
+    struct PartialPatchProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        block_ids: Vec<String>,
+        fail_from: usize,
+    }
+
+    impl PartialPatchProvider {
+        fn new(block_ids: Vec<String>, fail_from: usize) -> Self {
+            Self {
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                block_ids,
+                fail_from,
+            }
+        }
+    }
+
+    impl LlmProvider for PartialPatchProvider {
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> std::result::Result<CompletionResponse, bookforge_llm::LlmError> {
+            let is_patch = request.system.contains("Return strict JSON patches only");
+            let is_judge = request.system.contains("Return strict JSON verdict only");
+            if is_patch || is_judge {
+                let call = self
+                    .calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if call >= self.fail_from {
+                    return Err(bookforge_llm::LlmError::Provider(
+                        "second patch batch down".to_string(),
+                    ));
+                }
+            }
+            let content = if is_patch {
+                let patches: Vec<serde_json::Value> = self
+                    .block_ids
+                    .iter()
+                    .map(|block_id| {
+                        serde_json::json!({
+                            "block_id": block_id,
+                            "bad_ru": "сказал",
+                            "fixed_ru": "сказала",
+                            "reason": "female agreement"
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"patches": patches}).to_string()
+            } else if is_judge {
+                let verdicts: Vec<serde_json::Value> = self
+                    .block_ids
+                    .iter()
+                    .map(|block_id| {
+                        serde_json::json!({
+                            "block_id": block_id,
+                            "bad_ru": "сказал",
+                            "fixed_ru": "сказала",
+                            "approved": true,
+                            "confidence": 0.95,
+                            "reason": "ok"
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"verdicts": verdicts}).to_string()
+            } else {
+                "yes".to_string()
+            };
+            Ok(CompletionResponse {
+                content,
+                input_tokens: Some(1),
+                input_cached_tokens: Some(0),
+                output_tokens: Some(1),
+                finish_reason: FinishReason::Stop,
+                provider_latency_ms: 0,
+                raw: serde_json::json!({}),
+            })
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                supports_json_response_format: true,
+                supports_usage_tokens: true,
+            }
+        }
+    }
+
+    fn decision_report_with(
+        voice: Option<f64>,
+        idiom: Option<f64>,
+    ) -> bookforge_llm::TranslationDecisionReport {
+        bookforge_llm::TranslationDecisionReport {
+            has_omission: 0.0,
+            has_hallucination: 0.0,
+            gender_error: 0.0,
+            glossary_violation: 0.0,
+            style_score: 3.0,
+            voice_score: voice,
+            literal_idiom_or_missed_allusion: idiom,
+            needs_patch: 0.0,
+            input_tokens: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn t_a04_zero_candidates_reports_skipped_stages() {
+        let (fixture, store) = setup_job("Russian", None, &["He was home."], &["Он был дома."]);
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        let outcome =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        assert_eq!(outcome.report.stages.patch_judge.planned, 0);
+        assert_eq!(outcome.report.stages.patch_judge.executed, 0);
+        assert_eq!(
+            outcome.report.patch_status,
+            "skipped (no patch candidates)"
+        );
+        assert_eq!(outcome.report.stages.spell_batch.planned, 0);
+        assert_eq!(outcome.report.stages.spell_batch.executed, 0);
+    }
+
+    #[tokio::test]
+    async fn t_a04_service_failure_is_not_reported_as_ran() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-a04-fail"),
+            &["Vashti said yes.", "Vashti said no."],
+            &["Вашти сказал да.", "Вашти сказал нет."],
+        );
+        add_book_entity(
+            &store,
+            "book-a04-fail",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
+        let provider = BatchedPatchProvider::failing(fixture.block_ids.clone(), "patch down");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        let outcome =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        assert!(outcome.report.stages.patch_judge.planned >= 1);
+        assert_eq!(outcome.report.stages.patch_judge.executed, 0);
+        assert!(outcome.report.stages.patch_judge.failed >= 1);
+        assert!(
+            outcome.report.patch_status.starts_with("failed"),
+            "{}",
+            outcome.report.patch_status
+        );
+        assert!(!outcome.report.patch_status.contains("ran"));
+    }
+
+    #[tokio::test]
+    async fn t_a04_partial_execution_reports_partial_and_semantic_failure_surfaces() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-a04-partial"),
+            &["Vashti said yes.", "Vashti said no."],
+            &["Вашти сказал да.", "Вашти сказал нет."],
+        );
+        add_book_entity(
+            &store,
+            "book-a04-partial",
+            "Vashti",
+            "Вашти",
+            EntityGender::Feminine,
+        );
+        // `options()` has no Gemini keys, so semantic_judge runs here.
+        let provider = PartialPatchProvider::new(fixture.block_ids.clone(), 2);
+        let mut opts = options();
+        opts.do_semantic = true;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        opts.patch_batch_token_target = Some(1);
+        let outcome =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        assert!(outcome.report.stages.patch_judge.planned >= 2);
+        assert!(outcome.report.stages.patch_judge.executed >= 1);
+        assert!(outcome.report.stages.patch_judge.failed >= 1);
+        assert!(
+            outcome.report.patch_status.starts_with("partial"),
+            "{}",
+            outcome.report.patch_status
+        );
+
+        let (fixture2, store2) =
+            setup_job("Russian", None, &["He came home."], &["Он пришёл домой."]);
+        let failing_semantic = ScriptedReviewProvider::new("yes").with_failing_semantic();
+        let mut opts2 = options();
+        opts2.do_semantic = true;
+        opts2.do_patch = false;
+        opts2.do_decision = false;
+        let outcome2 = run_review_job_with_provider(
+            &store2,
+            &fixture2.job_id,
+            &failing_semantic,
+            "local",
+            opts2,
+        )
+        .await
+        .unwrap();
+        assert!(outcome2.report.stages.semantic_fallback.planned >= 1);
+        assert_eq!(outcome2.report.stages.semantic_fallback.executed, 0);
+        assert!(outcome2.report.stages.semantic_fallback.failed >= 1);
+        assert!(
+            outcome2.report.semantic_status.contains("failed"),
+            "{}",
+            outcome2.report.semantic_status
+        );
+    }
+
+    #[test]
+    fn t_a04_write_epub_passport_passes_real_glossary_and_evidence() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-passport"),
+            &["Vashti met the alien."],
+            &["Вашти встретила чужого."],
+        );
+        add_book_glossary(&store, "book-passport", "alien", "чужой");
+        let artifact = fixture._dir.path().join("artifact.epub");
+        build_epub(&artifact, "ru", &["Вашти встретила чужого."]);
+        let passport_path = fixture._dir.path().join("passport.json");
+        let job = store
+            .get_job(&fixture.job_id)
+            .expect("job lookup")
+            .expect("job exists");
+        let report = ReviewJobReport {
+            stages: ReviewStageCounts {
+                decision: ReviewStageCounters {
+                    planned: 1,
+                    executed: 1,
+                    failed: 0,
+                    skipped: 0,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let context = PassportReviewContext {
+            report: Some(&report),
+            review_failed: false,
+            ru_syntax_model: None,
+        };
+        let passport = write_epub_passport(
+            &fixture.input_path,
+            &artifact,
+            &passport_path,
+            &store,
+            &job,
+            &context,
+        )
+        .expect("passport written");
+        assert_eq!(passport.src_blocks, 1);
+        assert_eq!(passport.tgt_blocks, 1);
+        assert_eq!(passport.compared, 1);
+        let ac04 = passport
+            .criteria
+            .iter()
+            .find(|c| c.id == "AC-04")
+            .unwrap();
+        assert!(ac04.evidence.contains("decision-2=true"), "{}", ac04.evidence);
+        let ac06 = passport
+            .criteria
+            .iter()
+            .find(|c| c.id == "AC-06")
+            .unwrap();
+        assert!(
+            ac06.evidence.contains("1/1 matched"),
+            "loaded glossary must reach the passport: {}",
+            ac06.evidence
+        );
+        let failed_context = PassportReviewContext {
+            report: Some(&report),
+            review_failed: true,
+            ru_syntax_model: None,
+        };
+        let failed_passport = write_epub_passport(
+            &fixture.input_path,
+            &artifact,
+            &passport_path,
+            &store,
+            &job,
+            &failed_context,
+        )
+        .expect("failed passport written");
+        let ac04_failed = failed_passport
+            .criteria
+            .iter()
+            .find(|c| c.id == "AC-04")
+            .unwrap();
+        assert_eq!(ac04_failed.status, "pending");
+        assert!(ac04_failed.evidence.contains("decision-2=false"));
+    }
+
+    #[test]
+    fn t_a05_spell_parser_rejects_malformed_json_without_panic() {
+        let allowed: HashSet<String> = ["безсветной".to_string()].into_iter().collect();
+        assert!(parse_spell_batch_corrections("} x {", &allowed).is_empty());
+        assert!(parse_spell_batch_corrections("{\"typos\":[", &allowed).is_empty());
+        assert!(parse_spell_batch_corrections("", &allowed).is_empty());
+    }
+
+    #[tokio::test]
+    async fn t_a05_spell_batch_skips_proper_names_and_homonyms() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["Kyvotyr came.", "It is kyvotyr."],
+            &["Кывотыр пришёл.", "Это кывотыр тут."],
+        );
+        let provider = ScriptedReviewProvider::new("yes")
+            .with_spell(r#"{"typos":[{"bad":"кывотыр","fixed":"кывотырь"}]}"#);
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = true;
+        opts.do_decision = false;
+        let outcome =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        assert_eq!(outcome.report.stages.spell_batch.executed, 1);
+        assert!(outcome.applied_patches.is_empty());
+        let saved = findings(&store, &fixture.job_id);
+        assert!(!saved.iter().any(|f| f.kind.contains("spell_fix")));
+
+        // A lowercase-only typo still applies (no uppercase proper-name clash).
+        let (fixture2, store2) = setup_job(
+            "Russian",
+            None,
+            &["It is kyvotyr."],
+            &["Это кывотыр тут."],
+        );
+        let provider2 = ScriptedReviewProvider::new("yes")
+            .with_spell(r#"{"typos":[{"bad":"кывотыр","fixed":"кывотырь"}]}"#);
+        let mut opts2 = options();
+        opts2.do_semantic = false;
+        opts2.do_patch = true;
+        opts2.do_decision = false;
+        let outcome2 =
+            run_review_job_with_provider(&store2, &fixture2.job_id, &provider2, "local", opts2)
+                .await
+                .unwrap();
+        assert!(outcome2.applied_patches.iter().any(|p| p.text.contains("кывотырь")));
+    }
+
+    #[test]
+    fn t_b01_coverage_distinguishes_loss_swap_and_proofed_split() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("src.epub");
+        let art = src_dir.path().join("art.epub");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&art, b"artifact").unwrap();
+        let evidence = PassportEvidence::default();
+
+        let loss_src: Vec<String> = ["1", "2", "3", "4", "5", "The last 42 passengers died."]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let loss_tgt: Vec<String> = ["1", "2", "3", "4", "5"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let loss_coverage = analyze_text_coverage(&loss_src, &loss_tgt);
+        assert_eq!(loss_coverage.src_blocks, 6);
+        assert_eq!(loss_coverage.tgt_blocks, 5);
+        assert_eq!(loss_coverage.compared, 0);
+        let loss_passport = build_passport_with_coverage(
+            &src,
+            &art,
+            5,
+            0,
+            0,
+            0,
+            0,
+            evidence,
+            loss_coverage,
+        )
+        .unwrap();
+        assert_eq!(
+            loss_passport
+                .criteria
+                .iter()
+                .find(|c| c.id == "AC-01")
+                .unwrap()
+                .status,
+            "fail"
+        );
+        assert_eq!(
+            loss_passport
+                .criteria
+                .iter()
+                .find(|c| c.id == "AC-08")
+                .unwrap()
+                .status,
+            "pending"
+        );
+
+        let swap_src: Vec<String> = ["The ship 42 sank.", "The bell 73 rang."]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let swap_tgt: Vec<String> = ["Колокол 73 звонил.", "Корабль 42 затонул."]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let swap_coverage = analyze_text_coverage(&swap_src, &swap_tgt);
+        assert_eq!(swap_coverage.order_preserved, Some(false));
+        let swap_passport = build_passport_with_coverage(
+            &src,
+            &art,
+            2,
+            0,
+            0,
+            0,
+            0,
+            evidence,
+            swap_coverage,
+        )
+        .unwrap();
+        assert_eq!(
+            swap_passport
+                .criteria
+                .iter()
+                .find(|c| c.id == "AC-01")
+                .unwrap()
+                .status,
+            "pass"
+        );
+        assert_eq!(
+            swap_passport
+                .criteria
+                .iter()
+                .find(|c| c.id == "AC-08")
+                .unwrap()
+                .status,
+            "fail"
+        );
+
+        let split_src: Vec<String> = ["The ship carried 42 souls.", "At 7:15 the bell rang."]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let split_tgt: Vec<String> =
+            ["Корабль вёз 42 души.", "В 7:15 прозвонил колокол.", "Все вышли на берег."]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        let split_coverage = analyze_text_coverage(&split_src, &split_tgt);
+        assert!(split_coverage.split_proven, "{split_coverage:?}");
+        assert_eq!(split_coverage.compared, 2);
+        assert_eq!(split_coverage.order_preserved, Some(true));
+        let split_passport = build_passport_with_coverage(
+            &src,
+            &art,
+            3,
+            0,
+            0,
+            0,
+            0,
+            evidence,
+            split_coverage,
+        )
+        .unwrap();
+        assert_eq!(
+            split_passport
+                .criteria
+                .iter()
+                .find(|c| c.id == "AC-01")
+                .unwrap()
+                .status,
+            "pass"
+        );
+        assert_eq!(
+            split_passport
+                .criteria
+                .iter()
+                .find(|c| c.id == "AC-08")
+                .unwrap()
+                .status,
+            "pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_b08_review_job_flags_pair_gender_latin_name_and_idiom_radar() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("book-bf15"),
+            &[
+                "We both knew the truth.",
+                "Garveneer’a led the way.",
+                "They cut corners to finish.",
+            ],
+            &[
+                "Мы оба знали правду.",
+                "Garveneer’а повёл отряд.",
+                "Они срезали углы, чтобы закончить.",
+            ],
+        );
+        add_book_entity(
+            &store,
+            "book-bf15",
+            "Garveneer",
+            "Гарвенер",
+            EntityGender::Masculine,
+        );
+        add_book_style(
+            &store,
+            "book-bf15",
+            r#"
+[meta]
+schema_version = 1
+target_language = "Russian"
+
+[meta.scope]
+kind = "book"
+id = "book-bf15"
+
+[[pov_map]]
+chapter_pattern = "chapter"
+narrator_gender = "f"
+pair_gender = "f+f"
+"#,
+        );
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = false;
+        opts.do_decision = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+            .await
+            .unwrap();
+        let saved = findings(&store, &fixture.job_id);
+        let kinds: Vec<String> = saved.iter().map(|f| f.kind.to_lowercase()).collect();
+        assert!(
+            kinds.iter().any(|k| k.contains("pair_gender_slip")),
+            "f+f + 'мы оба' must flag PAIR-GENDER-SLIP: {saved:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| k.contains("glossary_forbidden")),
+            "Garveneer’а must stay flagged for GLOSSARY-FORBIDDEN: {saved:?}"
+        );
+        assert!(
+            saved.iter().any(|f| {
+                f.kind.to_lowercase().contains("idiom_radar")
+                    && f.message.contains("cut corners")
+            }),
+            "idiom radar hint must reach the review job: {saved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_b09_nonfiction_style_hints_and_cross_block_echo() {
+        let source = ["The inspectors found omissions in the records."];
+        let target =
+            ["В результате проведения проверки сотрудниками было осуществлено выявление нарушений порядка предоставления сведений о состоянии здания."];
+        for is_nonfiction in [false, true] {
+            let (fixture, store) =
+                setup_job("Russian", None, &source, &target);
+            let provider = ScriptedReviewProvider::new("yes");
+            let mut opts = options();
+            opts.do_semantic = false;
+            opts.do_patch = false;
+            opts.is_nonfiction = is_nonfiction;
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+            let has_hint = findings(&store, &fixture.job_id)
+                .iter()
+                .any(|f| f.kind.contains("translationese_risk"));
+            assert_eq!(
+                has_hint, !is_nonfiction,
+                "is_nonfiction={is_nonfiction} controls style hints"
+            );
+        }
+
+        let paragraphs = ["The beacon burned.", "The beacon burned.", "The beacon burned."];
+        let translations = ["Маяк сиял ярко.", "Маяк сиял ярко.", "Маяк сиял ярко."];
+        let (fixture, store) =
+            setup_job("Russian", Some("book-echo"), &paragraphs, &translations);
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = false;
+        run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+            .await
+            .unwrap();
+        let saved = findings(&store, &fixture.job_id);
+        assert!(
+            saved
+                .iter()
+                .any(|f| f.kind.to_lowercase().contains("style_echo")),
+            "three adjacent <p> blocks must trigger STYLE-ECHO: {saved:?}"
+        );
+
+        let (fixture2, store2) =
+            setup_job("Russian", Some("book-echo-refrain"), &paragraphs, &translations);
+        add_book_style(
+            &store2,
+            "book-echo-refrain",
+            r#"
+strict_echo_guard = true
+echo_exceptions = ["Маяк"]
+
+[meta]
+schema_version = 1
+target_language = "Russian"
+
+[meta.scope]
+kind = "book"
+id = "book-echo-refrain"
+"#,
+        );
+        let provider2 = ScriptedReviewProvider::new("yes");
+        let mut opts2 = options();
+        opts2.do_semantic = false;
+        opts2.do_patch = false;
+        run_review_job_with_provider(&store2, &fixture2.job_id, &provider2, "local", opts2)
+            .await
+            .unwrap();
+        let saved2 = findings(&store2, &fixture2.job_id);
+        assert!(
+            !saved2.iter().any(|f| {
+                f.kind.to_lowercase().contains("style_echo")
+                    && f.translation_excerpt
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains("маяк")
+            }),
+            "allowed refrain must be exempt from STYLE-ECHO: {saved2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_b09_style_debt_single_source_at_49_50_words_and_2_3_markers() {
+        async fn style_debt_count(markers: usize, total_words: usize) -> usize {
+            let mut words = vec!["осуществляет".to_string(); markers];
+            while words.len() < total_words {
+                words.push("слово".to_string());
+            }
+            let target_text = words.join(" ");
+            let (fixture, store) =
+                setup_job("Russian", None, &["He acts."], &[target_text.as_str()]);
+            let provider = ScriptedReviewProvider::new("yes");
+            let mut opts = options();
+            opts.do_semantic = false;
+            opts.do_patch = false;
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+            findings(&store, &fixture.job_id)
+                .iter()
+                .filter(|f| f.kind.to_lowercase().contains("style_debt"))
+                .count()
+        }
+        assert_eq!(style_debt_count(3, 50).await, 1);
+        assert_eq!(style_debt_count(3, 49).await, 0);
+        assert_eq!(style_debt_count(2, 50).await, 0);
+    }
+
+    #[test]
+    fn t_b10_unified_style06_threshold_table_and_short_irony() {
+        fn block(kind: &str, target: &str) -> ReviewBlock {
+            ReviewBlock {
+                segment_id: "s".into(),
+                block_id: "b".into(),
+                section_label: "1.1 LIGHT".into(),
+                section_role: SectionRole::Body,
+                kind: kind.into(),
+                source: "src".into(),
+                target: target.into(),
+            }
+        }
+        let words = |n: usize| vec!["слово"; n].join(" ");
+        let paragraph = |n: usize| block("paragraph", &words(n));
+        for voice in [1.49, 1.5, 1.6] {
+            assert!(
+                wants_style06_for_block(
+                    &paragraph(50),
+                    &decision_report_with(Some(voice), Some(0.0))
+                ),
+                "voice {voice} < 1.8 on 50 words"
+            );
+        }
+        assert!(!wants_style06_for_block(
+            &paragraph(50),
+            &decision_report_with(Some(1.8), Some(0.0))
+        ));
+        assert!(!wants_style06_for_block(
+            &paragraph(49),
+            &decision_report_with(Some(1.6), Some(0.0))
+        ));
+        assert!(!wants_style06_for_block(
+            &paragraph(50),
+            &decision_report_with(None, Some(0.0))
+        ));
+        assert!(!wants_style06_for_block(
+            &paragraph(50),
+            &decision_report_with(Some(3.0), Some(0.69))
+        ));
+        assert!(wants_style06_for_block(
+            &paragraph(50),
+            &decision_report_with(Some(3.0), Some(0.70))
+        ));
+        assert!(!wants_style06_for_block(
+            &block("heading", &words(50)),
+            &decision_report_with(Some(1.2), Some(0.0))
+        ));
+        // Short ironic reply is routed on its own signal.
+        let ironic = block("paragraph", "— Ну блестяще, — сказала она.");
+        assert!(wants_style06_for_block(
+            &ironic,
+            &decision_report_with(Some(1.6), Some(0.0))
+        ));
+        // has_issue keeps its calibrated 1.5 floor, while routing uses 1.8.
+        let report = decision_report_with(Some(1.6), Some(0.0));
+        assert!(!report.has_issue(0.55, 2.2));
+        assert!(report.wants_helium_idiom_review(50, false));
+    }
+
+    #[test]
+    fn t_b19_targeted_reserves_ten_percent_clean_sample_across_povs() {
+        let mut sheet = bookforge_core::style::built_in_style_for_target("Russian")
+            .expect("built-in RU style sheet");
+        sheet.pov_map = vec![
+            bookforge_core::style::PovRule {
+                chapter_pattern: "LIGHT".into(),
+                narrator: Some("L".into()),
+                ..Default::default()
+            },
+            bookforge_core::style::PovRule {
+                chapter_pattern: "DARKNESS".into(),
+                narrator: Some("D".into()),
+                ..Default::default()
+            },
+        ];
+        let mut blocks: Vec<ReviewBlock> = Vec::new();
+        for i in 0..450 {
+            blocks.push(ReviewBlock {
+                segment_id: format!("flagged-{i}"),
+                block_id: format!("fb-{i}"),
+                section_label: "1.1 LIGHT".into(),
+                section_role: SectionRole::Body,
+                kind: "paragraph".into(),
+                source: "Plain sentence.".into(),
+                target: "Обычное предложение.".into(),
+            });
+        }
+        let clean_start = blocks.len();
+        for (i, label) in (0..20)
+            .map(|i| format!("40.{i} LIGHT"))
+            .chain((0..20).map(|i| format!("50.{i} DARKNESS")))
+            .enumerate()
+        {
+            blocks.push(ReviewBlock {
+                segment_id: format!("clean-{i}"),
+                block_id: format!("cb-{i}"),
+                section_label: label,
+                section_role: SectionRole::Body,
+                kind: "paragraph".into(),
+                source: "Plain sentence.".into(),
+                target: "Чистое предложение.".into(),
+            });
+        }
+        let mut flagged = vec![false; blocks.len()];
+        for flag in flagged.iter_mut().take(clean_start) {
+            *flag = true;
+        }
+        let selected = select_decision_indices_with_context(
+            &blocks,
+            &flagged,
+            DecisionScope::Targeted,
+            400,
+            &[],
+            Some(&sheet),
+        );
+        assert_eq!(selected.len(), 400);
+        let clean_selected: Vec<usize> = selected
+            .iter()
+            .copied()
+            .filter(|&idx| idx >= clean_start)
+            .collect();
+        assert_eq!(clean_selected.len(), 40, "10% of cap reserved for clean");
+        assert!(
+            clean_selected.iter().any(|&idx| blocks[idx]
+                .section_label
+                .contains("LIGHT")),
+            "clean sample must cover LIGHT POV from the end"
+        );
+        assert!(
+            clean_selected.iter().any(|&idx| blocks[idx]
+                .section_label
+                .contains("DARKNESS")),
+            "clean sample must cover DARKNESS POV from the end"
+        );
     }
 }
