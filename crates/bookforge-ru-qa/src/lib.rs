@@ -183,17 +183,21 @@ pub fn audit_pair_with_options(
             snippet: src.chars().take(120).collect(),
         });
     }
-    // Calibrated on Shroud v2: triggering on `monotonous_run` alone flagged
-    // 150/222 paragraphs whose global CV diversity was >= 0.65 (125 >= 0.85)
-    // and 23 short 3-sentence passages. Require genuinely low CV score.
+    // Calibrated on Shroud v2 + 15 published Russian books (53k blocks):
+    // Orwell's 1984 triggers at score=0.443/0.635 on normal 4-sentence prose.
+    // Downgrade to Hint in nonfiction and tighten the fiction floor.
     if !refrain.is_some_and(|(original, translated)| original == translated)
-        && (rhythm.rhythm_score.is_some_and(|score| score < 0.45)
-            || (rhythm.monotonous_run && rhythm.rhythm_score.is_some_and(|score| score < 0.65)))
+        && (rhythm.rhythm_score.is_some_and(|score| score < 0.35)
+            || (rhythm.monotonous_run && rhythm.rhythm_score.is_some_and(|score| score < 0.50)))
     {
         findings.push(RuQaFinding {
             code: "RHYTHM-MONOTONOUS".into(),
             dimension: MqmDimension::Style,
-            severity: Severity::Warning,
+            severity: if feature_options.is_nonfiction {
+                Severity::Hint
+            } else {
+                Severity::Warning
+            },
             message: "Monotonous sentence rhythm (low CV score or close-length run)".into(),
             snippet: format!(
                 "sentences={}, score={:?}",
@@ -232,7 +236,24 @@ pub fn audit_pair_with_options(
             snippet: w,
         });
     }
+    const EN_CITATION_STOPWORDS: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "of", "on",
+        "or", "the", "to", "with",
+    ];
+    let has_cap_latin = feature_options.is_nonfiction
+        && find_unexpected_latin_words(tgt, protected_latin)
+            .iter()
+            .any(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
     for w in find_unexpected_latin_words(tgt, protected_latin) {
+        // Nonfiction routinely keeps brands, genes, orgs and bibliography titles
+        // in Latin (`CRISPR`, `OpenAI`, `Genentech`), plus short English function
+        // words (`of`, `the`, `and`, `by`) inside those cited titles.
+        if feature_options.is_nonfiction
+            && (w.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                || (has_cap_latin && EN_CITATION_STOPWORDS.contains(&w.as_str())))
+        {
+            continue;
+        }
         findings.push(RuQaFinding {
             code: "SCRIPT-LATIN".into(),
             dimension: MqmDimension::Fluency,
@@ -265,7 +286,10 @@ pub fn audit_pair_with_options(
     }
 
     // 5. Paired EN↔RU style, calques, bureaucracy, grammar, register
-    if !feature_options.austere_register
+    // `translationese-v1` fires 7.5x more on published nonfiction (48.2/1k vs
+    // 6.4/1k in fiction), so keep it fiction-only until domain-retrained.
+    if !feature_options.is_nonfiction
+        && !feature_options.austere_register
         && refrain.is_none()
         && let Some(hint) = literary::translationese::review(src, tgt, morph)
     {
@@ -277,6 +301,7 @@ pub fn audit_pair_with_options(
         narrator_register: feature_options.narrator_register,
         strict_echo_guard: feature_options.strict_echo_guard,
         allowed_refrains: feature_options.allowed_refrains,
+        is_nonfiction: feature_options.is_nonfiction,
     };
     for s in check_style_with_book_options(src, tgt, Some(morph), &book_style_options) {
         let severity = match s.severity {

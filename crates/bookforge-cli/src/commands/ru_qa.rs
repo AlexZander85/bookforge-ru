@@ -55,6 +55,8 @@ pub enum RuQaAction {
         json: Option<PathBuf>,
         #[arg(long, default_value_t = 30)]
         max_samples: usize,
+        #[arg(long, default_value_t = false)]
+        nonfiction: bool,
     },
     /// Deterministic EN term candidate indexer + preflight Bible gender verifier (`ensyntax`).
     IndexBible {
@@ -327,6 +329,7 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             ru_syntax_model,
             json,
             max_samples,
+            nonfiction,
         } => run_epub_audit(
             &source,
             &target,
@@ -334,6 +337,7 @@ pub async fn run(args: RuQaArgs) -> Result<()> {
             ru_syntax_model.as_deref(),
             json.as_deref(),
             max_samples,
+            nonfiction,
         ),
     }
 }
@@ -1349,6 +1353,18 @@ fn is_austere_chapter(
         "возвышен",
     ];
     AUSTERE_MARKERS.iter().any(|marker| meta.contains(marker))
+}
+
+fn syntax_hint_route(code: &str, severity: Severity, automatic: bool) -> Option<PatchRoute> {
+    if severity != Severity::Hint {
+        return None;
+    }
+    match (code, automatic) {
+        ("SYN-CLAUSE-GAP", true) => Some(PatchRoute::DeepSeek),
+        ("SYN-HEAVY-TREE", true) => Some(PatchRoute::Ignore),
+        ("SYN-CLAUSE-GAP" | "SYN-HEAVY-TREE", false) => Some(PatchRoute::Helium),
+        _ => None,
+    }
 }
 
 fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> PatchRoute {
@@ -2447,6 +2463,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         narrator_register: None,
         strict_echo_guard: false,
         allowed_refrains: &[],
+        is_nonfiction: options.is_nonfiction,
     };
     let mut unknown_spell_words: Vec<String> = Vec::new();
     let mut unknown_spell_seen: HashSet<String> = HashSet::new();
@@ -2572,11 +2589,27 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         );
         let mut finding_codes: HashSet<String> = HashSet::new();
         for f in rep.findings {
+            if f.code == bookforge_ru_qa::literary::naturalness::CODE {
+                if block.section_role == SectionRole::Body && block.kind == "paragraph" {
+                    findings.push(ReviewFinding {
+                        segment_id: block.segment_id.clone(),
+                        block_id: block.block_id.clone(),
+                        kind: f.code,
+                        severity: "low".into(),
+                        message: f.message,
+                        snippet: f.snippet,
+                        suggested_translation: None,
+                        reviewer_model: "bookforge-ru-qa/naturalness-v2".into(),
+                    });
+                }
+                continue;
+            }
             finding_codes.insert(f.code.clone());
             if f.code.starts_with("EVENT-") || f.code == "MOTIF-REFRAIN" {
                 substantive_flagged[block_index] = true;
             }
-            if f.severity == Severity::Hint {
+            let syntax_route = syntax_hint_route(&f.code, f.severity, options.automatic_review);
+            if f.severity == Severity::Hint && syntax_route.is_none() {
                 if f.code == bookforge_ru_qa::literary::translationese::CODE {
                     if style_hints
                         && block.section_role == SectionRole::Body
@@ -2622,7 +2655,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 Severity::Warning => "medium",
                 Severity::Hint => "low",
             };
-            match route_finding_code(&f.code, f.severity, options.is_nonfiction) {
+            match syntax_route
+                .unwrap_or_else(|| route_finding_code(&f.code, f.severity, options.is_nonfiction))
+            {
                 PatchRoute::Helium => {
                     block_he_flag[block_index] = true;
                     substantive_flagged[block_index] = true;
@@ -2633,7 +2668,10 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 }
                 PatchRoute::Ignore => {}
             }
-            block_issues[block_index].push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
+            if !matches!(syntax_route, Some(PatchRoute::Ignore)) {
+                block_issues[block_index]
+                    .push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
+            }
             findings.push(ReviewFinding {
                 segment_id: block.segment_id.clone(),
                 block_id: block.block_id.clone(),
@@ -4332,6 +4370,7 @@ fn run_epub_audit(
     ru_syntax_model: Option<&Path>,
     json_out: Option<&Path>,
     max_samples: usize,
+    is_nonfiction: bool,
 ) -> Result<()> {
     let morph = MorphEngine::bundled().map_err(|e| anyhow::anyhow!(e))?;
     let ru_syntax = load_ru_syntax(ru_syntax_model);
@@ -4380,13 +4419,17 @@ fn run_epub_audit(
             continue;
         }
         let gl_slice: &[(String, String)] = if aligned { &glossary } else { &[] };
+        let audit_feature_options = RuFeatureOptions {
+            is_nonfiction,
+            ..RuFeatureOptions::default()
+        };
         let rep = audit_pair_with_syntax(
             &src,
             &tgt,
             gl_slice,
             &protected_latin,
             &morph,
-            &RuFeatureOptions::default(),
+            &audit_feature_options,
             ru_syntax.as_ref(),
             en_syntax.as_ref(),
         );
@@ -5011,6 +5054,36 @@ mod review_job_tests {
         store
             .segment_qa_findings(job_id)
             .expect("findings readable")
+    }
+
+    #[tokio::test]
+    async fn naturalness_saves_only_a_local_note_even_when_patching_is_enabled() {
+        if load_ru_syntax(None).is_none() || load_en_syntax(None).is_none() {
+            return;
+        }
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["He made a decision."],
+            &["Он взял решение."],
+        );
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.enable_spell_batch = false;
+        let report =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        let saved = findings(&store, &fixture.job_id);
+        let note = saved
+            .iter()
+            .find(|f| f.reviewer_model.as_deref() == Some("bookforge-ru-qa/naturalness-v2"))
+            .expect("collocation hint");
+        assert!(note.message.contains("принять решение"));
+        assert!(note.suggested_translation.is_none());
+        assert!(report.applied_patches.is_empty());
+        assert!(provider.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -6228,6 +6301,29 @@ mod review_job_tests {
         assert!(
             saved.iter().any(|f| f.kind.contains("glossary")),
             "warning finding must still be persisted in SQLite"
+        );
+    }
+
+    #[test]
+    fn calibrated_syntax_routing_preserves_manual_review_and_strong_signals() {
+        for code in ["SYN-CLAUSE-GAP", "SYN-HEAVY-TREE"] {
+            assert_eq!(syntax_hint_route(code, Severity::Warning, true), None);
+            assert_eq!(
+                syntax_hint_route(code, Severity::Hint, false),
+                Some(PatchRoute::Helium)
+            );
+        }
+        assert_eq!(
+            syntax_hint_route("SYN-CLAUSE-GAP", Severity::Hint, true),
+            Some(PatchRoute::DeepSeek)
+        );
+        assert_eq!(
+            syntax_hint_route("SYN-HEAVY-TREE", Severity::Hint, true),
+            Some(PatchRoute::Ignore)
+        );
+        assert_eq!(
+            syntax_hint_route("STYLE-CRUTCH", Severity::Hint, true),
+            None
         );
     }
 

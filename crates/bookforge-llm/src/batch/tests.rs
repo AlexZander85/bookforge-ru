@@ -1453,6 +1453,69 @@ fn make_two_item_batch() -> TranslationBatch {
 }
 
 #[test]
+fn trained_draft_preflight_stays_local_to_primary_english_batches() {
+    let mut batch = make_two_item_batch();
+    let mut cfg = test_run_config();
+    cfg.target_language = "ru".into();
+    cfg.prompt_version = "batch_v5_enru_846bcab3".into();
+    let library = PromptLibrary::embedded();
+    let mut old = cfg.clone();
+    old.prompt_version = "batch_v5".into();
+    let sentence = "He shook his head. ";
+    for item in &mut batch.items {
+        item.source_text = sentence.repeat(84);
+        item.text_runs[0].text = item.source_text.clone();
+    }
+    let note = "покачать головой";
+    for mode in [
+        BatchMode::Plain,
+        BatchMode::MarkerSafe,
+        BatchMode::RunPreserving,
+        BatchMode::TurboTextOnly,
+    ] {
+        batch.mode = mode;
+        for compact in [true, false] {
+            cfg.compact_prompts = compact;
+            old.compact_prompts = compact;
+            let before = render_batch_prompt(&batch, &old, &library, "", 0).unwrap();
+            let after = render_batch_prompt(&batch, &cfg, &library, "", 0).unwrap();
+            assert_eq!(before.system, after.system);
+            assert!(!before.user.contains(note));
+            assert_eq!(after.user.matches(note).count(), 1);
+            assert!(after.user.contains("1,2. shook … head"));
+            let reserve = crate::draft_advice::reserve_tokens(
+                &cfg,
+                batch.items.iter().map(|b| b.source_text.len()),
+            );
+            assert!(token_estimate(&after.user) <= token_estimate(&before.user) + reserve);
+        }
+    }
+    batch.mode = BatchMode::Plain;
+    let quiet = |b: &TranslationBatch, c: &TranslationRunConfig, retry| {
+        assert!(
+            !render_batch_prompt(b, c, &library, "", retry)
+                .unwrap()
+                .user
+                .contains(note)
+        );
+    };
+    quiet(&batch, &cfg, 1);
+    batch.kind = BatchKind::Repair;
+    quiet(&batch, &cfg, 0);
+    batch.kind = BatchKind::Translation;
+    cfg.source_language = Some("de".into());
+    quiet(&batch, &cfg, 0);
+    cfg.source_language = None;
+    cfg.glossary
+        .guidance_by_segment
+        .insert("seg1".into(), "retry".into());
+    cfg.glossary
+        .radar_hints_by_segment
+        .insert("seg2".into(), "radar".into());
+    quiet(&batch, &cfg, 0);
+}
+
+#[test]
 fn draft_radar_shared_once_and_budgeted_across_batch_modes() {
     let mut batch = make_two_item_batch();
     let mut cfg = test_run_config();

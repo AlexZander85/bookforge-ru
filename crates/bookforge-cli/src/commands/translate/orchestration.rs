@@ -652,7 +652,7 @@ async fn run_translation_with_store<P>(
     cli_args: &TranslateArgs,
     settings: &ResolvedRunSettings,
     plan_application: Option<PlanApplication>,
-    provider_run: ProviderRun<P>,
+    mut provider_run: ProviderRun<P>,
     progress: Arc<dyn bookforge_core::ProgressSink>,
     store: Option<JobStore>,
 ) -> Result<()>
@@ -670,6 +670,12 @@ where
         Some(application) => (application.book, Some(application.applied_plan)),
         None => (read_book(input)?, None),
     };
+    provider_run.prompt_version = bookforge_llm::draft_advice::prompt_version(
+        settings.batch.enabled,
+        config.source_language.as_deref(),
+        book.metadata.language.as_deref(),
+        &config.target_language,
+    );
     progress.emit(bookforge_core::ProgressEvent::StageFinished {
         stage: "read_epub".to_string(),
         timestamp_ms: bookforge_core::progress::now_ms(),

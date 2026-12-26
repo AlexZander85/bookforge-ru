@@ -2,6 +2,7 @@ use crate::{MqmDimension, RuQaFinding, Severity};
 
 pub mod events;
 pub mod motifs;
+pub mod naturalness;
 mod speaker_hmm;
 pub mod speakers;
 pub mod translationese;

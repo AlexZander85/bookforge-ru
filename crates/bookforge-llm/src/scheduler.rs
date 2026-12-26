@@ -1325,6 +1325,16 @@ pub(crate) fn render_prompt(
     context_pairs: &[CompletedContext],
 ) -> Result<crate::prompt::Rendered> {
     let (glossary_json, glossary_prose) = glossary_for_segment(config, &segment.id.0);
+    let mut extra = prompt_extra_for_segment(config, &segment.id.0);
+    crate::draft_advice::append_notes(
+        &mut extra,
+        config,
+        segment
+            .source
+            .blocks
+            .iter()
+            .map(|b| (b.kind.as_str(), b.text.as_str(), segment.id.0.as_str())),
+    );
     let context_block = render_context_pairs(context_pairs);
     let mut vars = Substitutions::new();
     vars.string(
@@ -1379,10 +1389,7 @@ pub(crate) fn render_prompt(
             .map(|e| e.rendered_block.clone())
             .unwrap_or_default(),
     )
-    .raw(
-        "prompt_extra",
-        prompt_extra_for_segment(config, &segment.id.0),
-    )
+    .raw("prompt_extra", extra)
     .json(
         "protected_spans_json",
         &Value::Array(
@@ -2812,6 +2819,31 @@ mod tests {
 
         assert_eq!(translations[0].status, SegmentStatus::NeedsReview);
         assert!(translations[0].error.is_some());
+    }
+
+    #[test]
+    fn trained_draft_preflight_in_segment_mode_respects_retries() {
+        let text = "You must not leave the door unlocked. ".repeat(120);
+        let seg = segment("seg", 0, vec![("b0", &text)]);
+        let mut cfg = config();
+        cfg.target_language = "Russian".into();
+        cfg.prompt_version = "v3_enru_846bcab3".into();
+        let render = |c: &TranslationRunConfig| {
+            render_prompt(
+                &PromptLibrary::global().plain,
+                &seg,
+                c,
+                TranslationMode::Plain,
+                &[],
+            )
+            .unwrap()
+        };
+        let note = "Различай запрет";
+        assert!(render(&cfg).user.contains(note));
+        cfg.glossary
+            .guidance_by_segment
+            .insert("seg".into(), "retry".into());
+        assert!(!render(&cfg).user.contains(note));
     }
 
     #[test]

@@ -324,11 +324,13 @@ pub(crate) fn estimate_epub_with_options(
         target_language: options.target_language.to_string(),
         provider: options.provider.to_string(),
         model: model.clone(),
-        prompt_version: if settings.batch.enabled {
-            bookforge_core::PromptVersion::BatchV5.as_str().to_string()
-        } else {
-            bookforge_core::PromptVersion::V3.as_str().to_string()
-        },
+        prompt_version: bookforge_llm::draft_advice::prompt_version(
+            settings.batch.enabled,
+            options.source_language,
+            book.metadata.language.as_deref(),
+            options.target_language,
+        )
+        .to_string(),
         temperature: 0.2,
         scheduler: settings.scheduler.clone(),
         profile: settings.profile,

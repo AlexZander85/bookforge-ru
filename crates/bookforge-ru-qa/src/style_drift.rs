@@ -174,17 +174,18 @@ pub struct StyleBookOptions<'a> {
     pub narrator_register: Option<&'a str>,
     pub strict_echo_guard: bool,
     pub allowed_refrains: &'a [String],
+    pub is_nonfiction: bool,
 }
 
 pub fn check_style(src: &str, tgt: &str) -> Vec<StyleFinding> {
-    check_style_inner(src, tgt, None, false, None, None, false, &[])
+    check_style_inner(src, tgt, None, false, None, None, false, &[], false)
 }
 
 /// Morphology-aware style check: `CALQUE-LONG-NOUN-CHAIN` requires 4+
 /// consecutive `NOUN + Gen` tokens via `rumorph` (`LIT-20`), `COGNATE-REPEAT`
 /// uses `rumorph` lemmas, and `POSSESSIVE-BLOAT` checks possessive density.
 pub fn check_style_with_morph(src: &str, tgt: &str, morph: &MorphEngine) -> Vec<StyleFinding> {
-    check_style_inner(src, tgt, Some(morph), false, None, None, false, &[])
+    check_style_inner(src, tgt, Some(morph), false, None, None, false, &[], false)
 }
 
 /// Full morphology-aware style check with optional austere/alien register guard
@@ -204,6 +205,7 @@ pub fn check_style_with_options(
         None,
         false,
         &[],
+        false,
     )
 }
 
@@ -223,6 +225,7 @@ pub fn check_style_with_book_options(
         options.narrator_register,
         options.strict_echo_guard,
         options.allowed_refrains,
+        options.is_nonfiction,
     )
 }
 
@@ -236,6 +239,7 @@ fn check_style_inner(
     narrator_register: Option<&str>,
     strict_echo_guard: bool,
     allowed_refrains: &[String],
+    is_nonfiction: bool,
 ) -> Vec<StyleFinding> {
     let mut out = Vec::new();
     for r in RULES.iter() {
@@ -269,7 +273,7 @@ fn check_style_inner(
             });
         }
     }
-    out.extend(check_cognate_repeats(tgt, morph));
+    out.extend(check_cognate_repeats(tgt, morph, is_nonfiction));
     out.extend(check_pleo_root_duplicates(tgt, morph));
     out.extend(check_possessive_bloat(src, tgt, morph));
     if austere_register {
@@ -419,6 +423,72 @@ const COGNATE_STOP_LEMMAS: &[&str] = &[
     "надо",
     "сказать",
     "говорить",
+    "год",
+    "день",
+    "раз",
+    "дело",
+    "дом",
+    "рука",
+    "глаз",
+    "лицо",
+    "голова",
+    "голос",
+    "слово",
+    "жизнь",
+    "мир",
+    "время",
+    "место",
+    "человек",
+    "люди",
+    "работа",
+    "система",
+    "случай",
+    "вопрос",
+    "ответ",
+    "часть",
+    "группа",
+    "число",
+    "конец",
+    "начало",
+    "сторона",
+    "образ",
+    "уровень",
+    "сила",
+    "форма",
+    "способ",
+    "пример",
+    "модель",
+    "данные",
+    "книга",
+    "глава",
+    "автор",
+    "сделать",
+    "делать",
+    "иметь",
+    "знать",
+    "думать",
+    "видеть",
+    "увидеть",
+    "смотреть",
+    "посмотреть",
+    "понять",
+    "понимать",
+    "спросить",
+    "ответить",
+    "работать",
+    "получить",
+    "найти",
+    "дать",
+    "взять",
+    "прийти",
+    "пойти",
+    "выйти",
+    "войти",
+    "остаться",
+    "вернуться",
+    "начать",
+    "продолжить",
+    "должен",
 ];
 
 fn is_content_pos(pos: &str) -> bool {
@@ -459,7 +529,11 @@ fn is_derived_tautology(a_lemma: &str, b_lemma: &str, a_pos: &str, b_pos: &str) 
 /// and shared-root cognates (`перевёл перевод`, `новых новшеств`) using
 /// `rumorph` lemmas when available, skipping function words and intentional
 /// cross-sentence anaphora.
-fn check_cognate_repeats(tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFinding> {
+fn check_cognate_repeats(
+    tgt: &str,
+    morph: Option<&MorphEngine>,
+    is_nonfiction: bool,
+) -> Vec<StyleFinding> {
     struct Tok {
         surface: String,
         lemma: String,
@@ -529,7 +603,7 @@ fn check_cognate_repeats(tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFin
     }
 
     let mut out = Vec::new();
-    let window = if morph.is_some() { 12 } else { 16 };
+    let window = if morph.is_some() { 8 } else { 10 };
     for i in 0..tokens.len() {
         for j in (i + 1)..tokens.len().min(i + window) {
             let a = &tokens[i];
@@ -537,15 +611,25 @@ fn check_cognate_repeats(tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFin
             if a.sent_idx != b.sent_idx && (a.sent_start || b.sent_start) {
                 continue;
             }
-            let same_lemma = morph.is_some() && a.lemma == b.lemma && a.lemma.chars().count() >= 4;
+            // In nonfiction, repeating a domain noun (`нейросеть … нейросети`)
+            // is required terminology consistency, not a tautology.
+            let skip_noun_lemma =
+                is_nonfiction && a.pos == "NOUN" && b.pos == "NOUN" && a.surface != b.surface;
+            let same_lemma = morph.is_some()
+                && !skip_noun_lemma
+                && a.lemma == b.lemma
+                && a.lemma.chars().count() >= 5
+                && j <= i + 6;
             let common = a
                 .surface
                 .chars()
                 .zip(b.surface.chars())
                 .take_while(|(x, y)| x == y)
                 .count();
-            let same_stem = common >= 5
-                || (a.surface != b.surface && common >= 4 && a.lemma != b.lemma)
+            let min_len = a.surface.chars().count().min(b.surface.chars().count());
+            let max_len = a.surface.chars().count().max(b.surface.chars().count());
+            let same_stem = (common >= 6 && !skip_noun_lemma)
+                || (common == 5 && min_len <= 7 && max_len <= 9 && !skip_noun_lemma)
                 || (j == i + 1 && is_derived_tautology(&a.lemma, &b.lemma, &a.pos, &b.pos));
             if !same_lemma && !same_stem {
                 continue;
@@ -1325,6 +1409,7 @@ mod tests {
             narrator_register: None,
             strict_echo_guard: false,
             allowed_refrains: &[],
+            is_nonfiction: false,
         };
         let ironic = check_style_with_book_options(
             "The system works.",

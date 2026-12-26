@@ -1380,7 +1380,20 @@ pub(crate) fn render_batch_prompt_for_section(
     edge_context: Option<&str>,
 ) -> crate::prompt::Result<crate::prompt::Rendered> {
     let items_json = render_batch_items(batch, config);
-    let prompt_extra = render_batch_prompt_extra(&batch.items, config);
+    let mut prompt_extra = render_batch_prompt_extra(&batch.items, config);
+    if batch.kind == BatchKind::Translation && compact_retry_attempt == 0 {
+        crate::draft_advice::append_notes(
+            &mut prompt_extra,
+            config,
+            batch.items.iter().map(|item| {
+                (
+                    item.kind.as_str(),
+                    item.source_text.as_str(),
+                    item.segment_id.0.as_str(),
+                )
+            }),
+        );
+    }
     let template = batch_prompt_template(batch, config, library);
 
     let mut vars = Substitutions::new();

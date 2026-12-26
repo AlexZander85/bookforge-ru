@@ -3,6 +3,7 @@ pub mod book_bible;
 mod budget;
 pub mod concurrency;
 pub mod double_check;
+pub mod draft_advice;
 pub mod editorial_review;
 pub mod gemini_decisions;
 pub mod glossary_proposal;

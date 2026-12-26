@@ -111,6 +111,15 @@ pub fn find_mixed_words(text: &str, protected: &HashSet<String>) -> Vec<String> 
     }
     for m in HYPHEN_MIXED_RE.find_iter(&masked) {
         let w = m.as_str();
+        // Scientific compounds like `анти-CRISPR`, `псевдо-RNA` attach a
+        // Cyrillic prefix to an ALL-CAPS Latin acronym; keep flagging leaks
+        // with lowercase suffixes (`живом-ness`).
+        if let Some((_, lat)) = w.split_once('-')
+            && lat.chars().count() >= 2
+            && lat.chars().all(|c| c.is_ascii_uppercase())
+        {
+            continue;
+        }
         if !protected.contains(&w.to_lowercase()) && !out.iter().any(|existing| existing == w) {
             out.push(w.to_string());
         }
@@ -262,6 +271,12 @@ mod tests {
         assert!(
             find_mixed_words("В \u{043e}ubliette разума.", &protected)
                 .contains(&"\u{043e}ubliette".to_string())
+        );
+        // Ref15 Code_Breaker: legitimate Cyrillic prefix + ALL-CAPS acronym is ok,
+        // while inline mixed-script typos (`cгРНК`) must still be caught.
+        assert!(find_mixed_words("Системы анти-CRISPR и био-RNA.", &protected).is_empty());
+        assert!(
+            find_mixed_words("Копия cгРНК в тексте.", &protected).contains(&"cгРНК".to_string())
         );
     }
 }

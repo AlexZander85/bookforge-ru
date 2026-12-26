@@ -89,6 +89,8 @@ pub struct RuFeatureOptions<'a> {
     pub strict_echo_guard: bool,
     /// Intentional refrains exempt from the echo guard.
     pub allowed_refrains: &'a [String],
+    /// Relax fiction-calibrated style/Latin-brand heuristics on nonfiction.
+    pub is_nonfiction: bool,
 }
 
 #[derive(Debug, Clone)]

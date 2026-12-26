@@ -1,6 +1,5 @@
 //! `rusyntax` (`ru-syntax.bin`) + `ensyntax` (`en-syntax.bin`) parity and
-//! long-sentence quality checks (N8-04/N8-05). All findings are advisory
-//! `Warning`s; when either model is missing the checks silently skip.
+//! long-sentence quality checks (N8-04/N8-05). Findings are advisory.
 
 use crate::{MorphEngine, MqmDimension, RuQaFinding, Severity};
 use regex::Regex;
@@ -141,6 +140,67 @@ fn parse_en<'a>(
     parser.parse(&words)
 }
 
+/// Sentence-local CoNLL-style heads (one-based, root = zero) for offline induction.
+#[derive(serde::Serialize)]
+pub struct TrainingToken {
+    pub(crate) form: String,
+    pub(crate) lemma: String,
+    pub(crate) pos: String,
+    pub(crate) feats: String,
+    pub(crate) head: usize,
+    pub(crate) rel: String,
+}
+
+pub fn training_sentences(
+    text: &str,
+    english: bool,
+    en: &ensyntax::Parser,
+    ru: &RuParser,
+    morph: &MorphEngine,
+) -> Vec<Vec<TrainingToken>> {
+    let sentences = if english {
+        morph.split_sentences_en(text)
+    } else {
+        morph.split_sentences_ru(text)
+    };
+    let mut result = Vec::new();
+    for sentence in sentences {
+        let tokens = tokenize_sentence(morph, &sentence, english);
+        if tokens.is_empty() {
+            continue;
+        }
+        let arcs: Vec<_> = if english {
+            parse_en(en, &tokens)
+                .iter()
+                .map(|r| (r.head, r.deprel.to_owned()))
+                .collect()
+        } else {
+            parse_ru(ru, &tokens)
+                .iter()
+                .map(|r| (r.head, r.deprel.to_owned()))
+                .collect()
+        };
+        result.push(with_arcs(tokens, arcs));
+    }
+    result
+}
+
+fn with_arcs(tokens: Vec<SyntaxToken>, arcs: Vec<(usize, String)>) -> Vec<TrainingToken> {
+    assert_eq!(tokens.len(), arcs.len(), "dependency/token length mismatch");
+    tokens
+        .into_iter()
+        .zip(arcs)
+        .map(|(t, (head, rel))| TrainingToken {
+            form: t.raw.to_lowercase(),
+            lemma: t.lemma,
+            pos: t.upos,
+            feats: t.feats,
+            head,
+            rel,
+        })
+        .collect()
+}
+
 fn is_clause_rel(deprel: &str) -> bool {
     let base = deprel.split(':').next().unwrap_or(deprel);
     CLAUSE_RELS.contains(&base)
@@ -223,6 +283,23 @@ pub fn analyze_syntax_parity(
     ru_parser: &RuParser,
     morph: &MorphEngine,
 ) -> SyntaxParityStats {
+    analyze_with_collocations(en_text, ru_text, en_parser, ru_parser, morph, None)
+}
+
+fn analyze_with_collocations(
+    en_text: &str,
+    ru_text: &str,
+    en_parser: &ensyntax::Parser,
+    ru_parser: &RuParser,
+    morph: &MorphEngine,
+    mut hints: Option<&mut Vec<RuQaFinding>>,
+) -> SyntaxParityStats {
+    use crate::literary::naturalness;
+    let cues = if hints.is_some() {
+        naturalness::cues(en_text).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut stats = SyntaxParityStats::default();
     for sentence in morph.split_sentences_en(en_text) {
         let tokens = tokenize_sentence(morph, &sentence, true);
@@ -241,6 +318,19 @@ pub fn analyze_syntax_parity(
         let rels = parse_ru(ru_parser, &tokens);
         stats.ru_clauses += rels.iter().filter(|rel| is_clause_rel(rel.deprel)).count();
         stats.ru_max_depth = stats.ru_max_depth.max(relation_depth(&rels));
+        if !cues.is_empty()
+            && let Some(found) = hints.as_deref_mut()
+        {
+            let arcs = rels
+                .into_iter()
+                .map(|r| (r.head, r.deprel.to_owned()))
+                .collect();
+            let words = with_arcs(tokens, arcs);
+            if let Some(note) = naturalness::review(&cues, &words) {
+                found.push(note);
+                hints = None;
+            }
+        }
     }
     stats
 }
@@ -264,13 +354,31 @@ pub fn check_clause_parity(
     morph: &MorphEngine,
 ) -> Vec<RuQaFinding> {
     let stats = analyze_syntax_parity(en_text, ru_text, en_parser, ru_parser, morph);
+    check_clause_parity_stats(stats, en_text, ru_text)
+}
+
+/// Reuse the parsed block when both feature vectors and findings are needed.
+pub fn check_clause_parity_stats(
+    stats: SyntaxParityStats,
+    en_text: &str,
+    ru_text: &str,
+) -> Vec<RuQaFinding> {
     let mut findings = Vec::new();
+    let src = en_text.chars().count();
+    let tgt = ru_text.chars().count();
+    // Length corroborates moderate syntactic drift. Extreme gaps retain priority.
+    let ratio = tgt as f64 / src.max(1) as f64;
     if stats.en_clauses >= 3 && stats.ru_clauses <= 1 {
+        let strong = ratio < 0.90 || stats.en_clauses - stats.ru_clauses >= 6;
         findings.push(finding(
             "SYN-CLAUSE-GAP",
-            Severity::Warning,
+            if strong {
+                Severity::Warning
+            } else {
+                Severity::Hint
+            },
             format!(
-                "EN block has {} clause arcs but RU has only {} — likely hidden omission",
+                "EN block has {} clause arcs and RU has {} — check for omission or restructuring",
                 stats.en_clauses, stats.ru_clauses
             ),
             format!(
@@ -280,9 +388,14 @@ pub fn check_clause_parity(
         ));
     }
     if stats.ru_max_depth >= 7 && stats.ru_max_depth > stats.en_max_depth + 2 {
+        let strong = ratio > 1.10 || stats.ru_max_depth - stats.en_max_depth >= 6;
         findings.push(finding(
             "SYN-HEAVY-TREE",
-            Severity::Warning,
+            if strong {
+                Severity::Warning
+            } else {
+                Severity::Hint
+            },
             format!(
                 "RU dependency depth {} exceeds EN depth {} by more than 2",
                 stats.ru_max_depth, stats.en_max_depth
@@ -374,6 +487,151 @@ fn is_genitive_complement_after_quantifier(tokens: &[SyntaxToken], head_index: u
     tokens
         .get(head_index + 1)
         .is_some_and(|next| next.raw.eq_ignore_ascii_case("из") || next.raw.to_lowercase() == "из")
+}
+
+fn is_impersonal_predicative(token: &SyntaxToken) -> bool {
+    let low = token.raw.to_lowercase().replace('ё', "е");
+    matches!(
+        low.as_str(),
+        "достаточно"
+            | "необходимо"
+            | "можно"
+            | "нужно"
+            | "надо"
+            | "нельзя"
+            | "важно"
+            | "трудно"
+            | "легко"
+            | "просто"
+            | "сложно"
+            | "пора"
+            | "жаль"
+            | "стыдно"
+            | "страшно"
+            | "больно"
+            | "приятно"
+            | "хорошо"
+            | "плохо"
+            | "полезно"
+            | "вредно"
+            | "возможно"
+            | "невозможно"
+            | "вероятно"
+            | "очевидно"
+            | "известно"
+            | "понятно"
+            | "ясно"
+            | "видно"
+            | "слышно"
+            | "хватит"
+            | "довольно"
+            | "стоит"
+            | "следует"
+            | "приходится"
+            | "пришлось"
+    )
+}
+
+fn is_russian_preposition(token: &SyntaxToken) -> bool {
+    let low = token.raw.to_lowercase();
+    token.upos == "ADP"
+        || matches!(
+            low.as_str(),
+            "в" | "во"
+                | "на"
+                | "о"
+                | "об"
+                | "обо"
+                | "по"
+                | "из"
+                | "от"
+                | "до"
+                | "для"
+                | "с"
+                | "со"
+                | "к"
+                | "ко"
+                | "у"
+                | "при"
+                | "без"
+                | "под"
+                | "над"
+                | "за"
+                | "перед"
+                | "между"
+        )
+}
+
+/// Skip `rusyntax` mis-attachments where a modifier (`другой` in `на ветру
+/// другой плакат`) sits immediately before a compatible nominal head while the
+/// predicted head is incompatible.
+fn has_closer_compatible_nominal(
+    tokens: &[SyntaxToken],
+    dep_index: usize,
+    head_index: usize,
+) -> bool {
+    let dep = &tokens[dep_index];
+    for (idx, cand) in tokens
+        .iter()
+        .enumerate()
+        .take(tokens.len().min(dep_index + 3))
+        .skip(dep_index + 1)
+    {
+        if idx == head_index {
+            continue;
+        }
+        if matches!(cand.upos.as_str(), "NOUN" | "PROPN" | "PRON")
+            && compatible_features(dep, cand)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Skip elided prepositional phrases (`в каждом главную роль играл`), where the
+/// modifier right after a preposition acts as the nominal head of the PP.
+fn is_elided_prepositional_nominal(tokens: &[SyntaxToken], dep_index: usize) -> bool {
+    dep_index > 0
+        && is_russian_preposition(&tokens[dep_index - 1])
+        && !has_closer_compatible_nominal(tokens, dep_index, dep_index)
+}
+
+fn looks_like_ru_active_participle(word: &str) -> bool {
+    let low = word.to_lowercase();
+    let stem = [
+        "ущего", "ющего", "ащего", "ящего", "ущему", "ющему", "ащему", "ящему", "ущей", "ющей",
+        "ащей", "ящей", "ущую", "ющую", "ащую", "ящую", "ущим", "ющим", "ащим", "ящим", "ущих",
+        "ющих", "ащих", "ящих", "ущие", "ющие", "ащие", "ящие", "ущая", "ющая", "ащая", "ящая",
+        "ущее", "ющее", "ащее", "ящее", "ущий", "ющий", "ащий", "ящий", "вшего", "вшему", "вшей",
+        "вшую", "вшим", "вших", "вшие", "вшая", "вшее", "вший",
+    ];
+    low.chars().count() >= 6 && stem.iter().any(|s| low.ends_with(s))
+}
+
+/// Skip `rusyntax` mis-attachments where a participle (`противостоящей` in
+/// `руководителя команды, противостоящей вирусу`) is attached to its following
+/// object instead of its preceding compatible noun head.
+fn is_participle_with_adjacent_object(
+    tokens: &[SyntaxToken],
+    dep_index: usize,
+    head_index: usize,
+) -> bool {
+    let dep = &tokens[dep_index];
+    if head_index != dep_index + 1 {
+        return false;
+    }
+    let is_participle = dep.feats.contains("VerbForm=Part")
+        || (dep.upos == "VERB" && dep.case.is_some())
+        || dep.all_feats.iter().any(|(p, ..)| p == "VERB")
+        || looks_like_ru_active_participle(&dep.raw);
+    if !is_participle {
+        return false;
+    }
+    let start = dep_index.saturating_sub(2);
+    tokens[start..dep_index]
+        .iter()
+        .any(|prev| matches!(prev.upos.as_str(), "NOUN" | "PROPN") && compatible_features(dep, prev))
 }
 
 fn is_predicative_or_appositive_pair(
@@ -528,7 +786,8 @@ fn sentence_checks(
             .unwrap_or(0);
         let root = &tokens[root_index];
         let nominal = matches!(root.upos.as_str(), "NOUN" | "PROPN" | "PRON");
-        let predicate_root = matches!(root.upos.as_str(), "VERB" | "AUX" | "ADJ");
+        let predicate_root =
+            matches!(root.upos.as_str(), "VERB" | "AUX" | "ADJ") || is_impersonal_predicative(root);
         let broken = if predicate_root {
             false
         } else if nominal {
@@ -579,6 +838,9 @@ fn sentence_checks(
                 || has_clause_boundary_between(sentence, dep, head)
                 || is_genitive_complement_after_quantifier(tokens, head_index)
                 || is_predicative_or_appositive_pair(tokens, index, head_index)
+                || has_closer_compatible_nominal(tokens, index, head_index)
+                || is_elided_prepositional_nominal(tokens, index)
+                || is_participle_with_adjacent_object(tokens, index, head_index)
             {
                 continue;
             }
@@ -642,7 +904,8 @@ pub fn check_syntax_parity_checks(
         && !src.trim().is_empty()
         && !tgt.trim().is_empty()
     {
-        findings.extend(check_clause_parity(src, tgt, en, ru, morph));
+        let stats = analyze_with_collocations(src, tgt, en, ru, morph, Some(&mut findings));
+        findings.extend(check_clause_parity_stats(stats, src, tgt));
     }
     if let Some(ru) = ru_parser {
         findings.extend(check_ru_syntax_quality(tgt, ru, morph));
@@ -673,6 +936,61 @@ mod tests {
             RuParser::from_path(&ru_path).expect("load ru-syntax.bin"),
             ensyntax::Parser::from_path(&en_path).expect("load en-syntax.bin"),
         ))
+    }
+
+    #[test]
+    fn naturalness_uses_both_languages_and_never_forces_a_patch() {
+        let Some((ru, en)) = models() else { return };
+        let m = morph();
+        let notes = |a, b| {
+            check_syntax_parity_checks(a, b, Some(&ru), Some(&en), &m)
+                .into_iter()
+                .filter(|f| f.code == crate::literary::naturalness::CODE)
+                .collect::<Vec<_>>()
+        };
+        let english = "He made a decision.";
+        let bad = notes(english, "Он взял решение.");
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].severity, Severity::Hint);
+        assert!(bad[0].message.contains("принять решение"));
+        assert!(notes(english, "Он принял решение.").is_empty());
+        assert!(notes(english, "Суд вынес решение.").is_empty());
+        assert!(notes("He took the document.", "Он взял решение.").is_empty());
+        assert!(notes(english, "Он взял карандаш. Решение было простым.").is_empty());
+    }
+
+    #[test]
+    fn calibrated_parity_keeps_borderline_and_extreme_findings() {
+        let en = "abcdefghij";
+        let both = SyntaxParityStats {
+            en_clauses: 3,
+            ru_clauses: 1,
+            en_max_depth: 4,
+            ru_max_depth: 7,
+        };
+        let predict = |s, n| {
+            check_clause_parity_stats(s, en, &"я".repeat(n))
+                .into_iter()
+                .map(|f| f.severity)
+                .collect::<Vec<_>>()
+        };
+        use Severity::{Hint, Warning};
+        assert_eq!(predict(both, 8), [Warning, Hint]);
+        assert_eq!(predict(both, 9), [Hint, Hint]);
+        assert_eq!(predict(both, 11), [Hint, Hint]);
+        assert_eq!(predict(both, 12), [Hint, Warning]);
+        assert_eq!(
+            predict(
+                SyntaxParityStats {
+                    en_clauses: 7,
+                    ru_max_depth: 10,
+                    ..both
+                },
+                10
+            ),
+            [Warning, Warning]
+        );
+        assert!(predict(SyntaxParityStats::default(), 0).is_empty());
     }
 
     #[test]
@@ -820,5 +1138,36 @@ mod tests {
                 "false SYN-CASE-GOV on {sample:?}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn ref15_calibration_orwell_and_gone_girl_false_positives_suppressed() {
+        let Some((ru_parser, _en)) = models() else {
+            return;
+        };
+        let morph = MorphEngine::bundled().expect("morph");
+        for sample in [
+            "Ниже бился на ветру другой плакат, с оторванным углом, то открывая, то закрывая единственное слово.",
+            "Программы Двухминуток Ненависти каждый день менялись, но в каждом главную роль играл Гольдштейн.",
+        ] {
+            let found = check_ru_syntax_quality(sample, &ru_parser, &morph);
+            assert!(
+                !found.iter().any(|f| f.code == "SYN-CASE-GOV"),
+                "false SYN-CASE-GOV on 1984 sentence {sample:?}: {found:?}"
+            );
+        }
+        let gone_girl =
+            "Чтобы упасть в ее глазах, достаточно показаться похожим на всех остальных.";
+        let found = check_ru_syntax_quality(gone_girl, &ru_parser, &morph);
+        assert!(
+            !found.iter().any(|f| f.code == "SYN-BROKEN-ROOT"),
+            "false SYN-BROKEN-ROOT on Gone Girl sentence: {found:?}"
+        );
+        let code_breaker = "Пионеру CRISPR как нельзя лучше подходила роль руководителя команды, противостоящей вирусу.";
+        let found = check_ru_syntax_quality(code_breaker, &ru_parser, &morph);
+        assert!(
+            !found.iter().any(|f| f.code == "SYN-CASE-GOV"),
+            "false SYN-CASE-GOV on Code_Breaker participle sentence: {found:?}"
+        );
     }
 }

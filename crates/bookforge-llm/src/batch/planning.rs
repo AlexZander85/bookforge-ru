@@ -605,7 +605,13 @@ fn batch_fixed_token_estimate(
     config: Option<&TranslationRunConfig>,
 ) -> usize {
     config
-        .map(|config| token_estimate(&super::rendering::render_batch_prompt_extra(items, config)))
+        .map(|config| {
+            token_estimate(&super::rendering::render_batch_prompt_extra(items, config))
+                + crate::draft_advice::reserve_tokens(
+                    config,
+                    items.iter().map(|item| item.source_text.len()),
+                )
+        })
         .unwrap_or(0)
 }
 
