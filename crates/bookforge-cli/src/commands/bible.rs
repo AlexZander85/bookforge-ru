@@ -160,6 +160,18 @@ struct StyleTomlOut {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     banned_calques: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    rhythm_target: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    forbidden_register_words: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_register_tone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict_echo_guard: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    echo_exceptions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    wordplay_and_allusions: Vec<bookforge_core::style::WordplayAllusion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     chapter_recap: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     genre: Option<bookforge_core::style::BookGenre>,
@@ -273,6 +285,12 @@ pub(crate) fn serialize_style_sheet_toml(sheet: &StyleSheet) -> Result<String> {
         free_text,
         tu_vy_pairs: sheet.tu_vy_pairs.clone(),
         banned_calques: sheet.banned_calques.clone(),
+        rhythm_target: sheet.rhythm_target.clone(),
+        forbidden_register_words: sheet.forbidden_register_words.clone(),
+        allowed_register_tone: sheet.allowed_register_tone.clone(),
+        strict_echo_guard: sheet.strict_echo_guard,
+        echo_exceptions: sheet.echo_exceptions.clone(),
+        wordplay_and_allusions: sheet.wordplay_and_allusions.clone(),
         chapter_recap: sheet.chapter_recap.clone(),
         genre: sheet.genre,
         yo_policy: sheet.yo_policy.clone(),

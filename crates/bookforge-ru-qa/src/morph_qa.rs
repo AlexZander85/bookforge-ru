@@ -12,7 +12,7 @@ use rumorph::{Dictionary as RuDict, Source as RuSource};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-static CYR_WORD_TOKEN: LazyLock<Regex> =
+pub(crate) static CYR_WORD_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[\p{Cyrillic}]+").expect("valid regex"));
 static WORD_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[^\W\d_]+").expect("valid regex"));

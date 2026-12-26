@@ -8,6 +8,7 @@
 //!   dependency-parser hooks (enabled with `--features syntax`).
 
 use crate::prompts_ru::normalize_gender;
+use crate::{MqmDimension, RuQaFinding, Severity};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -277,6 +278,337 @@ pub fn check_first_person_gender_slips_with_morph(
     issues
 }
 
+static MALE_PRONOUN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?iu)\b(?:он|его|ему|нём|нем|ним)\b").expect("valid regex"));
+static MALE_ATTRIBUTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?iu)\b(?:сказал|ответил|спросил|крикнул|произнёс|произнес|проговорил|прошептал|бросил|добавил|заметил|продолжил|повторил|усмехнулся|кивнул|вздохнул|шепнул|возразил)\b")
+        .expect("valid regex")
+});
+static FEMALE_ATTRIBUTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?iu)\b(?:сказала|ответила|спросила|крикнула|произнесла|произнесла|проговорила|прошептала|бросила|добавила|заметила|продолжила|повторила|усмехнулась|кивнула|вздохнула|шепнула|возразила)\b")
+        .expect("valid regex")
+});
+static PAIR_MASC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?iu)\b(?:мы\s+оба|оба\s+из\s+нас|ни\s+один\s+из\s+нас|каждый\s+из\s+нас)\b")
+        .expect("valid regex")
+});
+
+const MASC_SHORT_ADJECTIVES: &[&str] = &[
+    "готов",
+    "рад",
+    "уверен",
+    "должен",
+    "согласен",
+    "виноват",
+    "прав",
+    "обязан",
+    "намерен",
+    "вынужден",
+    "спокоен",
+    "счастлив",
+    "точен",
+    "свободен",
+    "занят",
+    "знаком",
+];
+
+fn is_female_pair(pair_gender: &str) -> bool {
+    let parts: Vec<String> = pair_gender
+        .trim()
+        .to_ascii_lowercase()
+        .split(['+', ',', '/', '&'])
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.len() >= 2
+        && parts.iter().all(|part| {
+            matches!(
+                part.as_str(),
+                "f" | "female" | "fem" | "she" | "ж" | "женский" | "женщина"
+            )
+        })
+}
+
+fn clause_around(text: &str, start: usize, end: usize) -> &str {
+    let before = &text[..start];
+    let clause_start = before
+        .rfind(['.', '!', '?', '…', '\n', ';'])
+        .map_or(0, |idx| {
+            idx + before[idx..].chars().next().map_or(1, char::len_utf8)
+        });
+    let after = &text[end..];
+    let clause_end = after
+        .find(['.', '!', '?', '…', '\n', ';'])
+        .map_or(text.len(), |idx| end + idx);
+    &text[clause_start..clause_end]
+}
+
+fn clause_has_male_cue(clause: &str) -> bool {
+    MALE_PRONOUN_RE.is_match(clause) || MALE_ATTRIBUTION_RE.is_match(clause)
+}
+
+fn finding(code: &str, severity: Severity, message: String, snippet: String) -> RuQaFinding {
+    RuQaFinding {
+        code: code.to_string(),
+        dimension: MqmDimension::Fluency,
+        severity,
+        message,
+        snippet,
+    }
+}
+
+fn sentence_spans(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?' | '…' | '\n') {
+            let end = idx + ch.len_utf8();
+            let seg = &text[start..end];
+            if !seg.trim().is_empty() {
+                out.push(seg);
+            }
+            start = end;
+        }
+    }
+    if start < text.len() {
+        let seg = &text[start..];
+        if !seg.trim().is_empty() {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn is_second_person_singular(morph: &crate::morph_qa::MorphEngine, token: &str) -> bool {
+    let lower = token.to_lowercase();
+    if matches!(lower.as_str(), "ты" | "тебя" | "тебе" | "тобой" | "тобою") {
+        return true;
+    }
+    morph.ru_dict().analyze(&lower).iter().any(|p| {
+        morph.ru_dict().ud_tag(p.ud).is_some_and(|tag| {
+            matches!(tag.pos(), "VERB" | "AUX")
+                && tag.feat("Person") == Some("2")
+                && tag.feat("Number") == Some("Sing")
+        })
+    })
+}
+
+fn is_masculine_gender_cue(morph: &crate::morph_qa::MorphEngine, token: &str) -> bool {
+    let lower = token.to_lowercase();
+    if MASC_SHORT_ADJECTIVES.contains(&lower.as_str()) {
+        return true;
+    }
+    if !is_ru_past_verb_or_short_adj(&lower, morph) {
+        return false;
+    }
+    slavic_form_gender(&lower) == Some("Masc")
+}
+
+fn dash_replicas(sentence: &str) -> Vec<&str> {
+    let mut replicas = Vec::new();
+    let mut chars: Vec<(usize, char)> = sentence.char_indices().collect();
+    // Sentinel stops the end-of-replica scan without extra bounds checks.
+    chars.push((sentence.len(), '\0'));
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (idx, ch) = chars[i];
+        if matches!(ch, '—' | '–') {
+            let prev_ok = idx == 0
+                || sentence[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, ':' | '…' | '«' | '"'));
+            let next_ok = sentence[idx + ch.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace());
+            if prev_ok && next_ok {
+                let body_start = idx + ch.len_utf8();
+                let mut end = sentence.len();
+                for &(next_idx, next_ch) in chars.iter().skip(i + 1) {
+                    if matches!(next_ch, '—' | '–') {
+                        end = next_idx;
+                        break;
+                    }
+                }
+                let body = sentence[body_start..end].trim();
+                if !body.is_empty() {
+                    replicas.push(body);
+                }
+            }
+        }
+        i += 1;
+    }
+    replicas
+}
+
+fn replica_has_masc_self_reference(
+    replica: &str,
+    morph: &crate::morph_qa::MorphEngine,
+) -> Option<String> {
+    let words: Vec<&str> = WORD_RE.find_iter(replica).map(|m| m.as_str()).collect();
+    for (i, word) in words.iter().enumerate() {
+        let lower = word.to_lowercase();
+        if lower == "я" {
+            for cand in words.iter().skip(i + 1).take(4) {
+                let c_low = cand.to_lowercase();
+                if is_ru_past_verb_or_short_adj(&c_low, morph)
+                    && slavic_form_gender(&c_low) == Some("Masc")
+                {
+                    return Some(cand.to_string());
+                }
+            }
+        }
+    }
+    if let Some(first) = words.first() {
+        let lower = first.to_lowercase();
+        if MASC_SHORT_ADJECTIVES.contains(&lower.as_str()) && !replica.contains('?') {
+            return Some(first.to_string());
+        }
+    }
+    None
+}
+
+/// Flag masculine self-reference in a female narrator's own direct speech and
+/// masculine address directed at a female narrator (`W2-02`).
+pub fn check_pair_and_addressee_gender_slips(
+    text: &str,
+    narrator_gender: &str,
+    pair_gender: Option<&str>,
+) -> Vec<RuQaFinding> {
+    match crate::morph_qa::MorphEngine::bundled() {
+        Ok(morph) => check_pair_and_addressee_gender_slips_with_morph(
+            text,
+            narrator_gender,
+            pair_gender,
+            &morph,
+        ),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn check_pair_and_addressee_gender_slips_with_morph(
+    text: &str,
+    narrator_gender: &str,
+    pair_gender: Option<&str>,
+    morph: &crate::morph_qa::MorphEngine,
+) -> Vec<RuQaFinding> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    if pair_gender.is_some_and(is_female_pair) {
+        for m in PAIR_MASC_RE.find_iter(text) {
+            let clause = clause_around(text, m.start(), m.end());
+            if clause_has_male_cue(clause) {
+                continue;
+            }
+            let hit = m.as_str();
+            findings.push(finding(
+                "PAIR-GENDER-SLIP",
+                Severity::Warning,
+                format!(
+                    "Masculine dual/collective '{hit}' for an f+f narrator pair; use 'мы обе / обе из нас / ни одна из нас / каждая из нас'"
+                ),
+                hit.to_string(),
+            ));
+        }
+    }
+    if normalize_gender(narrator_gender) == Some("she") {
+        for sentence in sentence_spans(text) {
+            let has_male_attr = MALE_ATTRIBUTION_RE.is_match(sentence);
+            let has_female_attr = FEMALE_ATTRIBUTION_RE.is_match(sentence);
+            let has_male_pronoun = MALE_PRONOUN_RE.is_match(sentence);
+            let mut sentence_flagged = false;
+            if !has_male_attr && !has_male_pronoun {
+                for replica in dash_replicas(sentence) {
+                    if has_female_attr {
+                        if let Some(hit) = replica_has_masc_self_reference(replica, morph) {
+                            findings.push(finding(
+                                "ADDRESSEE-GENDER-SLIP",
+                                Severity::Warning,
+                                format!(
+                                    "Female narrator's own direct speech has a masculine form '{hit}'"
+                                ),
+                                snippet_truncate(sentence),
+                            ));
+                            sentence_flagged = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let words: Vec<&str> = WORD_RE.find_iter(replica).map(|m| m.as_str()).collect();
+                    let has_you = words.iter().any(|w| is_second_person_singular(morph, w));
+                    let masc_hit = words.iter().find_map(|w| {
+                        let lower = w.to_lowercase();
+                        if lower == "сам"
+                            && (has_you || replica.contains('?') || replica.contains('.'))
+                        {
+                            return Some(w.to_string());
+                        }
+                        if is_masculine_gender_cue(morph, w) {
+                            return Some(w.to_string());
+                        }
+                        None
+                    });
+                    if let Some(hit) = masc_hit
+                        && (has_you || {
+                            let first = words.first().map(|w| w.to_lowercase());
+                            first.is_some_and(|f| MASC_SHORT_ADJECTIVES.contains(&f.as_str()))
+                        })
+                    {
+                        findings.push(finding(
+                            "ADDRESSEE-GENDER-SLIP",
+                            Severity::Warning,
+                            format!(
+                                "Masculine address '{hit}' inside dialogue addressed to a female narrator"
+                            ),
+                            snippet_truncate(replica),
+                        ));
+                        sentence_flagged = true;
+                        break;
+                    }
+                }
+            }
+            if sentence_flagged || has_male_attr || has_male_pronoun || has_female_attr {
+                continue;
+            }
+            let words: Vec<&str> = WORD_RE.find_iter(sentence).map(|m| m.as_str()).collect();
+            for (i, word) in words.iter().enumerate() {
+                if !is_second_person_singular(morph, word) {
+                    continue;
+                }
+                let window_start = i.saturating_sub(2);
+                let window_end = (i + 6).min(words.len());
+                let mut hit: Option<String> = None;
+                for cand in &words[window_start..window_end] {
+                    let lower = cand.to_lowercase();
+                    if lower == "сам" || is_masculine_gender_cue(morph, cand) {
+                        hit = Some(cand.to_string());
+                        break;
+                    }
+                }
+                if let Some(hit) = hit {
+                    findings.push(finding(
+                        "ADDRESSEE-GENDER-SLIP",
+                        Severity::Warning,
+                        format!(
+                            "Masculine address '{hit}' to a female narrator (narrator_gender=f)"
+                        ),
+                        snippet_truncate(sentence),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    findings
+}
+
+fn snippet_truncate(text: &str) -> String {
+    text.trim().chars().take(120).collect()
+}
+
 /// Flag masculine case inflections appended to indeclinable female surnames
 /// ending in a consonant (e.g. `Умбар` -> `Умбара`/`Умбару`/`Умбаром`).
 pub fn check_indeclinable_female_surnames(text: &str, names: &[String]) -> Vec<crate::RuQaFinding> {
@@ -287,24 +619,31 @@ pub fn check_indeclinable_female_surnames(text: &str, names: &[String]) -> Vec<c
     for raw in names {
         let name = raw.trim();
         let last_word = name.split_whitespace().last().unwrap_or(name);
-        if last_word.chars().count() < 4 || last_word.contains('-') {
+        let segment = last_word
+            .rsplit('-')
+            .find(|part| !part.is_empty())
+            .unwrap_or(last_word);
+        if segment.chars().count() < 4 {
             continue;
         }
-        let Some(last_char) = last_word.chars().last().map(|c| c.to_ascii_lowercase()) else {
-            continue;
-        };
-        let last_lower = last_word.to_lowercase();
-        if last_lower
+        let segment_lower = segment.to_lowercase();
+        if segment_lower
             .chars()
             .last()
             .is_none_or(|c| !SLAVIC_CONSONANTS.contains(&c))
         {
-            let _ = last_char;
             continue;
         }
-        let escaped = regex::escape(&last_lower);
-        let Ok(re) = Regex::new(&format!(r"(?iu)\b({escaped}(?:а|у|е|ом|ым|ою))\b"))
-        else {
+        let segment_escaped = regex::escape(&segment_lower);
+        let full_lower = last_word.to_lowercase();
+        let stem_alt = if last_word.contains('-') && full_lower != segment_lower {
+            format!("{}|{}", regex::escape(&full_lower), segment_escaped)
+        } else {
+            segment_escaped
+        };
+        let Ok(re) = Regex::new(&format!(
+            r"(?iu)\b((?:{stem_alt})(?:а|я|у|ю|е|ом|ем|ым|ою))\b"
+        )) else {
             continue;
         };
         for m in re.find_iter(text) {
@@ -683,5 +1022,84 @@ mod gender_tests {
         );
         assert_eq!(umbar.len(), 2);
         assert_eq!(umbar[0].code, "NAME-BAD-DECLENSION");
+    }
+
+    #[test]
+    fn w2_02_pair_gender_and_female_addressee_regressions() {
+        let morph = crate::morph_qa::MorphEngine::bundled().expect("bundled NLP");
+        // [0480]: female narrator saying a masculine self-predicate.
+        let said = check_pair_and_addressee_gender_slips_with_morph(
+            "Я кивнула… и сказала: — Готов.",
+            "f",
+            None,
+            &morph,
+        );
+        assert!(
+            said.iter().any(|f| f.code == "ADDRESSEE-GENDER-SLIP"),
+            "{said:?}"
+        );
+        // [1070]: masculine address directed at a female narrator.
+        let addressed = check_pair_and_addressee_gender_slips_with_morph(
+            "Можешь и сам прилечь.",
+            "f",
+            None,
+            &morph,
+        );
+        assert!(
+            addressed.iter().any(|f| f.code == "ADDRESSEE-GENDER-SLIP"),
+            "{addressed:?}"
+        );
+        // [1208, 1243]: masculine dual/collective for an f+f pair.
+        for text in [
+            "Ни один из нас не был готов.",
+            "Мы оба пойдём.",
+            "Каждый из нас знал это.",
+        ] {
+            let pair =
+                check_pair_and_addressee_gender_slips_with_morph(text, "f", Some("f+f"), &morph);
+            assert!(
+                pair.iter().any(|f| f.code == "PAIR-GENDER-SLIP"),
+                "expected PAIR-GENDER-SLIP on {text:?}: {pair:?}"
+            );
+        }
+        // Negatives: male speaker / male addressee / masculine pragmatics.
+        assert!(
+            check_pair_and_addressee_gender_slips_with_morph(
+                "Он ответил: «Я готов».",
+                "f",
+                Some("f+f"),
+                &morph
+            )
+            .is_empty()
+        );
+        assert!(
+            check_pair_and_addressee_gender_slips_with_morph(
+                "«Мы оба пойдём», — сказал Бартох.",
+                "f",
+                Some("f+f"),
+                &morph
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn w2_06_hyphenated_indeclinable_surnames_are_flagged() {
+        let names = vec!["Сте-Этьен".to_string(), "Фенцзюан".to_string()];
+        let hits = check_indeclinable_female_surnames(
+            "Сте-Этьена и Сте-Этьену я видел рядом с Фенцзюаню.",
+            &names,
+        );
+        let snippets: Vec<&str> = hits.iter().map(|h| h.snippet.as_str()).collect();
+        assert!(
+            snippets.iter().any(|s| s.contains("Сте-Этьена")),
+            "{hits:?}"
+        );
+        assert!(
+            snippets.iter().any(|s| s.contains("Сте-Этьену")),
+            "{hits:?}"
+        );
+        assert!(snippets.iter().any(|s| s.contains("Фенцзюаню")), "{hits:?}");
+        assert!(hits.iter().all(|h| h.code == "NAME-BAD-DECLENSION"));
     }
 }

@@ -1940,6 +1940,7 @@ mod tests {
                 rendered_block: "=== Active style guide ===\nGenre: fiction.".to_string(),
                 fingerprint: "ru".to_string(),
                 genre: Some(crate::ru_prompts::BookGenre::Fiction),
+                sheet: None,
             }),
             entities: None,
             pause_signal: None,

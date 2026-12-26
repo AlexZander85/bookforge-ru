@@ -699,6 +699,7 @@ async fn run_pipeline(
                 entries_by_segment: selected.entries_by_segment,
                 prompt_extra: snapshot.prompt_extra.clone(),
                 guidance_by_segment: std::collections::HashMap::new(),
+                radar_hints_by_segment: std::collections::HashMap::new(),
             },
             fingerprint,
             active_terms,
@@ -1354,6 +1355,7 @@ fn style_run_config_from_snapshot(snapshot: &RunConfigSnapshot) -> Option<StyleR
             genre: bookforge_llm::ru_prompts::genre_from_style_block(
                 &snapshot.style_rendered_block,
             ),
+            sheet: None,
         })
     }
 }

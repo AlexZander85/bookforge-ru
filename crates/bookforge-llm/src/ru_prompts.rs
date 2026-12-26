@@ -67,9 +67,21 @@ GENDER, NAMES & TYPOGRAPHY (STRICT):\n\
   • «Я кивнула… и сказала: — Готов.» → «— Готова.» (держи род в инверсии и коротких репликах!)\n\
   • «Я обеспокоены. Я запрограммировали дрон.» → «Меня это беспокоит. Мне удалось запрограммировать дрон.»\n\
   • «Взгляд Умбара… по её вине» → «Взгляд Умбар… по её вине» (женскую фамилию на согласную не склоняй!)\n\
-  • «did not X and indirectly led» → сохраняй отрицание и направление действия («drawing a breath» = вдохнуть, не выдохнуть).\n\n{few_shot}"
+  • «did not X and indirectly led» → сохраняй отрицание и направление действия («drawing a breath» = вдохнуть, не выдохнуть).\n\n\
+{SYNTAX_TRANSFORMS_BLOCK}\n\n{few_shot}"
     )
 }
+
+/// STYLE-05: universal syntax transforms for literary EN→RU translation plus
+/// a one-beat silent self-check. Static across the whole book so prefix
+/// prompt caching stays hot.
+pub const SYNTAX_TRANSFORMS_BLOCK: &str = "\
+SYNTAX TRANSFORMS (перестраивай русскую фразу, а не копируй английскую):
+- Отглагольное существительное → живой глагол: «осуществление контроля» → «контролировали»; «избегание ошибок» → «не ошибались».
+- Громоздкий причастный хвост → два коротких предложения: «корабль, стоявший у причала, который построили ещё до войны» → «Корабль стоял у причала. Его построили ещё до войны».
+- Рема (новое и важное) — в конец фразы: переноси ударное слово или оборот в конец предложения, сохраняя все факты и связи.
+- Английская идиома → живой русский образ той же тональности: «cut corners» → «срезать углы» / «схалтурить»; «did not X and Y» → «не X и даже не Y».
+САМОПРОВЕРКА ПЕРЕД ОТВЕТОМ (1 такт, без вывода мыслей): сначала пойми сцену и смысл, потом скажи по-русски. Если получилось два и более родительных подряд или канцеляризмы «избегание», «осуществление», «достигшие этой точки» — перестрой фразу, не меняя факты.";
 
 /// Russian editorial stage role (critic/editor/proofreader) wired into the
 /// double-check prompts (`LIT-09`/`F10`).
@@ -183,6 +195,17 @@ mod tests {
         assert!(!text.contains("Preserve exact inline markers"));
         assert!(!text.contains("exactly in place"));
         assert!(!text.contains("article concord"));
+    }
+
+    #[test]
+    fn style_05_syntax_transforms_and_self_check_are_static_addendum() {
+        let addendum = russian_system_addendum_for_genre("", Some(BookGenre::Fiction));
+        assert!(addendum.contains("SYNTAX TRANSFORMS"));
+        assert!(addendum.contains("Отглагольное существительное → живой глагол"));
+        assert!(addendum.contains("Рема (новое и важное) — в конец фразы"));
+        assert!(addendum.contains("Английская идиома → живой русский образ"));
+        assert!(addendum.contains("САМОПРОВЕРКА ПЕРЕД ОТВЕТОМ"));
+        assert!(addendum.contains("избегание"));
     }
 
     #[test]

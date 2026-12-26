@@ -235,6 +235,7 @@ pub(super) async fn run_mock_translation_with_store(
             compact_prompts: settings.compact_prompts,
             cancel_token: cancel_token.clone(),
             gemini_manager: None,
+            pilot_editor: None,
         },
         progress,
         store,
@@ -316,6 +317,14 @@ pub(super) async fn run_openai_compatible_translation_with_store(
             model = %model,
             "using opt-in Gemini multi-key rotator pool"
         );
+        let pilot_editor = build_pilot_editor(
+            cli_args,
+            config,
+            settings,
+            Some(&provider_config.base_url),
+            Some(&provider_config.api_key_env),
+            cancel_token.clone(),
+        );
         let shared_manager = bookforge_llm::KeyManagerV106::new(
             keys.len(),
             bookforge_llm::gemini_free_tier_pool_config(keys.len()),
@@ -374,6 +383,7 @@ pub(super) async fn run_openai_compatible_translation_with_store(
                 compact_prompts: settings.compact_prompts,
                 cancel_token: cancel_token.clone(),
                 gemini_manager: Some(shared_manager),
+                pilot_editor,
             },
             progress,
             store,
@@ -414,6 +424,14 @@ pub(super) async fn run_openai_compatible_translation_with_store(
         timestamp_ms: bookforge_core::progress::now_ms(),
     });
 
+    let pilot_editor = build_pilot_editor(
+        cli_args,
+        config,
+        settings,
+        Some(&provider_config.base_url),
+        Some(&provider_config.api_key_env),
+        cancel_token.clone(),
+    );
     run_translation_with_store(
         input,
         config,
@@ -437,6 +455,7 @@ pub(super) async fn run_openai_compatible_translation_with_store(
             compact_prompts: settings.compact_prompts,
             cancel_token: cancel_token.clone(),
             gemini_manager: None,
+            pilot_editor,
         },
         progress,
         store,
@@ -456,6 +475,173 @@ struct ProviderRun<P> {
     compact_prompts: bool,
     cancel_token: tokio_util::sync::CancellationToken,
     gemini_manager: Option<bookforge_llm::KeyManagerV106>,
+    pilot_editor: Option<PilotEditor>,
+}
+
+/// STYLE-08 pilot editor (premium model, usually Gemini Helium) resolved from
+/// `--double-check-*` or `--bible-*` endpoints.
+enum PilotEditor {
+    Mock(MockProvider),
+    OpenAi(OpenAiCompatibleProvider),
+    MultiKey(bookforge_llm::MultiKeyProvider<OpenAiCompatibleProvider>),
+}
+
+impl LlmProvider for PilotEditor {
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> std::result::Result<CompletionResponse, LlmError> {
+        match self {
+            Self::Mock(provider) => provider.complete(request).await,
+            Self::OpenAi(provider) => provider.complete(request).await,
+            Self::MultiKey(provider) => provider.complete(request).await,
+        }
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        match self {
+            Self::Mock(provider) => provider.capabilities(),
+            Self::OpenAi(provider) => provider.capabilities(),
+            Self::MultiKey(provider) => provider.capabilities(),
+        }
+    }
+
+    fn is_reasoning(&self) -> bool {
+        match self {
+            Self::Mock(provider) => provider.is_reasoning(),
+            Self::OpenAi(provider) => provider.is_reasoning(),
+            Self::MultiKey(provider) => provider.is_reasoning(),
+        }
+    }
+
+    fn quota_fallback_used(&self) -> bool {
+        match self {
+            Self::Mock(provider) => provider.quota_fallback_used(),
+            Self::OpenAi(provider) => provider.quota_fallback_used(),
+            Self::MultiKey(provider) => provider.quota_fallback_used(),
+        }
+    }
+}
+
+fn build_pilot_editor(
+    cli_args: &TranslateArgs,
+    config: &TranslationConfig,
+    settings: &ResolvedRunSettings,
+    primary_base_url: Option<&str>,
+    primary_api_key_env: Option<&str>,
+    cancel_token: tokio_util::sync::CancellationToken,
+) -> Option<PilotEditor> {
+    if !cli_args.ru_full
+        || config.provider == "mock"
+        || !bookforge_llm::is_russian_target(&config.target_language)
+    {
+        return None;
+    }
+    let (provider_name, model_override, base_url_override, api_key_override) =
+        if let Some(provider) = cli_args.double_check_provider.as_deref() {
+            (
+                provider,
+                cli_args.double_check_model.clone(),
+                cli_args.double_check_base_url.clone(),
+                cli_args.double_check_api_key_env.clone(),
+            )
+        } else {
+            let provider = cli_args.bible_provider.as_deref()?;
+            (
+                provider,
+                cli_args.bible_model.clone(),
+                cli_args.bible_base_url.clone(),
+                cli_args.bible_api_key_env.clone(),
+            )
+        };
+    let provider_name = provider_name.trim();
+    if provider_name.is_empty() {
+        return None;
+    }
+    if provider_name == "mock" {
+        return Some(PilotEditor::Mock(
+            MockProvider::new(MockMode::Identity, &config.target_language)
+                .with_cancel(cancel_token),
+        ));
+    }
+    let same_provider = provider_name == config.provider;
+    let model = model_override.or_else(|| {
+        bookforge_core::providers::provider_defaults(provider_name)
+            .and_then(|defaults| defaults.default_model)
+            .map(str::to_string)
+    });
+    let Some(model) = model else {
+        tracing::warn!(
+            provider = provider_name,
+            "pilot editor skipped: no model configured for the review provider"
+        );
+        return None;
+    };
+    let base_url = base_url_override
+        .as_deref()
+        .or_else(|| same_provider.then_some(primary_base_url).flatten());
+    let api_key_env = api_key_override
+        .as_deref()
+        .or_else(|| same_provider.then_some(primary_api_key_env).flatten());
+    let provider_cfg = match provider_config(
+        provider_name,
+        Some(&model),
+        base_url,
+        api_key_env,
+        settings.provider.timeout_seconds,
+        2,
+        bookforge_core::ReasoningMode::Off,
+        bookforge_core::RetryAfterPolicy::JitteredExponential,
+        30,
+        4,
+        settings.provider.json_mode,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(error = %err, "pilot editor skipped: provider config failed");
+            return None;
+        }
+    };
+    if cli_args.gemini_key_pool && provider_name == "gemini" {
+        let keys = bookforge_llm::discover_gemini_keys_from_env();
+        if keys.is_empty() {
+            tracing::warn!("pilot editor skipped: --gemini-key-pool has no keys");
+            return None;
+        }
+        let manager = bookforge_llm::KeyManagerV106::new(
+            keys.len(),
+            bookforge_llm::gemini_helium_pool_config(keys.len(), &model),
+        );
+        let mut providers = Vec::with_capacity(keys.len());
+        for key in &keys {
+            match OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+                provider_cfg.clone(),
+                cancel_token.clone(),
+                cli_args.gemini_proxy.as_deref(),
+            ) {
+                Ok(provider) => {
+                    providers.push(provider.with_bearer_credential(Some(key.expose().to_string())))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "pilot editor skipped: provider init failed");
+                    return None;
+                }
+            }
+        }
+        let pool = bookforge_llm::MultiKeyProvider::new_shared(model, providers, manager);
+        return Some(PilotEditor::MultiKey(pool));
+    }
+    match OpenAiCompatibleProvider::new_with_cancel_and_proxy(
+        provider_cfg,
+        cancel_token,
+        cli_args.gemini_proxy.as_deref(),
+    ) {
+        Ok(provider) => Some(PilotEditor::OpenAi(provider)),
+        Err(err) => {
+            tracing::warn!(error = %err, "pilot editor skipped: provider init failed");
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,6 +660,7 @@ where
     P: LlmProvider + Clone + crate::accounting::AttachAttemptObserver,
 {
     let shared_gemini_manager = provider_run.gemini_manager.clone();
+    let pilot_editor = provider_run.pilot_editor;
     let started = std::time::Instant::now();
     progress.emit(bookforge_core::ProgressEvent::StageStarted {
         stage: "read_epub".to_string(),
@@ -661,7 +848,7 @@ where
         }
     }
 
-    let glossary = prepare_glossary_run_config(
+    let mut glossary = prepare_glossary_run_config(
         &store,
         &cli_args.glossary,
         config.source_language.as_deref(),
@@ -679,8 +866,40 @@ where
         cli_args.glossary_budget_tokens,
     )
     .rules_by_segment;
+    // W2-04: `alsoby` sections get a concise instruction to localize every
+    // listed book title consistently with the rest of the book.
+    {
+        let role_by_section: std::collections::HashMap<&str, bookforge_epub::reader::SectionRole> =
+            book.sections
+                .iter()
+                .map(|section| {
+                    (
+                        section.id.0.as_str(),
+                        bookforge_epub::reader::classify_section_role(
+                            &section.href,
+                            None,
+                            section.title.as_deref(),
+                        ),
+                    )
+                })
+                .collect();
+        const ALSOBY_HINT: &str = "Section role=alsoby: translate and localize every book title in this list of other books by the author, keeping each title identical to its renderings elsewhere in the book.";
+        for segment in &segments {
+            let role = role_by_section
+                .get(segment.section_id.0.as_str())
+                .copied()
+                .unwrap_or(bookforge_epub::reader::SectionRole::Body);
+            if role == bookforge_epub::reader::SectionRole::AlsoBy {
+                glossary
+                    .run_config
+                    .guidance_by_segment
+                    .entry(segment.id.0.clone())
+                    .or_insert_with(|| ALSOBY_HINT.to_string());
+            }
+        }
+    }
     let mut context_run_config = context_run_config_from_args(cli_args);
-    let style = prepare_style_run_config(
+    let mut style = prepare_style_run_config(
         &store,
         &cli_args.style,
         &config.target_language,
@@ -787,6 +1006,79 @@ where
     let provider = provider_run
         .provider
         .attach_attempt_observer(ledger.observer(bookforge_llm::AttemptPhase::Primary));
+    // STYLE-07: one cheap pre-flight idiom/allusion radar pass whose cards are
+    // injected only into the segments that contain the matched term.
+    if cli_args.ru_full
+        && config.provider != "mock"
+        && bookforge_llm::is_russian_target(&config.target_language)
+        && let Some(report) = bookforge_llm::idiom_radar::scan_radar_from_blocks(&book.blocks)
+        && !report.hits.is_empty()
+    {
+        let cards = bookforge_llm::idiom_radar::calibrate_radar_cards(&provider, &report).await;
+        let hints = bookforge_llm::idiom_radar::radar_hints_by_segment(&segments, &cards);
+        if !hints.is_empty() {
+            let total = hints.len();
+            glossary.run_config.radar_hints_by_segment = hints;
+            progress.emit(bookforge_core::ProgressEvent::Warning {
+                kind: "idiom_allusion_radar".to_string(),
+                message: format!(
+                    "idiom/allusion radar attached cards to {total} segment(s) from {} hit(s)",
+                    report.hits.len()
+                ),
+                timestamp_ms: bookforge_core::progress::now_ms(),
+            });
+        }
+    }
+    // STYLE-08: pilot calibration before segments 2..N. One draft pass plus
+    // one editor (Helium) call; resulting `EN → Было → Стало` anchors are
+    // appended once to the static system style block to keep caching.
+    if let Some(editor) = pilot_editor.as_ref()
+        && let Some(style_run) = style.run_config.as_ref()
+    {
+        let sources =
+            bookforge_llm::pilot::select_pilot_sources(&segments, style_run.sheet.as_ref());
+        if !sources.is_empty() {
+            match bookforge_llm::pilot::pilot_calibrate(
+                &provider,
+                editor,
+                &sources,
+                &style.rendered_block,
+            )
+            .await
+            {
+                Ok(anchors) => {
+                    let block = bookforge_llm::pilot::build_voice_anchors_block(&anchors, 2_400);
+                    if !block.is_empty() {
+                        bookforge_llm::pilot::append_voice_anchors(
+                            &mut style.rendered_block,
+                            &block,
+                        );
+                        if let Some(run) = style.run_config.as_mut() {
+                            bookforge_llm::pilot::append_voice_anchors(
+                                &mut run.rendered_block,
+                                &block,
+                            );
+                        }
+                        progress.emit(bookforge_core::ProgressEvent::Warning {
+                            kind: "pilot_calibrate".to_string(),
+                            message: format!(
+                                "pilot calibration added {} voice anchor(s) to the static system block",
+                                anchors.len()
+                            ),
+                            timestamp_ms: bookforge_core::progress::now_ms(),
+                        });
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        error = %err,
+                        "pilot calibration skipped after provider error"
+                    );
+                }
+            }
+        }
+    }
     let control_watcher = crate::control::ControlFileWatcher::spawn_with_stop_cancel(
         store.path().to_path_buf(),
         job.id.clone(),

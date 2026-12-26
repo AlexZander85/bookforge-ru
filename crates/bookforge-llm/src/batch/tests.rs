@@ -1941,6 +1941,7 @@ async fn rendered_prompt_context_budget_never_calls_translation_or_repair_provid
         rendered_block: "Use brief sentences. ".repeat(400),
         fingerprint: "oversized-style".into(),
         genre: None,
+        sheet: None,
     });
     let translated = translate_batches_with_callback(
         provider,
@@ -5365,6 +5366,7 @@ fn ru_batch_prompt_injects_contract_and_explicit_genre() {
         rendered_block: "=== Active style guide ===\nGenre: sci_fi.".to_string(),
         fingerprint: "ru-style".to_string(),
         genre: Some(crate::ru_prompts::BookGenre::SciFi),
+        sheet: None,
     });
     for compact in [false, true] {
         config.compact_prompts = compact;
@@ -5391,6 +5393,7 @@ fn f26_static_style_and_entities_stay_byte_identical_in_system_prefix() {
         rendered_block: "=== Active style guide ===\nGenre: fiction.\nСТИЛЬ-МАРКЕР".to_string(),
         fingerprint: "style-f26".to_string(),
         genre: Some(crate::ru_prompts::BookGenre::Fiction),
+        sheet: None,
     });
     config.entities = Some(crate::EntityRunConfig {
         rendered_block: "=== Entity grammatical agreement ===\nМари — она (сказала)".to_string(),
@@ -5488,6 +5491,7 @@ async fn ru_batch_repair_prompt_carries_contract() {
         rendered_block: "=== Active style guide ===\nGenre: fiction.".to_string(),
         fingerprint: "ru".to_string(),
         genre: Some(crate::ru_prompts::BookGenre::Fiction),
+        sheet: None,
     });
     translate_batches_with_callback(
         provider,
@@ -5657,5 +5661,187 @@ async fn batch_http_attempt_zero_uses_genre_profile_temperature() {
             (actual - expected).abs() < 1e-5,
             "{genre:?}: expected {expected}, got {actual}"
         );
+    }
+}
+
+fn ru_pov_sheet() -> bookforge_core::style::StyleSheet {
+    use bookforge_core::style::{DoNotFields, PovRule, RegisterFields, StyleSheet, VoiceFields};
+    StyleSheet {
+        scope_kind: bookforge_core::GlossaryScopeKind::Book,
+        scope_id: Some("shroud".to_string()),
+        target_language: "Russian".to_string(),
+        register: RegisterFields {
+            narration: Some("ломай английский порядок слов".to_string()),
+            narration_tense: Some("past".to_string()),
+            dialogue_default: None,
+            loanword_policy: None,
+        },
+        voice: VoiceFields {
+            narrator_register: Some("отстранённый, холодный".to_string()),
+            preserve_anglicisms: Some(false),
+            target_audience: None,
+            gender_of_unspecified_narrator: None,
+        },
+        free_text_instructions: None,
+        do_not: DoNotFields::default(),
+        tu_vy_pairs: Vec::new(),
+        tu_vy_matrix: Vec::new(),
+        banned_calques: vec!["делать разницу".to_string()],
+        rhythm_target: None,
+        forbidden_register_words: Vec::new(),
+        allowed_register_tone: None,
+        strict_echo_guard: None,
+        echo_exceptions: Vec::new(),
+        wordplay_and_allusions: Vec::new(),
+        chapter_recap: None,
+        genre: None,
+        yo_policy: None,
+        narrator_gender: None,
+        pov_map: vec![
+            PovRule {
+                chapter_pattern: "LIGHT|PROLOGUE".to_string(),
+                narrator: Some("Джуна".to_string()),
+                narrator_gender: Some("f".to_string()),
+                tense: Some("past".to_string()),
+                address_to_reader: Some("ты".to_string()),
+                ..Default::default()
+            },
+            PovRule {
+                chapter_pattern: "DARKNESS".to_string(),
+                narrator: Some("Отдел".to_string()),
+                narrator_gender: Some("they".to_string()),
+                tense: Some("present".to_string()),
+                address_to_reader: Some("вы".to_string()),
+                ..Default::default()
+            },
+        ],
+        nonbinary_strategy: Some("impersonal_1p_plural_3p".to_string()),
+        forbidden_variants: Vec::new(),
+        indeclinable_female_names: Vec::new(),
+    }
+}
+
+#[test]
+fn active_pov_card_is_appended_to_user_not_system() {
+    let batch = make_two_item_batch();
+    let mut config = test_run_config();
+    config.target_language = "Russian".to_string();
+    config.style = Some(crate::StyleRunConfig {
+        rendered_block: "=== Active style guide ===\nGenre: science fiction.".to_string(),
+        fingerprint: "ru-pov".to_string(),
+        genre: Some(crate::ru_prompts::BookGenre::SciFi),
+        sheet: Some(ru_pov_sheet()),
+    });
+    let light = render_batch_prompt_for_section(
+        &batch,
+        &config,
+        &PromptLibrary::embedded(),
+        "",
+        0,
+        Some("1.2 LIGHT"),
+    )
+    .expect("light prompt");
+    let darkness = render_batch_prompt_for_section(
+        &batch,
+        &config,
+        &PromptLibrary::embedded(),
+        "",
+        0,
+        Some("2.4 DARKNESS"),
+    )
+    .expect("darkness prompt");
+    assert_eq!(
+        light.system, darkness.system,
+        "system prefix must stay byte-identical across POV chapters"
+    );
+    assert!(!light.system.contains("[ACTIVE POV:"));
+    assert!(!darkness.system.contains("[ACTIVE POV:"));
+    assert!(light.user.contains("[ACTIVE POV: chapter=\"1.2 LIGHT\""));
+    assert!(light.user.contains("gender=\"f\""));
+    assert!(light.user.contains("ж. род"));
+    assert!(light.user.contains("— Готова."));
+    assert!(
+        darkness
+            .user
+            .contains("[ACTIVE POV: chapter=\"2.4 DARKNESS\"")
+    );
+    assert!(darkness.user.contains("gender=\"they\""));
+    assert!(darkness.user.contains("я попадали / я обеспокоены"));
+    assert_ne!(light.user, darkness.user);
+    // STYLE-05 universal VOICE line travels with the dynamic card in user.
+    assert!(light.user.contains("[VOICE:"));
+    assert!(light.user.contains("ЗАПРЕЩЕНО=делать разницу"));
+    assert!(!light.system.contains("[VOICE:"));
+}
+
+#[tokio::test]
+async fn duplicate_heading_is_answered_from_heading_tm_without_second_call() {
+    use bookforge_core::scheduler::SchedulerConfig;
+    use bookforge_core::segment::SegmentBlock;
+    let heading_block = |text: &str| SegmentBlock {
+        block_id: bookforge_core::ir::BlockId(text.to_string()),
+        kind: "heading".to_string(),
+        text: text.to_string(),
+        text_runs: vec![SegmentTextRun {
+            id: "r0".to_string(),
+            text: text.to_string(),
+        }],
+        protected_spans: Vec::new(),
+    };
+    let spine = make_segment_in_section(
+        "spine_part",
+        "sec_000001",
+        0,
+        vec![heading_block("PART ONE: ABOVE / BELOW")],
+        vec![],
+    );
+    let toc = make_segment_in_section(
+        "toc_part",
+        "sec_nav_000000",
+        1,
+        vec![heading_block("PART ONE: ABOVE / BELOW")],
+        vec![],
+    );
+    let segments = vec![spine, toc];
+    let batch_cfg = BatchConfig {
+        enabled: true,
+        target_tokens: 1000,
+        max_items: 1,
+        adaptive_sizing: false,
+        split_on_json_failure: true,
+        repair_invalid_items: true,
+    };
+    let batches = build_translation_batches(&segments, &batch_cfg, TranslationProfile::Balanced);
+    assert_eq!(batches.len(), 2);
+    let first_item = batches[0].items[0].item_id.clone();
+    let mut config = test_run_config();
+    config.scheduler = SchedulerConfig {
+        concurrency: 1,
+        ..SchedulerConfig::default()
+    };
+    // StubProvider panics on a second call: the TOC duplicate must be
+    // answered from `heading_tm` without another LLM request.
+    let provider = StubProvider::new(StubBehavior::ItemsFromBatch(vec![(
+        first_item,
+        "ЧАСТЬ ПЕРВАЯ: ВЕРХ / НИЗ".to_string(),
+    )]));
+    let translations = translate_batches_with_callback(
+        provider,
+        batches,
+        &segments,
+        &config,
+        Arc::new(TelemetryLog::new()),
+        None,
+        None,
+        Arc::new(bookforge_core::progress::NullProgressSink),
+        None,
+        |_| Ok(()),
+    )
+    .await
+    .expect("heading tm run succeeds");
+    assert_eq!(translations.len(), 2);
+    for translation in &translations {
+        assert_eq!(translation.blocks.len(), 1);
+        assert_eq!(translation.blocks[0].text, "ЧАСТЬ ПЕРВАЯ: ВЕРХ / НИЗ");
     }
 }

@@ -23,14 +23,20 @@
    - `preserve_anglicisms`: boolean (`true` или `false`).
    - `target_audience`: целевой читатель.
    - `gender_of_unspecified_narrator` и `narrator_gender`: **ОБЯЗАТЕЛЬНО** заполни для книг от первого лица! Определи пол рассказчика по тексту и укажи `"m"`, `"f"` или `"they"` (НЕ оставляй `null`!); для повествования строго от третьего лица укажи `"none"`.
-   - `pov_map`: **ОБЯЗАТЕЛЬНО** для книг с чередованием POV / типов глав (например, `LIGHT|PROLOGUE` vs `DARKNESS` vs `INTERLUDE`)! Для каждого паттерна заголовка укажи `narrator`, `narrator_gender` (`"m"|"f"|"they"|"none"`), `tense` (`"past"|"present"`) и `address_to_reader` (`"ты"|"вы"`).
+   - `pov_map`: **ОБЯЗАТЕЛЬНО** для книг с чередованием POV / типов глав (например, `LIGHT|PROLOGUE` vs `DARKNESS` vs `INTERLUDE`)! Для каждого паттерна заголовка укажи `narrator`, `narrator_gender` (`"m"|"f"|"they"|"none"`), `tense` (`"past"|"present"`) и `address_to_reader` (`"ты"|"вы"`), а также при необходимости per-POV переопределения: `pair_gender` (`"f+f"` для парного рассказчика), `rhythm_target`, `forbidden_register_words`, `allowed_register_tone`, `strict_echo_guard`, `echo_exceptions`, `wordplay_and_allusions`.
    - `nonbinary_strategy`: для книг с `they/them` героями укажи `"impersonal_1p_plural_3p"` (в 3-м лице: «они сказали», фамилию не склонять; в 1-м лице запрещены неграмматичные «я попадали / я обеспокоены» — перефразировать безлично: «меня беспокоит», «удалось запрограммировать»).
    - `indeclinable_female_names`: перечисли все женские имена и фамилии на согласную, которые нельзя склонять по мужскому типу (например, `["Умбар", "Сте-Этьен", "Фенцзюань"]`).
    - `forbidden_variants`: канонические термины с запрещёнными русскими кальками/смешениями (`source`, `canonical`, `casing`, `banned_ru` — например, `Shroud` → `Пелена`, запрещено `["Шрауд", "Шрауда", "Шрауде"]`; `Shrouded` → `пеленчатые`, `banned_ru: ["шраудцы", "Пелена"]`).
    - `tu_vy_matrix`: структурированные пары `{from, to, register, allow_switch}` для всех ключевых диалоговых пар и рассказчика с читателем.
    - `genre`: явный жанр из списка `fiction | sci_fi | drama | ya | bio_memoir | nonfiction | tech | science | history | health | psych | business | finance | journalism`.
    - `tu_vy_pairs`: массив пар «кто ↔ к кому: ты/вы» для героев и рассказчика.
-   - `banned_calques`: массив запрещённых калек для этой книги.
+   - `banned_calques`: массив запрещённых калек для этой книги (8–12 реальных ловушек этого автора из `book_digest`, не шаблон!).
+   - `rhythm_target`: произвольный текст-описание ритма под конкретный POV книги (длина фраз, паузы, дробление периодов; не шаблон).
+   - `forbidden_register_words`: конкретные просторечия/канцеляризмы/слова-паразиты, запрещённые в голосе этой книги.
+   - `allowed_register_tone`: один пресет из `colloquial_ironic | austere_alien | essayistic | formal_corporate | high_literary`.
+   - `strict_echo_guard`: boolean — включать ли строгий анти-повтор (без однокоренных стыков).
+   - `echo_exceptions`: намеренные рефрены/анафоры книги, которые нельзя вычищать.
+   - `wordplay_and_allusions`: 5–15 главных аллюзий, каламбуров, корпоративного сленга и неологизмов: `source`, `kind`, `ru_guidance` (единая русская адаптация).
    - `chapter_recap`: краткое резюме предыдущей главы для сцен на стыке глав (или `null`).
    - `yo_policy`: политика буквы ё — `"keep"`, `"force"` или `"strip"`.
    - `do_not_translate`: массив терминов, названий газет, латинских выражений и имён, которые остаются в исходном написании.
@@ -116,6 +122,18 @@
     "genre": "fiction",
     "tu_vy_pairs": ["Мария ↔ читатель: вы"],
     "banned_calques": ["делать разницу"],
+    "rhythm_target": "короткие рваные фразы, паузы на тире; длинный период дробить 1→2",
+    "forbidden_register_words": ["короче", "вообще-то", "как бы"],
+    "allowed_register_tone": "austere_alien",
+    "strict_echo_guard": true,
+    "echo_exceptions": ["намеренный рефрен из главы"],
+    "wordplay_and_allusions": [
+      {
+        "source": "cut corners",
+        "kind": "idiom",
+        "ru_guidance": "срезать углы"
+      }
+    ],
     "chapter_recap": null,
     "yo_policy": "keep",
     "do_not_translate": ["термин остаётся как в оригинале"],

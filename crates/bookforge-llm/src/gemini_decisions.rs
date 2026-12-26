@@ -120,6 +120,10 @@ pub struct TranslationDecisionReport {
     /// `style_score` when the endpoint does not return it.
     #[serde(default)]
     pub voice_score: f64, // 0..3
+    /// Probability that RU contains a literal idiom calque, pun loss, false
+    /// friend, or missed literary allusion (`0..1`).
+    #[serde(default)]
+    pub literal_idiom_or_missed_allusion: f64,
     pub needs_patch: f64,
     pub input_tokens: u64,
 }
@@ -133,6 +137,7 @@ impl TranslationDecisionReport {
             self.has_hallucination,
             self.gender_error,
             self.glossary_violation,
+            self.literal_idiom_or_missed_allusion,
             self.needs_patch,
         ];
         if !min_risk.is_finite()
@@ -157,17 +162,27 @@ impl TranslationDecisionReport {
         let min_voice = (min_style - 0.7).clamp(0.0, 3.0);
         risk >= min_risk
             || (min_style > 0.0 && (style < min_style || (min_voice > 0.0 && voice < min_voice)))
+            || self.literal_idiom_or_missed_allusion.clamp(0.0, 1.0) >= 0.70
+    }
+
+    /// STYLE-06: route a long artistic paragraph with a dry voice
+    /// (`voice_score < 1.8`) to Helium, excluding headings/short replies.
+    pub fn wants_helium_idiom_review(&self, word_count: usize, is_heading_or_short: bool) -> bool {
+        self.literal_idiom_or_missed_allusion.is_finite()
+            && (self.literal_idiom_or_missed_allusion >= 0.70
+                || (!is_heading_or_short && word_count >= 50 && self.voice_score < 1.8))
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "style={:.2}/3 voice={:.2}/3 omission={:.2} halluc={:.2} gender={:.2} glossary={:.2} needs_patch={:.2}",
+            "style={:.2}/3 voice={:.2}/3 omission={:.2} halluc={:.2} gender={:.2} glossary={:.2} idiom={:.2} needs_patch={:.2}",
             self.style_score,
             self.voice_score,
             self.has_omission,
             self.has_hallucination,
             self.gender_error,
             self.glossary_violation,
+            self.literal_idiom_or_missed_allusion,
             self.needs_patch
         )
     }
@@ -395,6 +410,10 @@ impl GeminiDecisionClient {
                     "Distinct, living authorial voice"
                 ]
             },
+            "literal_idiom_or_missed_allusion": {
+                "type": "noul",
+                "instructions": "Does RU contain a literal word-for-word translation of an English idiom, pun, false friend, or literary allusion that sounds unnatural or wrong in Russian?"
+            },
             "needs_patch": {
                 "type": "noul",
                 "instructions": "Does RU need a targeted editorial patch to fix a real error or awkward calque?"
@@ -469,6 +488,19 @@ pub(crate) fn parse_translation_decision(
         }
         None => style_score,
     };
+    let literal_idiom_or_missed_allusion = match resp
+        .answers
+        .get("literal_idiom_or_missed_allusion")
+        .and_then(|a| a.noul)
+    {
+        Some(value) if value.is_finite() => value,
+        Some(_) => {
+            return Err(LlmError::InvalidResponse(
+                "decision response has non-finite `literal_idiom_or_missed_allusion`".to_string(),
+            ));
+        }
+        None => 0.0,
+    };
     Ok(TranslationDecisionReport {
         has_omission: required_noul(resp, "has_omission")?,
         has_hallucination: required_noul(resp, "has_hallucination")?,
@@ -476,6 +508,7 @@ pub(crate) fn parse_translation_decision(
         glossary_violation: required_noul(resp, "glossary_violation")?,
         style_score,
         voice_score,
+        literal_idiom_or_missed_allusion,
         needs_patch: required_noul(resp, "needs_patch")?,
         input_tokens: resp.usage.total_input_tokens,
     })
@@ -574,6 +607,7 @@ mod tests {
             glossary_violation: probabilities[3],
             style_score,
             voice_score: style_score,
+            literal_idiom_or_missed_allusion: 0.0,
             needs_patch: probabilities[4],
             input_tokens: 0,
         }
@@ -634,6 +668,7 @@ mod tests {
             glossary_violation: 0.02,
             style_score: 2.24,
             voice_score: 1.76,
+            literal_idiom_or_missed_allusion: 0.0,
             needs_patch: 0.09,
             input_tokens: 0,
         };
@@ -643,6 +678,11 @@ mod tests {
             ..pilot_heading
         };
         assert!(flat_voice.has_issue(0.55, 2.2));
+        let missed_idiom = TranslationDecisionReport {
+            literal_idiom_or_missed_allusion: 0.72,
+            ..pilot_heading
+        };
+        assert!(missed_idiom.has_issue(0.55, 2.2));
     }
 
     #[test]

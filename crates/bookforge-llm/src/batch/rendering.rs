@@ -1333,6 +1333,28 @@ pub(crate) fn render_batch_prompt(
     context_block: &str,
     compact_retry_attempt: usize,
 ) -> crate::prompt::Result<crate::prompt::Rendered> {
+    render_batch_prompt_for_section(
+        batch,
+        config,
+        library,
+        context_block,
+        compact_retry_attempt,
+        None,
+    )
+}
+
+/// W2-01 / STYLE-05: render the per-batch prompt and append the dynamic
+/// `[ACTIVE POV]` + `VOICE` card to the **user** message only. The system
+/// prompt stays byte-identical across chapters so provider prefix caching is
+/// never invalidated by a chapter switch.
+pub(crate) fn render_batch_prompt_for_section(
+    batch: &TranslationBatch,
+    config: &TranslationRunConfig,
+    library: &PromptLibrary,
+    context_block: &str,
+    compact_retry_attempt: usize,
+    section_title: Option<&str>,
+) -> crate::prompt::Result<crate::prompt::Rendered> {
     let items_json = render_batch_items(batch, config);
     let prompt_extra = render_batch_prompt_extra(&batch.items, config);
     let template = batch_prompt_template(batch, config, library);
@@ -1388,7 +1410,33 @@ pub(crate) fn render_batch_prompt(
             "\n\nRECOVERY MODE {compact_retry_attempt}: Return one compact JSON object only. Translate every item exactly once. Do not repeat any word, sentence, item, or explanation. End immediately after the closing brace."
         ));
     }
+    if let Some(sheet) = config.style.as_ref().and_then(|style| style.sheet.as_ref()) {
+        if let Some(title) = section_title
+            && let Some(card) = active_pov_card(sheet, title)
+        {
+            rendered.user.push_str("\n\n");
+            rendered.user.push_str(&card);
+        }
+        if let Some(voice) = voice_card(sheet, section_title) {
+            rendered.user.push_str("\n\n");
+            rendered.user.push_str(&voice);
+        }
+    }
     Ok(rendered)
+}
+
+pub(crate) fn active_pov_card(
+    sheet: &bookforge_core::style::StyleSheet,
+    section_title: &str,
+) -> Option<String> {
+    crate::style_card::active_pov_card(sheet, section_title)
+}
+
+pub(crate) fn voice_card(
+    sheet: &bookforge_core::style::StyleSheet,
+    section_title: Option<&str>,
+) -> Option<String> {
+    crate::style_card::voice_card(sheet, section_title)
 }
 
 pub(super) fn batch_prompt_template<'a>(
@@ -1449,6 +1497,16 @@ pub(super) fn render_batch_items(
                 obj.insert(
                     "retry_guidance".to_string(),
                     serde_json::Value::String(guidance.clone()),
+                );
+            }
+            if let Some(radar) = config
+                .glossary
+                .radar_hints_by_segment
+                .get(&item.segment_id.0)
+            {
+                obj.insert(
+                    "radar_hints".to_string(),
+                    serde_json::Value::String(radar.clone()),
                 );
             }
 

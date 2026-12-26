@@ -285,6 +285,12 @@ pub(crate) fn prepare_style_run_config(
                 do_not: bookforge_core::style::DoNotFields::default(),
                 tu_vy_pairs: Vec::new(),
                 banned_calques: Vec::new(),
+                rhythm_target: None,
+                forbidden_register_words: Vec::new(),
+                allowed_register_tone: None,
+                strict_echo_guard: None,
+                echo_exceptions: Vec::new(),
+                wordplay_and_allusions: Vec::new(),
                 chapter_recap: None,
                 genre: Some(explicit),
                 yo_policy: None,
@@ -312,6 +318,7 @@ pub(crate) fn prepare_style_run_config(
             rendered_block: rendered_block.clone(),
             fingerprint: fingerprint.clone(),
             genre,
+            sheet: merged.clone(),
         })
     };
     Ok(PreparedStyle {
@@ -400,6 +407,7 @@ pub(crate) fn prepare_glossary_run_config(
             entries_by_segment: selected.entries_by_segment,
             prompt_extra,
             guidance_by_segment: std::collections::HashMap::new(),
+            radar_hints_by_segment: std::collections::HashMap::new(),
         },
         fingerprint,
         active_terms,

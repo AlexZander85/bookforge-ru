@@ -118,6 +118,10 @@ pub struct StyleRunConfig {
     pub rendered_block: String,
     pub fingerprint: String,
     pub genre: Option<bookforge_core::style::BookGenre>,
+    /// Full merged style sheet when known at run-config build time. Used for
+    /// per-chapter dynamic cards (`[ACTIVE POV]` / `VOICE`, W2-01, STYLE-05)
+    /// rendered into the user message only, never the cached system prefix.
+    pub sheet: Option<bookforge_core::style::StyleSheet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +475,9 @@ pub struct GlossaryRunConfig {
     pub prompt_extra: Option<String>,
     /// Operator guidance for an explicit single-segment retry.
     pub guidance_by_segment: HashMap<String, String>,
+    /// STYLE-07: pre-flight idiom/allusion cards injected only into the
+    /// segments whose source actually contains the term.
+    pub radar_hints_by_segment: HashMap<String, String>,
 }
 
 impl Default for GlossaryRunConfig {
@@ -480,6 +487,7 @@ impl Default for GlossaryRunConfig {
             entries_by_segment: HashMap::new(),
             prompt_extra: None,
             guidance_by_segment: HashMap::new(),
+            radar_hints_by_segment: HashMap::new(),
         }
     }
 }
@@ -760,6 +768,8 @@ where
     }
 
     translations.sort_by_key(|translation| translation.ordinal);
+    // W2-03: identical RU for duplicate short headings even in per-segment mode.
+    crate::heading_tm::reconcile_heading_translations(segments, &mut translations);
     Ok(translations)
 }
 
@@ -1446,17 +1456,22 @@ pub(crate) fn render_prompt(
 }
 
 pub(crate) fn prompt_extra_for_segment(config: &TranslationRunConfig, segment_id: &str) -> String {
-    match (
-        config.glossary.prompt_extra.as_deref(),
-        config.glossary.guidance_by_segment.get(segment_id),
-    ) {
-        (Some(global), Some(guidance)) if !global.trim().is_empty() => {
-            format!("{global}\n\nRetry guidance for this segment:\n{guidance}")
-        }
-        (_, Some(guidance)) => format!("Retry guidance for this segment:\n{guidance}"),
-        (Some(global), None) => global.to_string(),
-        (None, None) => String::new(),
+    let mut parts = Vec::new();
+    if let Some(global) = config
+        .glossary
+        .prompt_extra
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        parts.push(global.to_string());
     }
+    if let Some(guidance) = config.glossary.guidance_by_segment.get(segment_id) {
+        parts.push(format!("Retry guidance for this segment:\n{guidance}"));
+    }
+    if let Some(radar) = config.glossary.radar_hints_by_segment.get(segment_id) {
+        parts.push(radar.clone());
+    }
+    parts.join("\n\n")
 }
 
 /// Unique fence delimiting untrusted book data inside rendered prompts
@@ -3877,6 +3892,7 @@ mod tests {
             rendered_block: "=== Active style guide ===\nGenre: sci_fi.".to_string(),
             fingerprint: "ru".to_string(),
             genre: Some(crate::ru_prompts::BookGenre::SciFi),
+            sheet: None,
         });
         for (template, mode) in [
             (&PromptLibrary::global().plain, TranslationMode::Plain),

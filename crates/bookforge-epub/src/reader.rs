@@ -1,9 +1,12 @@
 use bookforge_core::math::is_inline_math_operator;
 use bookforge_core::math::is_strong_inline_math_operator;
+use regex::Regex;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::File,
     path::Path,
+    sync::OnceLock,
 };
 
 use bookforge_core::{
@@ -35,6 +38,165 @@ use crate::{
     },
     xml_text::read_text_chunk,
 };
+
+/// W2-04: role of a section document, derived from href, `epub:type` and the
+/// first heading/title. Replaces string heuristics like
+/// `is_copyright_or_colophon` with one classification usable by prompts/QA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SectionRole {
+    Body,
+    Toc,
+    Copyright,
+    AlsoBy,
+    Dedication,
+    About,
+}
+
+impl SectionRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Toc => "toc",
+            Self::Copyright => "copyright",
+            Self::AlsoBy => "alsoby",
+            Self::Dedication => "dedication",
+            Self::About => "about",
+        }
+    }
+}
+
+/// Classify a section document into `body | toc | copyright | alsoby |
+/// dedication | about` using its href, optional `epub:type` tokens and
+/// heading/title.
+pub fn classify_section_role(
+    href: &str,
+    epub_type: Option<&str>,
+    title: Option<&str>,
+) -> SectionRole {
+    let href_lower = href.to_ascii_lowercase();
+    let file = href_lower.rsplit(['/', '\\']).next().unwrap_or(&href_lower);
+    let stem = file.split(['.', '#']).next().unwrap_or("");
+    let title_lower = title.unwrap_or("").to_lowercase();
+
+    if epub_type.is_some_and(|raw| {
+        raw.split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("toc"))
+    }) {
+        return SectionRole::Toc;
+    }
+    if matches!(
+        stem,
+        "toc" | "contents" | "nav" | "table-of-contents" | "table_of_contents" | "navigation"
+    ) || title_lower.contains("table of contents")
+        || title_lower.trim() == "contents"
+        || title_lower.contains("содержание")
+        || title_lower.contains("оглавление")
+    {
+        return SectionRole::Toc;
+    }
+    if stem.starts_with("copyright")
+        || href_lower.contains("copyright")
+        || title_lower.contains("copyright")
+        || title_lower.contains("imprint")
+        || title_lower.contains('©')
+    {
+        return SectionRole::Copyright;
+    }
+    if stem.starts_with("also")
+        || href_lower.contains("also-by")
+        || href_lower.contains("alsoby")
+        || title_lower.contains("also by")
+        || title_lower.contains("other books")
+        || title_lower.contains("также")
+    {
+        return SectionRole::AlsoBy;
+    }
+    if stem.contains("dedicat")
+        || href_lower.contains("dedication")
+        || title_lower.contains("dedication")
+        || title_lower.contains("посвящение")
+    {
+        return SectionRole::Dedication;
+    }
+    if stem == "about"
+        || stem.starts_with("about")
+        || href_lower.contains("about-author")
+        || href_lower.contains("about_author")
+        || title_lower.contains("about the author")
+        || title_lower.contains("об авторе")
+    {
+        return SectionRole::About;
+    }
+    SectionRole::Body
+}
+
+/// Strip a single trailing "<p><a href="toc.xhtml">Contents</a></p>" link
+/// block at the end of a body chapter (`[2094]`). Navigation documents
+/// themselves are untouched.
+fn strip_trailing_contents_link<'a>(xhtml: &'a str, href: &str) -> Cow<'a, str> {
+    if classify_section_role(href, None, None) != SectionRole::Body {
+        return Cow::Borrowed(xhtml);
+    }
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)\s*<(?:p|div)\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>\s*</(?:p|div)>\s*(</body>(?:\s*</html>)?\s*)$"#,
+        )
+        .expect("trailing contents link regex")
+    });
+    let Some(captures) = re.captures(xhtml) else {
+        return Cow::Borrowed(xhtml);
+    };
+    let target = captures
+        .get(1)
+        .map(|m| m.as_str().to_ascii_lowercase())
+        .unwrap_or_default();
+    let label = captures.get(2).map(|m| m.as_str()).unwrap_or("");
+    let plain_label = strip_inline_tags(label).trim().to_ascii_lowercase();
+    let label_ok = matches!(
+        plain_label.as_str(),
+        "contents"
+            | "table of contents"
+            | "back to contents"
+            | "содержание"
+            | "оглавление"
+            | "назад к содержанию"
+    );
+    let target_file = target.split('#').next().unwrap_or("");
+    let target_stem = target_file
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .next()
+        .unwrap_or("");
+    let target_ok = matches!(
+        target_stem,
+        "toc" | "contents" | "table-of-contents" | "table_of_contents" | "navigation"
+    );
+    if !label_ok || !target_ok {
+        return Cow::Borrowed(xhtml);
+    }
+    let Some(whole) = captures.get(0) else {
+        return Cow::Borrowed(xhtml);
+    };
+    let body_close = captures.get(3).map(|m| m.as_str()).unwrap_or("</body>");
+    Cow::Owned(format!("{}{}", &xhtml[..whole.start()], body_close))
+}
+
+fn strip_inline_tags(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    let mut depth = 0usize;
+    for ch in fragment.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpubInspection {
@@ -1001,12 +1163,13 @@ impl BlockBuilder {
 
 fn extract_blocks(
     xhtml: &str,
-    _href: &str,
+    href: &str,
     section_id: &SectionId,
     initial_block_count: usize,
 ) -> Result<Vec<Block>> {
     let normalized = crate::packed_notes::normalize_packed_notes(xhtml)?;
-    let xhtml = normalized.as_ref();
+    let stripped = strip_trailing_contents_link(normalized.as_ref(), href);
+    let xhtml = stripped.as_ref();
     let mut reader = Reader::from_str(xhtml);
     reader.config_mut().trim_text(false);
 
@@ -1040,6 +1203,18 @@ fn extract_blocks(
                 // the never-translate depth advance.
                 if suppress_depth > 0 {
                     continue;
+                }
+
+                // W2-04 ([2246]): a nested <ol>/<ul> inside a navigation link
+                // must not append its labels to the parent link's block.
+                if matches!(name.as_slice(), b"ol" | b"ul")
+                    && element_stack.len() >= 2
+                    && element_stack[element_stack.len() - 2].name == b"a"
+                    && element_stack.iter().any(|frame| frame.name == b"nav")
+                    && let Some(block) = active_block.take()
+                    && let Some(block) = block.finish(section_id)
+                {
+                    blocks.push(block);
                 }
 
                 // EPUB navigation list items have a constrained content
@@ -2656,6 +2831,117 @@ mod tests {
         assert!(
             !texts.iter().any(|t| t == "2"),
             "page-list stripped: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn section_role_classifies_href_epub_type_and_title() {
+        assert_eq!(
+            classify_section_role("OEBPS/toc.xhtml", Some("toc"), None),
+            SectionRole::Toc
+        );
+        assert_eq!(
+            classify_section_role("Text/contents.xhtml", None, None),
+            SectionRole::Toc
+        );
+        assert_eq!(
+            classify_section_role("Text/copyright.xhtml", None, Some("Copyright")),
+            SectionRole::Copyright
+        );
+        assert_eq!(
+            classify_section_role("Text/alsoby.xhtml", None, Some("Also by the Author")),
+            SectionRole::AlsoBy
+        );
+        assert_eq!(
+            classify_section_role("Text/dedication.xhtml", None, None),
+            SectionRole::Dedication
+        );
+        assert_eq!(
+            classify_section_role("Text/about_author.xhtml", None, None),
+            SectionRole::About
+        );
+        assert_eq!(
+            classify_section_role("Text/ch_6_10.xhtml", None, Some("Chapter 6")),
+            SectionRole::Body
+        );
+        for role in [
+            SectionRole::Body,
+            SectionRole::Toc,
+            SectionRole::Copyright,
+            SectionRole::AlsoBy,
+            SectionRole::Dedication,
+            SectionRole::About,
+        ] {
+            assert_eq!(
+                classify_section_role(role.as_str(), None, None),
+                role,
+                "label roundtrip"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_contents_link_is_dropped_from_body_chapter() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <h1>Chapter 6</h1>
+            <p>Real chapter text.</p>
+            <p><a href="contents.xhtml">Contents</a></p>
+        </body></html>"#;
+        let blocks = extract_blocks(
+            xhtml,
+            "Text/ch_6_10.xhtml",
+            &SectionId("sec_000010".to_string()),
+            0,
+        )
+        .expect("body chapter parses");
+        let texts: Vec<String> = blocks.iter().map(block_text).collect();
+        assert_eq!(texts, vec!["Chapter 6", "Real chapter text."]);
+
+        // Navigation documents keep their labels.
+        let toc_blocks = extract_blocks(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Contents</p></body></html>"#,
+            "toc.xhtml",
+            &SectionId("sec_nav_000000".to_string()),
+            0,
+        )
+        .expect("toc parses");
+        assert_eq!(
+            toc_blocks.iter().map(block_text).collect::<Vec<_>>(),
+            vec!["Contents"]
+        );
+    }
+
+    #[test]
+    fn nested_toc_link_and_ordered_list_stay_separate_blocks() {
+        let section_id = SectionId("sec_nav_000000".to_string());
+        let blocks = extract_blocks(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol><li><a href="p1.xhtml">PART ONE</a><ol><li><a href="c1.xhtml">1.1 LIGHT</a></li></ol></li></ol></nav>
+            </body></html>"#,
+            "toc.xhtml",
+            &section_id,
+            0,
+        )
+        .expect("toc parses");
+        assert_eq!(
+            blocks.iter().map(block_text).collect::<Vec<_>>(),
+            vec!["PART ONE", "1.1 LIGHT"]
+        );
+
+        // Even a malformed nav where the nested list sits inside the <a>
+        // must not glue the parent label to child entries ([2246]).
+        let nested = extract_blocks(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol><li><a href="p2.xhtml">PART TWO<ol><li><a href="c2.xhtml">2.1 DARKNESS</a></li></ol></a></li></ol></nav>
+            </body></html>"#,
+            "toc.xhtml",
+            &section_id,
+            0,
+        )
+        .expect("nested toc parses");
+        assert_eq!(
+            nested.iter().map(block_text).collect::<Vec<_>>(),
+            vec!["PART TWO", "2.1 DARKNESS"]
         );
     }
 }

@@ -495,6 +495,7 @@ fn load_readonly_glossary(
         entries_by_segment: selected.entries_by_segment,
         prompt_extra: None,
         guidance_by_segment: std::collections::HashMap::new(),
+        radar_hints_by_segment: std::collections::HashMap::new(),
     })
 }
 
@@ -533,6 +534,7 @@ fn load_readonly_style(
         rendered_block,
         fingerprint: String::new(),
         genre,
+        sheet: Some(merged),
     }))
 }
 

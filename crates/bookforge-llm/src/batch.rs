@@ -59,10 +59,10 @@ pub use rendering::blocking_source_copy_error;
 pub use rendering::parse_batch_response;
 use rendering::{
     batch_prompt_template, batch_response_item_count, parse_batch_response_with_validation,
-    prompt_item_ids, render_batch_prompt,
+    prompt_item_ids, render_batch_prompt_for_section,
 };
 #[cfg(test)]
-use rendering::{render_batch_items, render_batch_prompt_extra};
+use rendering::{render_batch_items, render_batch_prompt, render_batch_prompt_extra};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BatchMode {

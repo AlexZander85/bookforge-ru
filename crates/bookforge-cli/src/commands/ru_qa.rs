@@ -1,3 +1,5 @@
+mod literary;
+
 use anyhow::{Context, Result};
 use bookforge_core::ReasoningMode;
 use bookforge_core::config::{JsonMode, RetryAfterPolicy};
@@ -6,6 +8,7 @@ use bookforge_core::ir::Block;
 use bookforge_core::providers::provider_defaults;
 #[cfg(test)]
 use bookforge_epub::read_epub;
+use bookforge_epub::reader::{SectionRole, classify_section_role};
 use bookforge_llm::{
     CompletionRequest, DEFAULT_DECISION_MODEL, GeminiDecisionClient, KeyManagerV106, LlmProvider,
     MockMode, MockProvider, MultiKeyProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
@@ -18,8 +21,10 @@ use bookforge_ru_qa::{
     Severity, audit_pair, audit_pair_with_syntax, build_passport_with_evidence,
     check_adjacent_gender_slips_with_morph, check_book_term_drift,
     check_first_person_gender_slips_with_morph, check_forbidden_variants,
-    check_indeclinable_female_surnames, check_nonbinary_first_person_slips, index_en_candidates,
-    select_best_term_strict, verify_bible_genders_en,
+    check_indeclinable_female_surnames, check_latin_name_leaks, check_nonbinary_first_person_slips,
+    check_pair_and_addressee_gender_slips_with_morph, check_register_colloquial,
+    check_tu_vy_matrix_drift, fix_latin_name_leaks, index_en_candidates, select_best_term_strict,
+    verify_bible_genders_en,
 };
 use bookforge_store::{EditorialQaFindingInput, JobStore};
 use clap::{Args, Subcommand};
@@ -760,6 +765,8 @@ struct ReviewBlock {
     segment_id: String,
     block_id: String,
     section_label: String,
+    section_role: SectionRole,
+    kind: String,
     source: String,
     target: String,
 }
@@ -820,6 +827,7 @@ struct BibleContext {
     do_not_translate: Vec<String>,
     forbidden_variants: Vec<bookforge_core::style::ForbiddenVariant>,
     indeclinable_female_names: Vec<String>,
+    name_pairs: Vec<(String, String)>,
     style_sheet: Option<bookforge_core::style::StyleSheet>,
 }
 
@@ -914,6 +922,16 @@ fn load_bible_context(
                 ctx.speech
                     .push((c.name_en.clone(), c.name_ru.clone(), c.speech.clone()));
             }
+            if !c.name_en.trim().is_empty() && !c.name_ru.trim().is_empty() {
+                ctx.name_pairs
+                    .push((c.name_en.trim().to_string(), c.name_ru.trim().to_string()));
+            }
+        }
+    }
+
+    for (en, ru) in &ctx.glossary {
+        if has_cyrillic(ru) {
+            ctx.name_pairs.push((en.clone(), ru.clone()));
         }
     }
 
@@ -983,6 +1001,28 @@ fn load_bible_context(
         if let Some(gender) = entity.gender_target {
             ctx.characters
                 .push((entity.target_name.clone(), gender.as_short().to_string()));
+            // W2-06: auto-populate indeclinable female surnames from Bible
+            // entities (feminine name ending in a consonant, not -ова/-ева/
+            // -ина/-ая).
+            if gender == bookforge_core::entity::EntityGender::Feminine
+                && is_indeclinable_female_name(&entity.target_name)
+                && !ctx
+                    .indeclinable_female_names
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&entity.target_name))
+            {
+                ctx.indeclinable_female_names
+                    .push(entity.target_name.clone());
+            }
+        }
+        if !entity.source_name.trim().is_empty()
+            && !entity.target_name.trim().is_empty()
+            && has_cyrillic(&entity.target_name)
+        {
+            ctx.name_pairs.push((
+                entity.source_name.trim().to_string(),
+                entity.target_name.trim().to_string(),
+            ));
         }
         if let Some(notes) = entity
             .notes
@@ -994,7 +1034,6 @@ fn load_bible_context(
                 .push(format!("{} — {notes}", entity.target_name));
         }
     }
-
     let sheets = store.load_active_style_sheets(
         &job.target_lang,
         Some(book_id),
@@ -1019,11 +1058,55 @@ fn load_bible_context(
         ctx.tu_vy_pairs = merged.tu_vy_pairs.clone();
         ctx.do_not_translate = merged.do_not.translate_terms.clone();
         ctx.forbidden_variants = merged.forbidden_variants.clone();
-        ctx.indeclinable_female_names = merged.indeclinable_female_names.clone();
+        for name in &merged.indeclinable_female_names {
+            if !name.trim().is_empty()
+                && !ctx
+                    .indeclinable_female_names
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                ctx.indeclinable_female_names.push(name.clone());
+            }
+        }
         ctx.style_sheet_block = bookforge_core::style::render_style_block(Some(&merged));
         ctx.style_sheet = Some(merged);
     }
     Ok(ctx)
+}
+
+fn has_cyrillic(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn is_indeclinable_female_name(name: &str) -> bool {
+    let last_word = name.split_whitespace().last().unwrap_or(name).trim();
+    let segment = last_word
+        .rsplit('-')
+        .find(|part| !part.is_empty())
+        .unwrap_or(last_word);
+    if segment.chars().count() < 4 {
+        return false;
+    }
+    let Some(last) = segment
+        .chars()
+        .last()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+    else {
+        return false;
+    };
+    const CONSONANTS: &str = "бвгджзйклмнпрстфхцчшщ";
+    if !CONSONANTS.contains(last) {
+        return false;
+    }
+    let lower = segment.to_lowercase();
+    !(lower.ends_with("ова")
+        || lower.ends_with("ева")
+        || lower.ends_with("ёва")
+        || lower.ends_with("ина")
+        || lower.ends_with("ая")
+        || lower.ends_with("яя"))
 }
 
 fn render_glossary_block(glossary: &[(String, String)]) -> String {
@@ -1034,8 +1117,25 @@ fn render_glossary_block(glossary: &[(String, String)]) -> String {
         .join("\n")
 }
 
+#[cfg(test)]
 fn build_style_card(ctx: &BibleContext, source: &str, target: &str) -> String {
+    build_style_card_for_section(ctx, source, target, "")
+}
+
+fn build_style_card_for_section(
+    ctx: &BibleContext,
+    source: &str,
+    target: &str,
+    section_label: &str,
+) -> String {
     let mut lines = Vec::new();
+    if let Some(sheet) = ctx.style_sheet.as_ref()
+        && !section_label.trim().is_empty()
+    {
+        for card in bookforge_llm::style_card::chapter_style_cards(sheet, section_label) {
+            lines.push(card);
+        }
+    }
     if !ctx.narrative_voice.trim().is_empty() {
         lines.push(format!("Narrative voice: {}", ctx.narrative_voice.trim()));
     }
@@ -1131,11 +1231,61 @@ fn is_style_drift_code(code: &str) -> bool {
     code == "GOV-01" || code.starts_with("KANC-") || code.starts_with("STAMP-")
 }
 
-fn is_copyright_or_colophon(section_label: &str) -> bool {
-    let low = section_label.to_lowercase();
-    ["copyright", "colophon", "imprint", "alsoby", "titlepage"]
-        .iter()
-        .any(|pat| low.contains(pat))
+fn is_copyright_role(role: SectionRole) -> bool {
+    matches!(role, SectionRole::Copyright)
+}
+
+fn is_style_debt_hint_code(code: &str) -> bool {
+    matches!(
+        code,
+        "CALQUE-RELATIVE-WAS"
+            | "CALQUE-PASSIVE-PARTICIPLE"
+            | "CALQUE-PASSIVE-REFL"
+            | "CALQUE-LONG-NOUN-CHAIN"
+            | "CALQUE-ABSTRACT"
+            | "CALQ-16"
+            | "PLEO-01"
+            | "COGNATE-REPEAT"
+            | "POSSESSIVE-BLOAT"
+    ) || code.starts_with("KANC-")
+}
+
+fn is_austere_chapter(
+    section_label: &str,
+    style_sheet: Option<&bookforge_core::style::StyleSheet>,
+) -> bool {
+    let Some(sheet) = style_sheet else {
+        return false;
+    };
+    if let Some(tone) = bookforge_core::style::effective_allowed_register_tone(sheet, section_label)
+    {
+        let low = tone.to_ascii_lowercase();
+        if low.contains("austere_alien") || low.contains("high_literary") || low.contains("formal")
+        {
+            return true;
+        }
+    }
+    let Some(pov) = bookforge_core::style::active_pov_for_chapter(sheet, section_label) else {
+        return false;
+    };
+    let meta = format!(
+        "{} {} {}",
+        pov.narrator.as_deref().unwrap_or(""),
+        pov.notes.as_deref().unwrap_or(""),
+        sheet.voice.narrator_register.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+    const AUSTERE_MARKERS: &[&str] = &[
+        "austere",
+        "alien",
+        "formal",
+        "high_literary",
+        "чужд",
+        "отстран",
+        "торжеств",
+        "возвышен",
+    ];
+    AUSTERE_MARKERS.iter().any(|marker| meta.contains(marker))
 }
 
 fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> PatchRoute {
@@ -1143,7 +1293,7 @@ fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> Pa
         "RHYTHM-MONOTONOUS" | "SPELL-UNKNOWN" | "RU-ASPECT-HINT" | "TERM-CASE-DRIFT" => {
             PatchRoute::Ignore
         }
-        "SYN-CLAUSE-GAP" | "SYN-HEAVY-TREE" => PatchRoute::Helium,
+        "SYN-CLAUSE-GAP" | "SYN-HEAVY-TREE" | "STYLE-DEBT" => PatchRoute::Helium,
         c if is_style_drift_code(c) => {
             if !is_nonfiction
                 && (severity == Severity::Error
@@ -1161,6 +1311,11 @@ fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> Pa
         | "NUMBER-MISSING"
         | "GLOSSARY-MISSING"
         | "GLOSSARY-FORBIDDEN"
+        | "REGISTER-CLASH"
+        | "REGISTER-COLLOQUIAL"
+        | "CALQUE-ABSTRACT"
+        | "PAIR-GENDER-SLIP"
+        | "ADDRESSEE-GENDER-SLIP"
         | "RU-PREP-CASE"
         | "SYN-CASE-GOV"
         | "RU-ANIMACY"
@@ -1232,11 +1387,23 @@ fn round_robin_by_section(blocks: &[ReviewBlock], candidates: Vec<usize>) -> Vec
     ordered
 }
 
+#[cfg(test)]
 fn select_decision_indices(
     blocks: &[ReviewBlock],
     substantive_flagged: &[bool],
     scope: DecisionScope,
     cap: usize,
+) -> Vec<usize> {
+    select_decision_indices_with_context(blocks, substantive_flagged, scope, cap, &[], None)
+}
+
+fn select_decision_indices_with_context(
+    blocks: &[ReviewBlock],
+    substantive_flagged: &[bool],
+    scope: DecisionScope,
+    cap: usize,
+    entity_names: &[String],
+    style_sheet: Option<&bookforge_core::style::StyleSheet>,
 ) -> Vec<usize> {
     let nonempty: Vec<usize> = blocks
         .iter()
@@ -1249,11 +1416,64 @@ fn select_decision_indices(
     }
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
+    let flagged = nonempty
+        .iter()
+        .copied()
+        .filter(|&idx| substantive_flagged.get(idx).copied().unwrap_or(false))
+        .collect();
+    for idx in round_robin_by_section(blocks, flagged)
+        .into_iter()
+        .take(cap)
+    {
+        seen.insert(idx);
+        selected.push(idx);
+    }
+    // Добор D: dialogue blocks that mention Bible entity names + the first two
+    // blocks after each POV switch (`pov_map` boundaries).
+    let entity_tokens: Vec<String> = entity_names
+        .iter()
+        .flat_map(|name| name.split(|c: char| !c.is_alphanumeric()))
+        .map(|tok| tok.to_lowercase())
+        .filter(|tok| tok.chars().count() >= 3)
+        .collect();
+    let mut boosted = Vec::new();
     for &idx in &nonempty {
-        if substantive_flagged.get(idx).copied().unwrap_or(false)
-            && selected.len() < cap
-            && seen.insert(idx)
-        {
+        let block = &blocks[idx];
+        let target = &block.target;
+        let is_dialogue = target.contains('—') || target.contains('«') || target.contains('"');
+        let mentions_entity = !entity_tokens.is_empty()
+            && entity_tokens.iter().any(|token| {
+                target.to_lowercase().contains(token.as_str())
+                    || block.source.to_lowercase().contains(token.as_str())
+            });
+        if is_dialogue && mentions_entity {
+            boosted.push(idx);
+        }
+    }
+    if let Some(sheet) = style_sheet
+        && !sheet.pov_map.is_empty()
+    {
+        let mut previous_pattern: Option<String> = None;
+        let mut blocks_since_switch = 0usize;
+        for &idx in &nonempty {
+            let rule =
+                bookforge_core::style::active_pov_for_chapter(sheet, &blocks[idx].section_label);
+            let pattern = rule.map(|r| r.chapter_pattern.clone());
+            if pattern.is_some() && pattern != previous_pattern {
+                blocks_since_switch = 0;
+            }
+            if pattern.is_some() && blocks_since_switch < 2 {
+                boosted.push(idx);
+                blocks_since_switch += 1;
+            }
+            previous_pattern = pattern;
+        }
+    }
+    for idx in round_robin_by_section(blocks, boosted) {
+        if selected.len() >= cap {
+            break;
+        }
+        if seen.insert(idx) {
             selected.push(idx);
         }
     }
@@ -1299,14 +1519,38 @@ fn select_decision_indices(
             selected.push(idx);
         }
     }
-    let mut clean_ord = 0usize;
-    for &idx in &nonempty {
-        if !seen.contains(&idx) {
-            if clean_ord.is_multiple_of(20) && selected.len() < cap && seen.insert(idx) {
-                selected.push(idx);
+    let clean: Vec<_> = nonempty
+        .iter()
+        .copied()
+        .filter(|idx| !seen.contains(idx))
+        .collect();
+    let slots = clean
+        .len()
+        .div_ceil(20)
+        .min(cap.saturating_sub(selected.len()));
+    if slots > 0 {
+        let mut covered: HashSet<_> = selected.iter().map(|&i| &blocks[i].section_label).collect();
+        let mut samples = Vec::new();
+        for &idx in &clean {
+            if covered.insert(&blocks[idx].section_label) {
+                samples.push(idx);
             }
-            clean_ord += 1;
         }
+        // Keep the existing 5% budget, giving short uncovered chapters first choice.
+        let step = samples.len().max(slots);
+        for i in 0..slots.min(samples.len()) {
+            let idx = samples[i * step / slots];
+            seen.insert(idx);
+            selected.push(idx);
+        }
+        let spare = slots.saturating_sub(samples.len());
+        selected.extend(
+            clean
+                .into_iter()
+                .filter(|idx| !seen.contains(idx))
+                .step_by(20)
+                .take(spare),
+        );
     }
     selected.sort_unstable();
     selected
@@ -1502,15 +1746,40 @@ struct PatchJudgeWork {
 
 fn flagged_block_priority(flagged: &FlaggedBlock) -> u8 {
     const HIGH_PRIORITY: &[&str] = &["SYN-CLAUSE-GAP", "SYN-HEAVY-TREE", "RU-TUVY-DRIFT"];
-    if flagged
+    let mut priority = 0u8;
+    for issue in &flagged.issues_summary {
+        if HIGH_PRIORITY.iter().any(|code| issue.contains(code)) {
+            priority = priority.max(2);
+        }
+        if issue.contains("STYLE-DEBT") || issue.contains("STYLE-06") {
+            priority = priority.max(3);
+        }
+        // Добор D: long Latin leaks (`len >= 6`) get elevated DeepSeek priority.
+        if issue.contains("SCRIPT-LATIN")
+            && let Some((_, snippet)) = issue.rsplit_once(": ")
+            && snippet
+                .split(|c: char| !c.is_alphabetic())
+                .any(|word| word.chars().count() >= 6 && word.is_ascii())
+        {
+            priority = priority.max(2);
+        }
+    }
+    priority
+}
+
+fn flagged_block_style_debt(flagged: &FlaggedBlock) -> usize {
+    flagged
         .issues_summary
         .iter()
-        .any(|issue| HIGH_PRIORITY.iter().any(|code| issue.contains(code)))
-    {
-        2
-    } else {
-        0
-    }
+        .filter_map(|issue| {
+            let rest = issue.split("debt=").nth(1)?;
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<usize>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// Only escalate rejected fast-provider patches to Helium for severe/literary defects;
@@ -1683,20 +1952,31 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             .with_context(|| format!("reading job input {}", input_path.display()))
     })
     .await?;
-    let section_by_block: HashMap<String, String> = src_book
+    let section_by_block: HashMap<String, (String, SectionRole)> = src_book
         .sections
         .iter()
         .flat_map(|s| {
             let label = format!("{} {}", s.title.as_deref().unwrap_or(""), s.href);
+            let role = classify_section_role(&s.href, None, s.title.as_deref());
             s.block_ids
                 .iter()
-                .map(move |bid| (bid.0.clone(), label.clone()))
+                .map(move |bid| (bid.0.clone(), (label.clone(), role)))
         })
         .collect();
     let src_by_block: HashMap<String, String> = src_book
         .blocks
         .iter()
         .map(|b| (b.id.0.clone(), block_text(b)))
+        .collect();
+    let kind_by_block: HashMap<String, String> = src_book
+        .blocks
+        .iter()
+        .map(|b| {
+            (
+                b.id.0.clone(),
+                bookforge_core::segment::block_kind_label(b.kind).to_string(),
+            )
+        })
         .collect();
     let segments_store_path = store_path.clone();
     let segments_job_id = job_id_owned.clone();
@@ -1715,14 +1995,20 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             if source.trim().is_empty() && block.text.trim().is_empty() {
                 continue;
             }
-            let section_label = section_by_block
+            let (section_label, section_role) = section_by_block
                 .get(&block.block_id.0)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| (String::new(), SectionRole::Body));
+            let kind = kind_by_block
+                .get(&block.block_id.0)
+                .cloned()
+                .unwrap_or_else(|| "paragraph".to_string());
             blocks.push(ReviewBlock {
                 segment_id: segment.segment_id.clone(),
                 block_id: block.block_id.0,
                 section_label,
+                section_role,
+                kind,
                 source,
                 target: block.text,
             });
@@ -1786,17 +2072,93 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         .collect();
     let mut prep_dnt: Vec<String> = bible.do_not_translate.clone();
     prep_dnt.extend(bible.characters.iter().map(|(name, _)| name.clone()));
-    let feature_options = RuFeatureOptions {
+    let base_feature_options = RuFeatureOptions {
         tu_vy_pairs: &bible.tu_vy_pairs,
         do_not_translate: &prep_dnt,
+        austere_register: false,
+        allowed_register_tone: None,
+        narrator_register: None,
+        strict_echo_guard: false,
+        allowed_refrains: &[],
     };
     let mut unknown_spell_words: Vec<String> = Vec::new();
     let mut unknown_spell_seen: HashSet<String> = HashSet::new();
 
+    // W2-07: safe exact-nominative Latin name fixes before QA (oblique
+    // forms like `Garveneerа` are left for `GLOSSARY-FORBIDDEN` below).
+    if !bible.name_pairs.is_empty() {
+        for (block_index, block) in blocks.iter_mut().enumerate() {
+            let fixed = fix_latin_name_leaks(&block.target, &bible.name_pairs);
+            if fixed == block.target {
+                continue;
+            }
+            let segment_id = block.segment_id.clone();
+            let block_id = block.block_id.clone();
+            block.target = fixed.clone();
+            block_issues[block_index]
+                .push("[latin_name_fix] Latin name leak normalized to Cyrillic canon".to_string());
+            findings.push(ReviewFinding {
+                segment_id,
+                block_id,
+                kind: "latin_name_fix".to_string(),
+                severity: "medium".to_string(),
+                message: "Latin name leak normalized to Cyrillic canonical form".to_string(),
+                snippet: fixed.chars().take(120).collect(),
+                suggested_translation: Some(fixed.clone()),
+                reviewer_model: "bookforge-ru-qa".to_string(),
+            });
+            applied_patches.push(AppliedBlockPatch {
+                segment_id: block.segment_id.clone(),
+                block_id: block.block_id.clone(),
+                text: fixed,
+            });
+        }
+    }
+
+    let mut literary_notes = literary::analyze(&blocks, &bible, &morph);
+    let style_hints = !options.is_nonfiction
+        && !bible
+            .style_sheet
+            .as_ref()
+            .and_then(|s| s.genre)
+            .is_some_and(|g| g.is_nonfiction());
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
-        let style_card = build_style_card(&bible, &block.source, &block.target);
+        let mut style_card = build_style_card_for_section(
+            &bible,
+            &block.source,
+            &block.target,
+            &block.section_label,
+        );
+        let note = &mut literary_notes[block_index];
+        if let Some(speaker) = &note.speaker {
+            let source = if note.inferred {
+                "tentative, verify"
+            } else {
+                "attribution"
+            };
+            style_card.push_str(&format!("\nSpeaker ({source}): {speaker}"));
+        }
         block_style_cards.push(style_card);
+        let style_sheet = bible.style_sheet.as_ref();
+        let allowed_register_tone = style_sheet.and_then(|s| {
+            bookforge_core::style::effective_allowed_register_tone(s, &block.section_label)
+        });
+        let narrator_register = style_sheet.and_then(|s| s.voice.narrator_register.as_deref());
+        let strict_echo_guard = style_sheet.is_some_and(|s| {
+            bookforge_core::style::effective_strict_echo_guard(s, &block.section_label)
+        });
+        let allowed_refrains: &[String] = style_sheet
+            .map(|s| bookforge_core::style::effective_echo_exceptions(s, &block.section_label))
+            .unwrap_or(&[]);
+        let feature_options = RuFeatureOptions {
+            austere_register: is_austere_chapter(&block.section_label, style_sheet),
+            allowed_register_tone,
+            narrator_register,
+            strict_echo_guard,
+            allowed_refrains,
+            ..base_feature_options
+        };
 
         let rep = audit_pair_with_syntax(
             &block.source,
@@ -1808,11 +2170,46 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             ru_syntax.as_ref(),
             en_syntax.as_ref(),
         );
+        let mut style_debt_hint_count = 0usize;
+        let mut style_debt_hint_notes: Vec<String> = Vec::new();
+        let mut had_style_debt_finding = false;
+        let mut finding_codes: HashSet<String> = HashSet::new();
         for f in rep.findings {
+            finding_codes.insert(f.code.clone());
+            if f.code.starts_with("EVENT-") || f.code == "MOTIF-REFRAIN" {
+                substantive_flagged[block_index] = true;
+            }
             if f.severity == Severity::Hint {
+                if f.code == bookforge_ru_qa::literary::translationese::CODE {
+                    if style_hints
+                        && block.section_role == SectionRole::Body
+                        && block.kind == "paragraph"
+                    {
+                        findings.push(ReviewFinding {
+                            segment_id: block.segment_id.clone(),
+                            block_id: block.block_id.clone(),
+                            kind: f.code,
+                            severity: "low".into(),
+                            message: f.message,
+                            snippet: f.snippet,
+                            suggested_translation: None,
+                            reviewer_model: "bookforge-ru-qa/translationese-v1".into(),
+                        });
+                    }
+                    continue;
+                }
+                if is_style_debt_hint_code(&f.code) {
+                    style_debt_hint_count += 1;
+                    if style_debt_hint_notes.len() < 6 {
+                        style_debt_hint_notes.push(format!("{}({})", f.code, f.snippet));
+                    }
+                }
                 continue;
             }
-            if f.code == "SCRIPT-LATIN" && is_copyright_or_colophon(&block.section_label) {
+            if f.code == "STYLE-DEBT" {
+                had_style_debt_finding = true;
+            }
+            if f.code == "SCRIPT-LATIN" && is_copyright_role(block.section_role) {
                 continue;
             }
             if f.code == "SPELL-UNKNOWN" {
@@ -1832,6 +2229,92 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             {
                 block_low_rhythm[block_index] = true;
             }
+            let sev = match f.severity {
+                Severity::Error => "high",
+                Severity::Warning => "medium",
+                Severity::Hint => "low",
+            };
+            match route_finding_code(&f.code, f.severity, options.is_nonfiction) {
+                PatchRoute::Helium => {
+                    block_he_flag[block_index] = true;
+                    substantive_flagged[block_index] = true;
+                }
+                PatchRoute::DeepSeek => {
+                    block_ds_flag[block_index] = true;
+                    substantive_flagged[block_index] = true;
+                }
+                PatchRoute::Ignore => {}
+            }
+            block_issues[block_index].push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
+            findings.push(ReviewFinding {
+                segment_id: block.segment_id.clone(),
+                block_id: block.block_id.clone(),
+                kind: f.code,
+                severity: sev.to_string(),
+                message: f.message,
+                snippet: f.snippet,
+                suggested_translation: None,
+                reviewer_model: "bookforge-ru-qa".to_string(),
+            });
+        }
+        if !had_style_debt_finding
+            && style_debt_hint_count >= 3
+            && block.target.split_whitespace().count() >= 50
+        {
+            let summary = format!(
+                "Dense translationese/style debt ({style_debt_hint_count} hits): {}",
+                style_debt_hint_notes.join(", ")
+            );
+            block_he_flag[block_index] = true;
+            substantive_flagged[block_index] = true;
+            block_issues[block_index].push(format!("[STYLE-DEBT] {summary}"));
+            findings.push(ReviewFinding {
+                segment_id: block.segment_id.clone(),
+                block_id: block.block_id.clone(),
+                kind: "STYLE-DEBT".to_string(),
+                severity: "medium".to_string(),
+                message: summary,
+                snippet: style_debt_hint_notes.join(", "),
+                suggested_translation: None,
+                reviewer_model: "bookforge-ru-qa".to_string(),
+            });
+        }
+        // W2-05 / STYLE-04: structured tu/vy matrix drift + detached-register
+        // colloquial guard. `STYLE-DEBT` arrives from the library check above.
+        let narrator_gender_value = style_sheet
+            .and_then(|s| bookforge_core::style::effective_narrator_gender(s, &block.section_label))
+            .or(bible.narrator_gender.as_deref());
+        let pair_gender = style_sheet
+            .and_then(|s| bookforge_core::style::effective_pair_gender(s, &block.section_label));
+        let mut extra_findings = std::mem::take(&mut note.findings);
+        if !extra_findings.is_empty() {
+            substantive_flagged[block_index] = true;
+        }
+        if let Some(ng) = narrator_gender_value.or(pair_gender.map(|_| "f")) {
+            extra_findings.extend(check_pair_and_addressee_gender_slips_with_morph(
+                &block.target,
+                ng,
+                pair_gender,
+                &morph,
+            ));
+        }
+        if let Some(sheet) = style_sheet
+            && !sheet.tu_vy_matrix.is_empty()
+        {
+            extra_findings.extend(check_tu_vy_matrix_drift(
+                &block.target,
+                &morph,
+                &sheet.tu_vy_matrix,
+            ));
+        }
+        if let Some(register) = narrator_register
+            && is_austere_chapter(&block.section_label, style_sheet)
+        {
+            extra_findings.extend(check_register_colloquial(&block.target, Some(register)));
+        }
+        extra_findings.extend(check_latin_name_leaks(&block.target, &bible.name_pairs));
+        extra_findings.retain(|f| finding_codes.insert(f.code.clone()));
+        for f in extra_findings {
             let sev = match f.severity {
                 Severity::Error => "high",
                 Severity::Warning => "medium",
@@ -1990,11 +2473,19 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     // Pass 2: Targeted (default) or full `gemini-decision-2` prefetch.
     let decision_concurrency = resolve_decision_concurrency();
     let decision_cap = resolve_decision_block_cap();
-    let decision_indices = select_decision_indices(
+    let mut entity_names: Vec<String> = bible
+        .characters
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    entity_names.extend(bible.name_pairs.iter().map(|(_, ru)| ru.clone()));
+    let decision_indices = select_decision_indices_with_context(
         &blocks,
         &substantive_flagged,
         options.decision_scope,
         decision_cap,
+        &entity_names,
+        bible.style_sheet.as_ref(),
     );
     let mut decision_results: Vec<
         Option<
@@ -2091,6 +2582,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
     }
 
     // Pass 3: Merge `decision-2` / fallback `semantic_judge` and route into queues.
+    // STYLE-06: (literal_idiom_or_missed_allusion >= 0.70 || voice_score < 1.8
+    // on a long artistic paragraph) -> top 15-20 driest/least idiomatic blocks.
+    let mut style06_candidates: Vec<(usize, f64, f64, usize)> = Vec::new();
     for (block_index, block) in blocks.iter().enumerate() {
         check_review_cancel(&options)?;
         let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
@@ -2099,40 +2593,63 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             && has_src_tgt
         {
             match res {
-                Ok(drep) if drep.has_issue(options.min_risk, options.min_style) => {
-                    let summary = drep.summary();
-                    block_issues[block_index].push(format!("gemini-decision-2: {summary}"));
-                    let style_collapse = drep.style_score < 1.5
-                        || drep.voice_score < 1.2
-                        || (block_low_rhythm[block_index] && drep.style_score < 1.8)
-                        || ((drep.has_omission >= 0.70 || drep.has_hallucination >= 0.70)
-                            && drep.voice_score < 2.0);
-                    let risk_high = drep.has_omission >= 0.75
-                        || drep.has_hallucination >= 0.75
-                        || drep.gender_error >= 0.75
-                        || drep.glossary_violation >= 0.75;
-                    let sev = if style_collapse || risk_high {
-                        if style_collapse {
-                            block_he_flag[block_index] = true;
+                Ok(drep) => {
+                    let word_count = block.target.split_whitespace().count();
+                    let is_heading = matches!(
+                        block.kind.as_str(),
+                        "heading" | "title" | "subtitle" | "page_furniture"
+                    );
+                    let is_short_reply = word_count < 12
+                        && (block.target.trim_start().starts_with('—')
+                            || block.target.trim_start().starts_with('«'));
+                    let literal = drep.literal_idiom_or_missed_allusion;
+                    let wants_style06 = (literal >= 0.70 && !is_heading)
+                        || (!is_heading
+                            && !is_short_reply
+                            && word_count >= 50
+                            && drep.voice_score < 1.8);
+                    if wants_style06 {
+                        style06_candidates.push((
+                            block_index,
+                            literal,
+                            drep.voice_score,
+                            word_count,
+                        ));
+                    }
+                    if drep.has_issue(options.min_risk, options.min_style) {
+                        let summary = drep.summary();
+                        block_issues[block_index].push(format!("gemini-decision-2: {summary}"));
+                        let style_collapse = drep.style_score < 1.5
+                            || drep.voice_score < 1.2
+                            || (block_low_rhythm[block_index] && drep.style_score < 1.8)
+                            || ((drep.has_omission >= 0.70 || drep.has_hallucination >= 0.70)
+                                && drep.voice_score < 2.0);
+                        let risk_high = drep.has_omission >= 0.75
+                            || drep.has_hallucination >= 0.75
+                            || drep.gender_error >= 0.75
+                            || drep.glossary_violation >= 0.75;
+                        let sev = if style_collapse || risk_high {
+                            if style_collapse {
+                                block_he_flag[block_index] = true;
+                            } else {
+                                block_ds_flag[block_index] = true;
+                            }
+                            "high"
                         } else {
-                            block_ds_flag[block_index] = true;
-                        }
-                        "high"
-                    } else {
-                        "medium"
-                    };
-                    findings.push(ReviewFinding {
-                        segment_id: block.segment_id.clone(),
-                        block_id: block.block_id.clone(),
-                        kind: "decision_review".to_string(),
-                        severity: sev.to_string(),
-                        message: format!("gemini-decision-2 calibrated flag: {summary}"),
-                        snippet: String::new(),
-                        suggested_translation: None,
-                        reviewer_model: DEFAULT_DECISION_MODEL.to_string(),
-                    });
+                            "medium"
+                        };
+                        findings.push(ReviewFinding {
+                            segment_id: block.segment_id.clone(),
+                            block_id: block.block_id.clone(),
+                            kind: "decision_review".to_string(),
+                            severity: sev.to_string(),
+                            message: format!("gemini-decision-2 calibrated flag: {summary}"),
+                            snippet: String::new(),
+                            suggested_translation: None,
+                            reviewer_model: DEFAULT_DECISION_MODEL.to_string(),
+                        });
+                    }
                 }
-                Ok(_) => {}
                 Err(err) if is_fatal_review_error(&err) => return Err(err.into()),
                 Err(err) => {
                     if let Some(reason) = decision_contract_fallback_reason(&err) {
@@ -2182,7 +2699,45 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 Err(_) => {}
             }
         }
+    }
 
+    // STYLE-06 cap: only the top 15-20 driest/most literal blocks go to Helium
+    // (still inside `max_helium_batches = 3`).
+    style06_candidates.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                left.2
+                    .partial_cmp(&right.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| right.3.cmp(&left.3))
+    });
+    for (block_index, literal, voice, word_count) in style06_candidates.into_iter().take(20) {
+        block_he_flag[block_index] = true;
+        substantive_flagged[block_index] = true;
+        block_issues[block_index].push(format!(
+            "[STYLE-06] literal_idiom={literal:.2}, voice={voice:.2}, words={word_count}"
+        ));
+        let block = &blocks[block_index];
+        findings.push(ReviewFinding {
+            segment_id: block.segment_id.clone(),
+            block_id: block.block_id.clone(),
+            kind: "STYLE-06".to_string(),
+            severity: "high".to_string(),
+            message: format!(
+                "Literal idiom / dry literary voice candidate (idiom={literal:.2}, voice={voice:.2})"
+            ),
+            snippet: block.target.chars().take(120).collect(),
+            suggested_translation: None,
+            reviewer_model: DEFAULT_DECISION_MODEL.to_string(),
+        });
+    }
+
+    for (block_index, block) in blocks.iter().enumerate() {
+        let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
         if options.do_patch && has_src_tgt {
             if block_he_flag[block_index] {
                 helium_queue.push(FlaggedBlock {
@@ -2333,7 +2888,11 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         if flagged.is_empty() {
             continue;
         }
-        flagged.sort_by_key(|block| std::cmp::Reverse(flagged_block_priority(block)));
+        flagged.sort_by(|left, right| {
+            flagged_block_priority(right)
+                .cmp(&flagged_block_priority(left))
+                .then_with(|| flagged_block_style_debt(right).cmp(&flagged_block_style_debt(left)))
+        });
         let mut block_batches = pack_indices_by_tokens(flagged.len(), target_tokens, |index| {
             estimate_flagged_block_tokens(&blocks, &flagged[index])
         });
@@ -2676,6 +3235,15 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         patch.bad_ru.clone(),
                         patch.fixed_ru.clone(),
                     )) {
+                        if let Some(reason) = literary::review_reason(
+                            &block.target,
+                            patch,
+                            verdict,
+                            options.min_confidence,
+                        ) {
+                            findings.push(literary::held(block, reason));
+                            continue;
+                        }
                         block_verdicts.insert(
                             (patch.bad_ru.clone(), patch.fixed_ru.clone()),
                             verdict.clone(),
@@ -2688,6 +3256,15 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                     &block_verdicts,
                     options.min_confidence,
                 );
+                if applied.applied > 0
+                    && let Some(reason) = bookforge_ru_qa::literary::utility::edit_violation(
+                        &block.target,
+                        &applied.text,
+                    )
+                {
+                    findings.push(literary::held(block, reason));
+                    continue;
+                }
                 if applied.applied > 0 {
                     findings.push(ReviewFinding {
                         segment_id: block.segment_id.clone(),
@@ -2746,7 +3323,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         patch_status = "ran (fallback to draft provider after quota exhaustion)".to_string();
     }
 
-    if !applied_patches.is_empty() {
+    if !applied_patches.is_empty() || findings.iter().any(|f| f.kind == "patch_held") {
         saved = save_editorial_findings_snapshot(&store_path, &job_id_owned, &findings).await?;
     }
     if let Some(reason) = decision_fallback {
@@ -3611,6 +4188,132 @@ mod review_job_tests {
         store
             .segment_qa_findings(job_id)
             .expect("findings readable")
+    }
+
+    #[tokio::test]
+    async fn literary_classifier_only_saves_advice() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            None,
+            &["The inspectors found omissions in the records."],
+            &[
+                "В результате проведения проверки сотрудниками было осуществлено выявление нарушений порядка предоставления сведений о состоянии здания.",
+            ],
+        );
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = false;
+        let report =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        let saved = findings(&store, &fixture.job_id);
+        let f = saved
+            .iter()
+            .find(|f| f.kind == "editorial_ruqa_translationese_risk")
+            .unwrap();
+        assert_eq!(f.severity, "warning");
+        assert_eq!(
+            f.reviewer_model.as_deref(),
+            Some("bookforge-ru-qa/translationese-v1")
+        );
+        assert!(f.message.contains("Индекс"));
+        assert_eq!(f.block_id.as_ref(), fixture.block_ids.first());
+        assert!(f.suggested_translation.is_none());
+        assert!(report.applied_patches.is_empty());
+        assert!(provider.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn literary_review_persists_risks_without_rewriting() {
+        let (fixture, store) = setup_job(
+            "Russian",
+            Some("lit"),
+            &[
+                "Mark rescued Anna.",
+                "He did not sign.",
+                "He waited. He waited. He waited.",
+                "‘I was ready,’ my brother said.",
+            ],
+            &[
+                "Анна спасла Марка.",
+                "Он подписал.",
+                "Он ждал.",
+                "— Я была готова, — сказал брат.",
+            ],
+        );
+        add_book_entity(&store, "lit", "Mark", "Марк", EntityGender::Masculine);
+        add_book_entity(&store, "lit", "Anna", "Анна", EntityGender::Feminine);
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_semantic = false;
+        opts.do_patch = false;
+        let result =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        assert!(result.applied_patches.is_empty());
+        let saved = findings(&store, &fixture.job_id);
+        for expected in [
+            "event_roles",
+            "event_polarity",
+            "motif_refrain",
+            "speaker_gender",
+        ] {
+            assert!(
+                saved
+                    .iter()
+                    .any(|f| f.kind == format!("editorial_ruqa_{expected}")),
+                "{expected}: {saved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literary_sampling_spreads_flagged_blocks_across_sections() {
+        let blocks: Vec<_> = (0..5)
+            .map(|i| ReviewBlock {
+                segment_id: i.to_string(),
+                block_id: i.to_string(),
+                section_label: if i < 4 { "a".into() } else { "b".into() },
+                section_role: SectionRole::Body,
+                kind: "paragraph".into(),
+                source: "Go.".into(),
+                target: "Иди.".into(),
+            })
+            .collect();
+        let selected = select_decision_indices(&blocks, &[true; 5], DecisionScope::Targeted, 2);
+        assert_eq!(selected, [0, 4]);
+        let selected = select_decision_indices(
+            &blocks,
+            &[true, false, false, false, false],
+            DecisionScope::Targeted,
+            2,
+        );
+        assert_eq!(selected, [0, 4]);
+        assert!(
+            select_decision_indices(&blocks, &[false; 5], DecisionScope::Targeted, 0).is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn literary_guard_holds_loss_of_negation_even_with_approval() {
+        let (fixture, store) =
+            setup_job("Russian", None, &["He did not come."], &["Он не пришёл."]);
+        let provider=ScriptedReviewProvider::new("no")
+            .with_proposal(r#"{"patches":[{"bad_ru":"не пришёл","fixed_ru":"пришёл","reason":"style","category":"grammar"}]}"#)
+            .with_verdict(r#"{"approved":true,"confidence":0.99,"reason":"ok"}"#);
+        let result =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", options())
+                .await
+                .unwrap();
+        assert!(result.applied_patches.is_empty());
+        assert!(
+            findings(&store, &fixture.job_id)
+                .iter()
+                .any(|f| f.kind == "editorial_ruqa_patch_held")
+        );
     }
 
     #[tokio::test]
@@ -4697,6 +5400,38 @@ mod review_job_tests {
             route_finding_code("KANC-01", Severity::Error, true),
             PatchRoute::Ignore
         );
+        assert_eq!(
+            route_finding_code("STYLE-DEBT", Severity::Warning, false),
+            PatchRoute::Helium
+        );
+        assert_eq!(
+            route_finding_code("REGISTER-CLASH", Severity::Warning, false),
+            PatchRoute::DeepSeek
+        );
+        assert!(is_style_debt_hint_code("COGNATE-REPEAT"));
+        assert!(is_style_debt_hint_code("POSSESSIVE-BLOAT"));
+        assert!(is_style_debt_hint_code("KANC-03"));
+        assert!(!is_austere_chapter("Chapter 2", None));
+        let mut pov_sheet = bookforge_core::style::built_in_style_for_target("Russian")
+            .expect("built-in RU style sheet");
+        pov_sheet.pov_map = vec![
+            bookforge_core::style::PovRule {
+                chapter_pattern: "Chronicle|Interlude".into(),
+                narrator: Some("Collective mind".into()),
+                notes: Some("allowed_register_tone=austere_alien; отстранённый голос".into()),
+                ..Default::default()
+            },
+            bookforge_core::style::PovRule {
+                chapter_pattern: "Diary".into(),
+                narrator: Some("First-person lead".into()),
+                notes: Some("allowed_register_tone=colloquial_ironic".into()),
+                ..Default::default()
+            },
+        ];
+        assert!(is_austere_chapter("2.4 Chronicle", Some(&pov_sheet)));
+        assert!(is_austere_chapter("1.6 Interlude", Some(&pov_sheet)));
+        assert!(!is_austere_chapter("1.2 Diary", Some(&pov_sheet)));
+        assert!(!is_austere_chapter("3.1 Epilogue", Some(&pov_sheet)));
     }
 
     #[test]
@@ -4726,6 +5461,8 @@ mod review_job_tests {
                 segment_id: format!("s{i}"),
                 block_id: format!("b{i}"),
                 section_label: "1.1 LIGHT".into(),
+                section_role: SectionRole::Body,
+                kind: "paragraph".into(),
                 source: "Plain sentence.".into(),
                 target: if i == 5 {
                     "— Привет! — сказала она.".into()
@@ -4746,5 +5483,115 @@ mod review_job_tests {
         );
         let full = select_decision_indices(&blocks, &flagged, DecisionScope::Full, 400);
         assert_eq!(full.len(), 60);
+    }
+
+    #[test]
+    fn w2_style_card_injects_active_pov_voice_and_anti_repeat() {
+        let mut sheet = bookforge_core::style::built_in_style_for_target("Russian")
+            .expect("built-in RU style sheet");
+        sheet.pov_map = vec![bookforge_core::style::PovRule {
+            chapter_pattern: "LIGHT".into(),
+            narrator: Some("Джуна".into()),
+            narrator_gender: Some("f".into()),
+            address_to_reader: Some("ты".into()),
+            allowed_register_tone: Some("austere_alien".into()),
+            rhythm_target: Some("короткие рубленые фразы".into()),
+            forbidden_register_words: vec!["короче".into(), "вообще-то".into()],
+            strict_echo_guard: Some(true),
+            echo_exceptions: vec!["Пелена".into()],
+            wordplay_and_allusions: vec![bookforge_core::style::WordplayAllusion {
+                source: "cut corners".into(),
+                kind: Some("idiom".into()),
+                ru_guidance: Some("срезать углы".into()),
+            }],
+            ..Default::default()
+        }];
+        let ctx = BibleContext {
+            style_sheet: Some(sheet),
+            ..Default::default()
+        };
+        let card = build_style_card_for_section(&ctx, "src", "tgt", "1.2 LIGHT");
+        assert!(card.contains("[ACTIVE POV: chapter=\"1.2 LIGHT\""));
+        assert!(card.contains("gender=\"f\""));
+        assert!(card.contains("— Готова."));
+        assert!(card.contains("[VOICE:"));
+        assert!(card.contains("ТОН=austere_alien"));
+        assert!(card.contains("РИТМ=короткие рубленые фразы"));
+        assert!(card.contains("ЗАПРЕЩЕНО=короче, вообще-то"));
+        assert!(card.contains("рефрены сохраняй: Пелена"));
+        assert!(card.contains("[cut corners (idiom)] → срезать углы"));
+        assert!(card.contains("АНТИ-ПОВТОР"));
+    }
+
+    #[test]
+    fn w2_dobor_d_boosts_entity_dialogue_and_pov_boundaries() {
+        let mut sheet = bookforge_core::style::built_in_style_for_target("Russian")
+            .expect("built-in RU style sheet");
+        sheet.pov_map = vec![
+            bookforge_core::style::PovRule {
+                chapter_pattern: "LIGHT".into(),
+                narrator: Some("N".into()),
+                ..Default::default()
+            },
+            bookforge_core::style::PovRule {
+                chapter_pattern: "DARKNESS".into(),
+                narrator: Some("D".into()),
+                ..Default::default()
+            },
+        ];
+        let blocks: Vec<ReviewBlock> = (0..12)
+            .map(|i| ReviewBlock {
+                segment_id: format!("s{i}"),
+                block_id: format!("b{i}"),
+                section_label: if i < 7 {
+                    "1.1 LIGHT".into()
+                } else {
+                    "2.1 DARKNESS".into()
+                },
+                section_role: SectionRole::Body,
+                kind: "paragraph".into(),
+                source: "Plain sentence.".into(),
+                target: if i == 4 {
+                    "— Арвен, иди сюда.".into()
+                } else {
+                    "Обычное предложение.".into()
+                },
+            })
+            .collect();
+        let flagged = vec![false; 12];
+        let selected = select_decision_indices_with_context(
+            &blocks,
+            &flagged,
+            DecisionScope::Targeted,
+            12,
+            &["Арвен".to_string()],
+            Some(&sheet),
+        );
+        assert!(selected.contains(&4), "entity dialogue must be boosted");
+        assert!(
+            selected.contains(&7) && selected.contains(&8),
+            "first two blocks after POV switch must be boosted: {selected:?}"
+        );
+    }
+
+    #[test]
+    fn w2_06_auto_indeclinable_female_names_and_route_codes() {
+        assert!(is_indeclinable_female_name("Умбар"));
+        assert!(is_indeclinable_female_name("Сте-Этьен"));
+        assert!(is_indeclinable_female_name("Фенцзюан"));
+        assert!(!is_indeclinable_female_name("Иванова"));
+        assert!(!is_indeclinable_female_name("Мария"));
+        for code in [
+            "PAIR-GENDER-SLIP",
+            "ADDRESSEE-GENDER-SLIP",
+            "REGISTER-COLLOQUIAL",
+            "CALQUE-ABSTRACT",
+        ] {
+            assert_eq!(
+                route_finding_code(code, Severity::Warning, false),
+                PatchRoute::DeepSeek,
+                "{code}"
+            );
+        }
     }
 }

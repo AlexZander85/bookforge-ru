@@ -6,6 +6,8 @@ pub mod bible_import;
 pub mod bible_index;
 pub mod gender;
 pub mod glossary_master;
+pub mod idiom_allusion_radar;
+pub mod literary;
 pub mod morph_qa;
 pub mod numbers;
 pub mod prompts_ru;
@@ -35,11 +37,15 @@ pub use gender::RuSyntaxChecker;
 pub use gender::{
     GenderIssue, check_adjacent_gender_slips, check_adjacent_gender_slips_with_morph,
     check_first_person_gender_slips, check_first_person_gender_slips_with_morph,
-    check_indeclinable_female_surnames, honorific_gender, slavic_form_gender,
+    check_indeclinable_female_surnames, check_pair_and_addressee_gender_slips,
+    check_pair_and_addressee_gender_slips_with_morph, honorific_gender, slavic_form_gender,
 };
 pub use glossary_master::{
     MasterGlossary, MasterGlossaryEntry, MasterGlossaryStats, embedded_glossary_byte_len,
     has_embedded_glossary, select_best_term, select_best_term_strict,
+};
+pub use idiom_allusion_radar::{
+    IdiomAllusionReport, RadarConfig, RadarHit, RadarKind, scan_idiom_allusion_radar,
 };
 pub use morph_qa::{GlossaryCheckResult, MorphEngine, RhythmStats};
 pub use numbers::missing_numbers;
@@ -55,14 +61,17 @@ pub use prompts_ru::{
 };
 pub use ru_features_qa::{
     RuFeatureOptions, check_animacy, check_aspect_hint, check_nonbinary_first_person_slips,
-    check_prep_case, check_ru_features, check_tense_drift, check_tu_vy_drift, strip_direct_speech,
+    check_prep_case, check_register_colloquial, check_ru_features, check_tense_drift,
+    check_tu_vy_drift, check_tu_vy_matrix_drift, strip_direct_speech,
 };
 pub use script_guard::{
     find_chat_artifacts, find_mixed_words, find_prompt_leaks, find_unexpected_latin_words,
     find_unpaired_markers,
 };
 pub use style_drift::{
-    DriftIssue, StyleFinding, check_semantic_drift, check_style, check_style_with_morph,
+    DriftIssue, StyleBookOptions, StyleFinding, check_register_clash, check_register_tone_clash,
+    check_semantic_drift, check_style, check_style_debt, check_style_echo,
+    check_style_with_book_options, check_style_with_morph, check_style_with_options,
 };
 #[cfg(feature = "syntax")]
 pub use syntax_parity::{
@@ -71,8 +80,8 @@ pub use syntax_parity::{
 };
 pub use term_drift::{BookDriftReport, check_book_term_drift, check_forbidden_variants};
 pub use typography::{
-    TypographyIssue, YoPolicy, check_typography, postprocess_russian_text,
-    postprocess_russian_text_with_yo,
+    TypographyIssue, YoPolicy, check_latin_name_leaks, check_typography, fix_latin_name_leaks,
+    postprocess_russian_text, postprocess_russian_text_with_yo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,11 +169,26 @@ pub fn audit_pair_with_options(
     let en_sentences = morph.count_sentences_en(src);
     let rhythm = morph.sentence_rhythm_ru(tgt);
     let ru_sentences = rhythm.sentence_count;
+    let refrain = (en_sentences >= 3)
+        .then(|| literary::motifs::refrain(src, tgt, morph))
+        .flatten();
+    if let Some((original, translated)) = refrain
+        && translated < original
+    {
+        findings.push(RuQaFinding {
+            code: "MOTIF-REFRAIN".into(),
+            dimension: MqmDimension::Style,
+            severity: Severity::Warning,
+            message: format!("Проверьте повтор: в оригинале {original}, в переводе {translated}"),
+            snippet: src.chars().take(120).collect(),
+        });
+    }
     // Calibrated on Shroud v2: triggering on `monotonous_run` alone flagged
     // 150/222 paragraphs whose global CV diversity was >= 0.65 (125 >= 0.85)
     // and 23 short 3-sentence passages. Require genuinely low CV score.
-    if rhythm.rhythm_score.is_some_and(|score| score < 0.45)
-        || (rhythm.monotonous_run && rhythm.rhythm_score.is_some_and(|score| score < 0.65))
+    if !refrain.is_some_and(|(original, translated)| original == translated)
+        && (rhythm.rhythm_score.is_some_and(|score| score < 0.45)
+            || (rhythm.monotonous_run && rhythm.rhythm_score.is_some_and(|score| score < 0.65)))
     {
         findings.push(RuQaFinding {
             code: "RHYTHM-MONOTONOUS".into(),
@@ -240,8 +264,21 @@ pub fn audit_pair_with_options(
         });
     }
 
-    // 5. Paired EN↔RU style, calques, bureaucracy, grammar
-    for s in check_style_with_morph(src, tgt, morph) {
+    // 5. Paired EN↔RU style, calques, bureaucracy, grammar, register
+    if !feature_options.austere_register
+        && refrain.is_none()
+        && let Some(hint) = literary::translationese::review(src, tgt, morph)
+    {
+        findings.push(hint);
+    }
+    let book_style_options = StyleBookOptions {
+        austere_register: feature_options.austere_register,
+        allowed_register_tone: feature_options.allowed_register_tone,
+        narrator_register: feature_options.narrator_register,
+        strict_echo_guard: feature_options.strict_echo_guard,
+        allowed_refrains: feature_options.allowed_refrains,
+    };
+    for s in check_style_with_book_options(src, tgt, Some(morph), &book_style_options) {
         let severity = match s.severity {
             "major" => Severity::Warning,
             "minor" => Severity::Hint,
@@ -265,6 +302,9 @@ pub fn audit_pair_with_options(
     }
 
     // 6. Polarity & modality drift candidates
+    if !src.is_empty() && !tgt.is_empty() {
+        findings.extend(literary::events::compare(src, tgt, glossary, morph));
+    }
     for d in check_semantic_drift(src, tgt) {
         findings.push(RuQaFinding {
             code: d.code.into(),

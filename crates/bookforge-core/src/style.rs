@@ -197,6 +197,17 @@ pub struct DoNotFields {
     pub preserve_punctuation: Vec<String>,
 }
 
+/// One author wordplay/allusion card (`STYLE-05`): source token, kind, and a
+/// single approved Russian adaptation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordplayAllusion {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ru_guidance: Option<String>,
+}
+
 /// Per-chapter / per-POV override for multi-narrator books (e.g. `LIGHT` vs `DARKNESS`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PovRule {
@@ -209,6 +220,21 @@ pub struct PovRule {
     pub tense: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_to_reader: Option<String>,
+    /// Pair narrator grammatical gender for dual narration (`"f+f"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_gender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rhythm_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_register_words: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_register_tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_echo_guard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub echo_exceptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wordplay_and_allusions: Vec<WordplayAllusion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -257,6 +283,25 @@ pub struct StyleSheet {
     /// Calques banned for this book.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banned_calques: Vec<String>,
+    /// Author-specific attack rhythm (arbitrary prose, per book, STYLE-05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rhythm_target: Option<String>,
+    /// Colloquialisms/register words banned for this book's narrator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_register_words: Vec<String>,
+    /// One of `colloquial_ironic | austere_alien | essayistic |
+    /// formal_corporate | high_literary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_register_tone: Option<String>,
+    /// Protect intentional echoes/refrains from the echo guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_echo_guard: Option<bool>,
+    /// Intentional refrains/echoes exempt from the anti-echo guard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub echo_exceptions: Vec<String>,
+    /// Key wordplay/allusions with one approved Russian adaptation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wordplay_and_allusions: Vec<WordplayAllusion>,
     /// Short recap of the previous chapter for scene continuity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_recap: Option<String>,
@@ -314,6 +359,85 @@ pub fn effective_narrator_gender<'a>(
         };
     }
     sheet.narrator_gender.as_deref()
+}
+
+/// Pair narrator gender for a chapter (`pov_map[].pair_gender`, e.g. `"f+f"`).
+pub fn effective_pair_gender<'a>(sheet: &'a StyleSheet, section_label: &str) -> Option<&'a str> {
+    active_pov_for_chapter(sheet, section_label)
+        .and_then(|pov| pov.pair_gender.as_deref())
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+}
+
+/// Active POV rhythm target, falling back to the sheet-level value.
+pub fn effective_rhythm_target<'a>(sheet: &'a StyleSheet, section_label: &str) -> Option<&'a str> {
+    active_pov_for_chapter(sheet, section_label)
+        .and_then(|pov| pov.rhythm_target.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            sheet
+                .rhythm_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Active POV register tone preset, falling back to the sheet-level value.
+pub fn effective_allowed_register_tone<'a>(
+    sheet: &'a StyleSheet,
+    section_label: &str,
+) -> Option<&'a str> {
+    active_pov_for_chapter(sheet, section_label)
+        .and_then(|pov| pov.allowed_register_tone.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            sheet
+                .allowed_register_tone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Active POV forbidden register words (POV override wins over sheet-level).
+pub fn effective_forbidden_register_words<'a>(
+    sheet: &'a StyleSheet,
+    section_label: &str,
+) -> &'a [String] {
+    match active_pov_for_chapter(sheet, section_label) {
+        Some(pov) if !pov.forbidden_register_words.is_empty() => &pov.forbidden_register_words,
+        _ => &sheet.forbidden_register_words,
+    }
+}
+
+/// Active POV strict echo guard flag (POV override wins over sheet-level).
+pub fn effective_strict_echo_guard(sheet: &StyleSheet, section_label: &str) -> bool {
+    active_pov_for_chapter(sheet, section_label)
+        .and_then(|pov| pov.strict_echo_guard)
+        .or(sheet.strict_echo_guard)
+        .unwrap_or(false)
+}
+
+/// Active POV echo/refrain exceptions (POV override wins over sheet-level).
+pub fn effective_echo_exceptions<'a>(sheet: &'a StyleSheet, section_label: &str) -> &'a [String] {
+    match active_pov_for_chapter(sheet, section_label) {
+        Some(pov) if !pov.echo_exceptions.is_empty() => &pov.echo_exceptions,
+        _ => &sheet.echo_exceptions,
+    }
+}
+
+/// Active POV wordplay/allusion cards (POV override wins over sheet-level).
+pub fn effective_wordplay_and_allusions<'a>(
+    sheet: &'a StyleSheet,
+    section_label: &str,
+) -> &'a [WordplayAllusion] {
+    match active_pov_for_chapter(sheet, section_label) {
+        Some(pov) if !pov.wordplay_and_allusions.is_empty() => &pov.wordplay_and_allusions,
+        _ => &sheet.wordplay_and_allusions,
+    }
 }
 
 /// Runtime sizing hints that accompany a built-in target-language style.
@@ -401,6 +525,12 @@ pub fn built_in_style_for_target_with_genre(
             tu_vy_pairs: Vec::new(),
             tu_vy_matrix: Vec::new(),
             banned_calques: Vec::new(),
+            rhythm_target: None,
+            forbidden_register_words: Vec::new(),
+            allowed_register_tone: None,
+            strict_echo_guard: None,
+            echo_exceptions: Vec::new(),
+            wordplay_and_allusions: Vec::new(),
             chapter_recap: None,
             genre: Some(genre),
             yo_policy: None,
@@ -465,6 +595,12 @@ pub fn built_in_style_for_target_with_genre(
         tu_vy_pairs: Vec::new(),
         tu_vy_matrix: Vec::new(),
         banned_calques: Vec::new(),
+        rhythm_target: None,
+        forbidden_register_words: Vec::new(),
+        allowed_register_tone: None,
+        strict_echo_guard: None,
+        echo_exceptions: Vec::new(),
+        wordplay_and_allusions: Vec::new(),
         chapter_recap: None,
         genre: None,
         yo_policy: None,
@@ -503,6 +639,12 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
         tu_vy_pairs: Vec::new(),
         tu_vy_matrix: Vec::new(),
         banned_calques: Vec::new(),
+        rhythm_target: None,
+        forbidden_register_words: Vec::new(),
+        allowed_register_tone: None,
+        strict_echo_guard: None,
+        echo_exceptions: Vec::new(),
+        wordplay_and_allusions: Vec::new(),
         chapter_recap: None,
         genre: None,
         yo_policy: None,
@@ -515,6 +657,11 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
     let mut instructions: Vec<String> = Vec::new();
     let mut tu_vy_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut banned_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut forbidden_register_seen: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut echo_exception_seen: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut wordplay_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut translate_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut punct_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
@@ -582,6 +729,38 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
                 merged.banned_calques.push(calque.clone());
             }
         }
+        if let Some(value) = sheet
+            .rhythm_target
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            merged.rhythm_target = Some(value.trim().to_string());
+        }
+        if let Some(value) = sheet
+            .allowed_register_tone
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            merged.allowed_register_tone = Some(value.trim().to_string());
+        }
+        if let Some(value) = sheet.strict_echo_guard {
+            merged.strict_echo_guard = Some(value);
+        }
+        for word in &sheet.forbidden_register_words {
+            if !word.trim().is_empty() && forbidden_register_seen.insert(word.clone()) {
+                merged.forbidden_register_words.push(word.clone());
+            }
+        }
+        for word in &sheet.echo_exceptions {
+            if !word.trim().is_empty() && echo_exception_seen.insert(word.clone()) {
+                merged.echo_exceptions.push(word.clone());
+            }
+        }
+        for card in &sheet.wordplay_and_allusions {
+            if !card.source.trim().is_empty() && wordplay_seen.insert(card.source.to_lowercase()) {
+                merged.wordplay_and_allusions.push(card.clone());
+            }
+        }
         if !sheet.pov_map.is_empty() {
             merged.pov_map = sheet.pov_map.clone();
         }
@@ -640,6 +819,12 @@ fn has_content(s: &StyleSheet) -> bool {
         || !s.do_not.preserve_punctuation.is_empty()
         || !s.tu_vy_pairs.is_empty()
         || !s.banned_calques.is_empty()
+        || s.rhythm_target.is_some()
+        || !s.forbidden_register_words.is_empty()
+        || s.allowed_register_tone.is_some()
+        || s.strict_echo_guard.is_some()
+        || !s.echo_exceptions.is_empty()
+        || !s.wordplay_and_allusions.is_empty()
         || s.chapter_recap.is_some()
         || s.genre.is_some()
         || s.yo_policy.is_some()
@@ -702,6 +887,37 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
             sheet.banned_calques.join("; ")
         ));
     }
+    if let Some(tone) = sheet.allowed_register_tone.as_deref() {
+        out.push_str(&format!("Allowed register tone: {tone}.\n"));
+    }
+    if let Some(rhythm) = sheet.rhythm_target.as_deref() {
+        out.push_str(&format!("Rhythm target: {rhythm}.\n"));
+    }
+    if !sheet.forbidden_register_words.is_empty() {
+        out.push_str(&format!(
+            "Forbidden register words: {}.\n",
+            sheet.forbidden_register_words.join(", ")
+        ));
+    }
+    if sheet.strict_echo_guard == Some(true) {
+        let mut line = "Strict echo guard: on".to_string();
+        if !sheet.echo_exceptions.is_empty() {
+            line.push_str(&format!(
+                "; intentional refrains kept: {}",
+                sheet.echo_exceptions.join(", ")
+            ));
+        }
+        out.push_str(&line);
+        out.push_str(".\n");
+    }
+    if !sheet.wordplay_and_allusions.is_empty() {
+        let cards: Vec<String> = sheet
+            .wordplay_and_allusions
+            .iter()
+            .map(format_wordplay_card)
+            .collect();
+        out.push_str(&format!("Wordplay and allusions: {}.\n", cards.join("; ")));
+    }
     if let Some(recap) = &sheet.chapter_recap {
         out.push_str(&format!("Chapter recap: {recap}.\n"));
     }
@@ -755,6 +971,29 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
             }
             if let Some(a) = pov.address_to_reader.as_deref() {
                 bits.push(format!("reader={a}"));
+            }
+            if let Some(pair) = pov.pair_gender.as_deref() {
+                bits.push(format!("pair={pair}"));
+            }
+            if let Some(tone) = pov.allowed_register_tone.as_deref() {
+                bits.push(format!("tone={tone}"));
+            }
+            if let Some(rhythm) = pov.rhythm_target.as_deref() {
+                bits.push(format!("rhythm={rhythm}"));
+            }
+            if !pov.forbidden_register_words.is_empty() {
+                bits.push(format!(
+                    "forbidden={}",
+                    pov.forbidden_register_words.join(", ")
+                ));
+            }
+            if !pov.wordplay_and_allusions.is_empty() {
+                let cards: Vec<String> = pov
+                    .wordplay_and_allusions
+                    .iter()
+                    .map(format_wordplay_card)
+                    .collect();
+                bits.push(format!("wordplay={}", cards.join("; ")));
             }
             out.push_str(&format!(
                 "- [{}]: {}\n",
@@ -811,6 +1050,25 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
     out
 }
 
+fn format_wordplay_card(card: &WordplayAllusion) -> String {
+    let source = card.source.trim();
+    let kind = card
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| format!(" ({k})"))
+        .unwrap_or_default();
+    let guidance = card
+        .ru_guidance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|g| format!(" → {g}"))
+        .unwrap_or_default();
+    format!("[{source}{kind}]{guidance}")
+}
+
 /// Stable fingerprint of the merged style sheet for cache namespacing
 /// and snapshot integrity. When `merged` is `None`, returns the
 /// fingerprint of the empty payload — stable across runs and across
@@ -846,6 +1104,12 @@ mod tests {
             tu_vy_pairs: Vec::new(),
             tu_vy_matrix: Vec::new(),
             banned_calques: Vec::new(),
+            rhythm_target: None,
+            forbidden_register_words: Vec::new(),
+            allowed_register_tone: None,
+            strict_echo_guard: None,
+            echo_exceptions: Vec::new(),
+            wordplay_and_allusions: Vec::new(),
             chapter_recap: None,
             genre: None,
             yo_policy: None,
@@ -1079,5 +1343,71 @@ mod tests {
                 .unwrap()
                 .is_nonfiction()
         );
+    }
+
+    #[test]
+    fn style_05_pov_voice_fields_merge_render_and_effective_helpers() {
+        let mut book = sheet(GlossaryScopeKind::Book, "Russian");
+        book.rhythm_target = Some("короткие рубленые фразы".to_string());
+        book.forbidden_register_words = vec!["короче".to_string()];
+        book.allowed_register_tone = Some("austere_alien".to_string());
+        book.strict_echo_guard = Some(true);
+        book.echo_exceptions = vec!["Пелена".to_string()];
+        book.wordplay_and_allusions = vec![WordplayAllusion {
+            source: "cut corners".to_string(),
+            kind: Some("idiom".to_string()),
+            ru_guidance: Some("срезать углы".to_string()),
+        }];
+        book.pov_map = vec![PovRule {
+            chapter_pattern: "DARKNESS".to_string(),
+            narrator: Some("Отдел".to_string()),
+            narrator_gender: Some("they".to_string()),
+            pair_gender: Some("f+f".to_string()),
+            rhythm_target: Some("длинные периоды".to_string()),
+            forbidden_register_words: vec!["фигня".to_string()],
+            allowed_register_tone: Some("high_literary".to_string()),
+            strict_echo_guard: Some(true),
+            echo_exceptions: vec!["Общий контур".to_string()],
+            wordplay_and_allusions: vec![WordplayAllusion {
+                source: "living-ness".to_string(),
+                kind: Some("coinage".to_string()),
+                ru_guidance: Some("живом-ность".to_string()),
+            }],
+            ..Default::default()
+        }];
+        let merged = merge_style_sheets(&[book]).expect("merged");
+        let label = "2.4 DARKNESS";
+        assert_eq!(
+            effective_allowed_register_tone(&merged, label),
+            Some("high_literary")
+        );
+        assert_eq!(
+            effective_rhythm_target(&merged, label),
+            Some("длинные периоды")
+        );
+        assert_eq!(effective_pair_gender(&merged, label), Some("f+f"));
+        assert_eq!(
+            effective_forbidden_register_words(&merged, label),
+            &["фигня".to_string()]
+        );
+        assert!(effective_strict_echo_guard(&merged, label));
+        assert_eq!(
+            effective_echo_exceptions(&merged, label),
+            &["Общий контур".to_string()]
+        );
+        assert_eq!(
+            effective_wordplay_and_allusions(&merged, label)[0]
+                .source
+                .as_str(),
+            "living-ness"
+        );
+        let rendered = render_style_block(Some(&merged));
+        assert!(rendered.contains("Allowed register tone: austere_alien"));
+        assert!(rendered.contains("Rhythm target: короткие рубленые фразы"));
+        assert!(rendered.contains("Forbidden register words: короче"));
+        assert!(rendered.contains("Wordplay and allusions: [cut corners (idiom)] → срезать углы"));
+        assert!(rendered.contains("pair=f+f"));
+        assert!(rendered.contains("tone=high_literary"));
+        assert!(rendered.contains("wordplay=[living-ness (coinage)] → живом-ность"));
     }
 }

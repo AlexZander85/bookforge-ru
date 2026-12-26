@@ -1,6 +1,7 @@
 //! Safe Russian post-processing & typography checks ported from
 //! `d:\translator\new` (`_postprocess_russian_text`) and `Crabbb/book-translate`.
 
+use crate::{MqmDimension, RuQaFinding, Severity};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -37,6 +38,49 @@ static SPACE_EMDASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" — ").exp
 static PREPOSITION_SPACE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)(^|[\s(«„])([вксоуВКСОУ]) ([А-Яа-яЁёA-Za-z0-9])").expect("valid regex")
 });
+static DIALOGUE_IN_QUOTES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)«[^»]*„[^“]+“[^»]*»").expect("valid regex"));
+static CYR_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?u)[А-Яа-яЁё]+").expect("valid regex"));
+
+const SPEECH_ATTRIBUTION_VERBS: &[&str] = &[
+    "сказал",
+    "сказала",
+    "сказали",
+    "спросил",
+    "спросила",
+    "ответил",
+    "ответила",
+    "произнёс",
+    "произнес",
+    "произнесла",
+    "проговорил",
+    "проговорила",
+    "прошептал",
+    "прошептала",
+    "крикнул",
+    "крикнула",
+    "бросил",
+    "бросила",
+    "добавил",
+    "добавила",
+    "заметил",
+    "заметила",
+    "возразил",
+    "возразила",
+    "продолжил",
+    "продолжила",
+    "повторил",
+    "повторила",
+    "усмехнулся",
+    "усмехнулась",
+    "улыбнулся",
+    "улыбнулась",
+    "кивнул",
+    "кивнула",
+    "вздохнул",
+    "вздохнула",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YoPolicy {
@@ -347,6 +391,87 @@ pub struct TypographyIssue {
     pub snippet: String,
 }
 
+fn first_missing_close_dash(text: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        let Some(body) = trimmed
+            .strip_prefix("— ")
+            .or_else(|| trimmed.strip_prefix("– "))
+        else {
+            continue;
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+        // Speech attribution glued after a comma/terminator without `— `.
+        for m in CYR_WORD_RE.find_iter(body) {
+            let verb_lower = m.as_str().to_lowercase();
+            if SPEECH_ATTRIBUTION_VERBS.contains(&verb_lower.as_str()) {
+                let before = body[..m.start()].trim_end();
+                if before.is_empty() {
+                    continue;
+                }
+                let preceded_by_dash = before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, '—' | '–'));
+                let asked_in_dialogue = body[m.end()..]
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, '?' | '!'));
+                if !preceded_by_dash && !asked_in_dialogue {
+                    return Some(raw_line.trim().chars().take(120).collect());
+                }
+            }
+        }
+        // `— Ладно. Сте-Этьен лежала…` — author clause after a dialogue terminator.
+        let chars: Vec<(usize, char)> = body.char_indices().collect();
+        for (pos, &(_idx, ch)) in chars.iter().enumerate() {
+            if !matches!(ch, '.' | '!' | '?' | '…') {
+                continue;
+            }
+            let mut next_pos = pos + 1;
+            while next_pos < chars.len() && chars[next_pos].1.is_whitespace() {
+                next_pos += 1;
+            }
+            if next_pos >= chars.len() {
+                continue;
+            }
+            let next_idx = chars[next_pos].0;
+            let next_ch = chars[next_pos].1;
+            if matches!(next_ch, '—' | '–' | '-') {
+                continue;
+            }
+            let tokens: Vec<&str> = CYR_WORD_RE
+                .find_iter(&body[next_idx..])
+                .map(|m| m.as_str())
+                .take(5)
+                .collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            let first_lowercase = tokens[0].chars().next().is_some_and(char::is_lowercase);
+            let name_then_verb = tokens.iter().skip(1).any(|tok| {
+                let lower = tok.to_lowercase();
+                !matches!(lower.as_str(), "и" | "а" | "но")
+                    && (lower.ends_with("ла")
+                        || lower.ends_with("ил")
+                        || lower.ends_with("ыл")
+                        || lower.ends_with("ел")
+                        || lower.ends_with("ал")
+                        || lower.ends_with("ул")
+                        || lower.ends_with("ол"))
+                    && tok.chars().next().is_some_and(char::is_lowercase)
+            });
+            if first_lowercase || name_then_verb {
+                return Some(raw_line.trim().chars().take(120).collect());
+            }
+        }
+    }
+    None
+}
+
 pub fn check_typography(text: &str) -> Vec<TypographyIssue> {
     let mut issues = Vec::new();
     if let Some(m) = INVISIBLE_UNICODE.find(text) {
@@ -394,7 +519,115 @@ pub fn check_typography(text: &str) -> Vec<TypographyIssue> {
             snippet: m.as_str().to_string(),
         });
     }
+    if let Some(snippet) = first_missing_close_dash(text) {
+        issues.push(TypographyIssue {
+            code: "TYPO-MISSING-CLOSE-DASH",
+            snippet,
+        });
+    }
+    if let Some(m) = DIALOGUE_IN_QUOTES_RE.find(text) {
+        issues.push(TypographyIssue {
+            code: "TYPO-DIALOGUE-IN-QUOTES",
+            snippet: m.as_str().chars().take(120).collect(),
+        });
+    }
     issues
+}
+
+fn is_cyrillic_canon(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn latin_name_pair_usable(latin: &str, cyrillic: &str) -> bool {
+    let key = latin.trim();
+    let canon = cyrillic.trim();
+    key.chars().count() >= 6
+        && is_cyrillic_canon(canon)
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '\'')
+}
+
+/// Safe post-processing for exact Nominative Latin name leaks (`Garveneer` →
+/// `Гарвенир`). Only pairs with a Cyrillic canonical name and a Latin key of
+/// at least 6 characters are eligible; oblique forms such as `Garveneerа` or
+/// `Garveneer’а` are deliberately left untouched for `check_latin_name_leaks`
+/// to flag as `GLOSSARY-FORBIDDEN`.
+pub fn fix_latin_name_leaks(text: &str, pairs: &[(String, String)]) -> String {
+    if text.is_empty() || pairs.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (latin, cyrillic) in pairs {
+        if !latin_name_pair_usable(latin, cyrillic) {
+            continue;
+        }
+        let key = latin.trim();
+        let canon = cyrillic.trim();
+        let escaped = regex::escape(key);
+        let Ok(re) = Regex::new(&format!(r"(?u)\b{escaped}\b")) else {
+            continue;
+        };
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut last = 0usize;
+        for m in re.find_iter(&out) {
+            let prev_char = out[..m.start()].chars().next_back();
+            let next_char = out[m.end()..].chars().next();
+            if matches!(prev_char, Some('\'' | '’')) || matches!(next_char, Some('\'' | '’')) {
+                continue;
+            }
+            rebuilt.push_str(&out[last..m.start()]);
+            rebuilt.push_str(canon);
+            last = m.end();
+        }
+        if last > 0 {
+            rebuilt.push_str(&out[last..]);
+            out = rebuilt;
+        }
+    }
+    out
+}
+
+/// Flag leftover Latin names (including oblique forms `Garveneerа`/`Garveneer’а`)
+/// as `GLOSSARY-FORBIDDEN` when a Cyrillic canonical form exists.
+pub fn check_latin_name_leaks(text: &str, pairs: &[(String, String)]) -> Vec<RuQaFinding> {
+    if text.trim().is_empty() || pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for (latin, cyrillic) in pairs {
+        if !latin_name_pair_usable(latin, cyrillic) {
+            continue;
+        }
+        let key = latin.trim();
+        let canon = cyrillic.trim();
+        let escaped = regex::escape(key);
+        let Ok(re) = Regex::new(&format!(r"(?iu)\b{escaped}(?:['’]?[а-яё]{{0,4}})\b")) else {
+            continue;
+        };
+        for m in re.find_iter(text) {
+            let hit = m.as_str();
+            let oblique = hit.chars().count() > key.chars().count();
+            findings.push(RuQaFinding {
+                code: "GLOSSARY-FORBIDDEN".into(),
+                dimension: MqmDimension::Terminology,
+                severity: Severity::Error,
+                message: if oblique {
+                    format!(
+                        "Latin oblique form '{hit}' for canonical '{canon}'; inflect the Cyrillic form instead"
+                    )
+                } else {
+                    format!(
+                        "Latin name leak '{hit}' for canonical '{canon}' (run fix_latin_name_leaks)"
+                    )
+                },
+                snippet: hit.to_string(),
+            });
+        }
+    }
+    findings
 }
 
 #[cfg(test)]
@@ -479,5 +712,52 @@ mod tests {
         assert!(codes.contains(&"TYPO-02"), "{codes:?}");
         assert!(codes.contains(&"TYPO-04"), "{codes:?}");
         assert!(codes.contains(&"TYPO-01"), "{codes:?}");
+    }
+
+    #[test]
+    fn w2_06_missing_close_dash_and_dialogue_in_quotes() {
+        let bad = check_typography("— Ну да, сказала она.");
+        assert!(
+            bad.iter().any(|i| i.code == "TYPO-MISSING-CLOSE-DASH"),
+            "{bad:?}"
+        );
+        let bad_name = check_typography("— Ладно. Сте-Этьен лежала у окна.");
+        assert!(
+            bad_name.iter().any(|i| i.code == "TYPO-MISSING-CLOSE-DASH"),
+            "{bad_name:?}"
+        );
+        let clean = check_typography("— Ну да, — сказала она.");
+        assert!(
+            !clean.iter().any(|i| i.code == "TYPO-MISSING-CLOSE-DASH"),
+            "{clean:?}"
+        );
+        let quotes = check_typography("«Он сказал: „Привет“.»");
+        assert!(
+            quotes.iter().any(|i| i.code == "TYPO-DIALOGUE-IN-QUOTES"),
+            "{quotes:?}"
+        );
+    }
+
+    #[test]
+    fn w2_07_latin_name_leak_fix_nominative_only() {
+        let pairs = vec![("Garveneer".to_string(), "Гарвенир".to_string())];
+        assert_eq!(
+            fix_latin_name_leaks("Мы вернулись на Garveneer.", &pairs),
+            "Мы вернулись на Гарвенир."
+        );
+        let oblique = "Мы вернулись на Garveneer’а.";
+        assert_eq!(fix_latin_name_leaks(oblique, &pairs), oblique);
+        assert_eq!(
+            fix_latin_name_leaks("Мы вернулись на Garveneerа.", &pairs),
+            "Мы вернулись на Garveneerа."
+        );
+        let flagged = check_latin_name_leaks(oblique, &pairs);
+        assert!(
+            flagged.iter().any(|f| f.code == "GLOSSARY-FORBIDDEN"),
+            "{flagged:?}"
+        );
+        // Short Latin keys (< 6) are never touched.
+        let short = vec![("Pod".to_string(), "Капсула".to_string())];
+        assert_eq!(fix_latin_name_leaks("Pod here.", &short), "Pod here.");
     }
 }

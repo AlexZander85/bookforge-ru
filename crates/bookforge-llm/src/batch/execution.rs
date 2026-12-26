@@ -1,4 +1,5 @@
 use super::*;
+use crate::heading_tm;
 use crate::provider::TokenUsage;
 use bookforge_core::finding::QaFindingKind;
 
@@ -671,6 +672,7 @@ where
         std::collections::HashSet::new();
     let mut runtime_sizer: Option<(u64, bool, BatchSizer)> = None;
     let mut repartitioned_revision: Option<u64> = None;
+    let heading_tm = Arc::new(std::sync::Mutex::new(heading_tm::HeadingTm::new()));
 
     // The old `for _round in 0..max_rounds` wrapper here was vestigial
     // (audit LLM-17 / dead-code rollup): the dispatch/join loop below always
@@ -765,7 +767,47 @@ where
                         );
                     }
                 }
-                let batch = normalized.remove(0);
+                let mut batch = normalized.remove(0);
+                // W2-03: duplicates of already-translated short headings are
+                // answered from the heading memory without a provider call.
+                if batch.kind == BatchKind::Translation {
+                    let mut cached = Vec::new();
+                    {
+                        let tm = heading_tm.lock().expect("heading tm lock");
+                        batch.items.retain(|item| {
+                            if !heading_tm::is_heading_item(&item.kind, &item.source_text) {
+                                return true;
+                            }
+                            let Some(target) = tm.get(&item.source_text) else {
+                                return true;
+                            };
+                            cached.push(BatchItemTranslation {
+                                item_id: item.item_id.clone(),
+                                segment_id: item.segment_id.clone(),
+                                text: target.to_string(),
+                                warning: None,
+                                input_tokens: None,
+                                input_cached_tokens: None,
+                                output_tokens: None,
+                                tokens_estimated: false,
+                            });
+                            false
+                        });
+                    }
+                    if !cached.is_empty() {
+                        all_results.push(BatchTranslationResult {
+                            batch_id: format!("heading_tm:{}", batch.id),
+                            translations: cached,
+                            failures: Vec::new(),
+                            input_tokens: None,
+                            input_cached_tokens: None,
+                            output_tokens: None,
+                        });
+                        if batch.items.is_empty() {
+                            continue;
+                        }
+                    }
+                }
                 let output_override =
                     take_batch_output_override(&mut escalated_output_tokens_by_item, &batch);
                 // Latency-aware request shaping (#3a): before dispatching,
@@ -1168,6 +1210,25 @@ where
 
             match result {
                 Ok(batch_result) => {
+                    {
+                        let mut tm = heading_tm.lock().expect("heading tm lock");
+                        for item in &batch.items {
+                            if !heading_tm::is_heading_item(&item.kind, &item.source_text) {
+                                continue;
+                            }
+                            let priority = segments_by_id
+                                .get(item.segment_id.0.as_str())
+                                .map(|segment| heading_tm::segment_section_priority(segment))
+                                .unwrap_or(1);
+                            if let Some(translation) = batch_result
+                                .translations
+                                .iter()
+                                .find(|candidate| candidate.item_id == item.item_id)
+                            {
+                                tm.record(&item.source_text, &translation.text, priority);
+                            }
+                        }
+                    }
                     for item in &batch.items {
                         compact_retry_attempts_by_item.remove(&item.item_id);
                     }
@@ -1236,6 +1297,14 @@ where
                                 );
                                 if missing.is_empty() && extra.is_empty() && duplicate.is_empty() {
                                     completed.blocks = blocks;
+                                    {
+                                        let mut tm = heading_tm.lock().expect("heading tm lock");
+                                        tm.apply_to_translation(
+                                            segment,
+                                            &mut completed,
+                                            heading_tm::segment_section_priority(segment),
+                                        );
+                                    }
                                     if let Some(usage) = usage_by_segment.get(&key) {
                                         usage.apply(&mut completed);
                                     }
@@ -2633,6 +2702,19 @@ where
         translations.push(translation);
     }
 
+    // W2-03: one canonical RU rendering for every duplicate heading across
+    // spine chapters, contents.xhtml and toc.xhtml.
+    let heading_rewrites = heading_tm::reconcile_heading_translations(segments, &mut translations);
+    if heading_rewrites > 0 {
+        progress.emit(bookforge_core::ProgressEvent::Warning {
+            kind: "heading_tm_reconciled".to_string(),
+            message: format!(
+                "heading memory normalized {heading_rewrites} duplicate heading block(s)"
+            ),
+            timestamp_ms: bookforge_core::progress::now_ms(),
+        });
+    }
+
     progress.emit(bookforge_core::ProgressEvent::Warning {
         kind: "batch_finalized_segments".to_string(),
         message: format!(
@@ -2737,12 +2819,18 @@ async fn translate_one_batch_with_evidence(
     } = request;
     let context_block = crate::scheduler::render_context_pairs(&context_pairs);
     let template = batch_prompt_template(&batch, config, &library);
-    let rendered = match render_batch_prompt(
+    let section_title = batch
+        .items
+        .iter()
+        .find_map(|item| section_titles.get(&item.segment_id.0))
+        .map(String::as_str);
+    let rendered = match render_batch_prompt_for_section(
         &batch,
         config,
         &library,
         &context_block,
         compact_retry_attempt,
+        section_title,
     ) {
         Ok(rendered) => rendered,
         Err(error) => {

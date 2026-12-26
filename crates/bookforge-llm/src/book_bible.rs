@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use bookforge_core::{
     entity::EntityGender,
-    glossary::{GlossaryCategory, GlossaryScopeKind, extract_glossary_candidates},
+    glossary::{
+        GlossaryCandidate, GlossaryCategory, GlossaryScopeKind, extract_glossary_candidates,
+    },
     ir::{Block, BlockKind, Book},
     language::is_russian_language,
     segment::estimate_tokens,
@@ -84,6 +86,17 @@ fn default_glossary_category() -> GlossaryCategory {
     GlossaryCategory::Other
 }
 
+pub use bookforge_core::style::WordplayAllusion;
+
+/// Allowed stylistic register presets (`allowed_register_tone`, STYLE-05).
+pub const ALLOWED_REGISTER_TONES: &[&str] = &[
+    "colloquial_ironic",
+    "austere_alien",
+    "essayistic",
+    "formal_corporate",
+    "high_literary",
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookBibleStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +127,25 @@ pub struct BookBibleStyle {
     pub tu_vy_pairs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banned_calques: Vec<String>,
+    /// STYLE-05: author-specific attack rhythm (arbitrary prose, per book).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rhythm_target: Option<String>,
+    /// STYLE-05: colloquialisms/register words banned for this book's narrator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_register_words: Vec<String>,
+    /// STYLE-05: one of `colloquial_ironic | austere_alien | essayistic |
+    /// formal_corporate | high_literary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_register_tone: Option<String>,
+    /// STYLE-05: protect intentional echoes/refrains from the echo guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_echo_guard: Option<bool>,
+    /// Intentional refrains/echoes exempt from the anti-echo guard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub echo_exceptions: Vec<String>,
+    /// STYLE-05: key wordplay/allusions with a single approved RU adaptation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wordplay_and_allusions: Vec<WordplayAllusion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_recap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +180,12 @@ impl BookBibleStyle {
             && self.genre.is_none()
             && self.tu_vy_pairs.is_empty()
             && self.banned_calques.is_empty()
+            && self.rhythm_target.is_none()
+            && self.forbidden_register_words.is_empty()
+            && self.allowed_register_tone.is_none()
+            && self.strict_echo_guard.is_none()
+            && self.echo_exceptions.is_empty()
+            && self.wordplay_and_allusions.is_empty()
             && self.chapter_recap.is_none()
             && self.yo_policy.is_none()
             && self.narrator_gender.is_none()
@@ -186,13 +224,19 @@ impl BookBibleStyle {
                     self.gender_of_unspecified_narrator.clone(),
                 ),
             },
-            free_text_instructions: clean_opt(self.free_text_instructions.clone()),
+            free_text_instructions: compose_bible_free_text(self),
             do_not: DoNotFields {
                 translate_terms: clean_vec(&self.do_not_translate),
                 preserve_punctuation: clean_vec(&self.preserve_punctuation),
             },
             tu_vy_pairs: clean_vec(&self.tu_vy_pairs),
             banned_calques: clean_vec(&self.banned_calques),
+            rhythm_target: clean_opt(self.rhythm_target.clone()),
+            forbidden_register_words: clean_vec(&self.forbidden_register_words),
+            allowed_register_tone: clean_opt(self.allowed_register_tone.clone()),
+            strict_echo_guard: self.strict_echo_guard,
+            echo_exceptions: clean_vec(&self.echo_exceptions),
+            wordplay_and_allusions: normalize_wordplay(self.wordplay_and_allusions.clone()),
             chapter_recap: clean_opt(self.chapter_recap.clone()),
             genre: self.genre,
             yo_policy: clean_opt(self.yo_policy.clone()).map(|p| p.to_lowercase()),
@@ -207,6 +251,99 @@ impl BookBibleStyle {
             tu_vy_matrix: self.tu_vy_matrix.clone(),
             indeclinable_female_names: clean_vec(&self.indeclinable_female_names),
         }
+    }
+}
+
+/// STYLE-05: render the universal `VOICE` line + author-specific guard rails
+/// from the Book Bible data only (no hardcoded book names in Rust).
+/// `rhythm_target`, `forbidden_register_words`, `allowed_register_tone`,
+/// `strict_echo_guard`, `echo_exceptions`, `wordplay_and_allusions` are all
+/// author-supplied per-book values.
+pub fn render_voice_card(style: &BookBibleStyle) -> Option<String> {
+    let tone = style
+        .allowed_register_tone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let register = style
+        .narrator_register
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut parts = Vec::new();
+    if let Some(tone) = tone {
+        parts.push(format!("ТОН: {tone}"));
+    }
+    if let Some(register) = register {
+        parts.push(format!("РЕГИСТР: {register}"));
+    }
+    if let Some(rhythm) = style
+        .rhythm_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("РИТМ: {rhythm}"));
+    }
+    let forbidden: Vec<String> = style
+        .forbidden_register_words
+        .iter()
+        .chain(style.banned_calques.iter())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !forbidden.is_empty() {
+        parts.push(format!("ЗАПРЕЩЕНО: {}", forbidden.join(", ")));
+    }
+    if style.strict_echo_guard == Some(true) {
+        let mut echo = "ПОВТОРЫ: держи strict echo guard (без однокоренных стыков)".to_string();
+        if !style.echo_exceptions.is_empty() {
+            echo.push_str("; намеренные рефрены сохраняй: ");
+            echo.push_str(&style.echo_exceptions.join(", "));
+        }
+        parts.push(echo);
+    }
+    if !style.wordplay_and_allusions.is_empty() {
+        let cards: Vec<String> = style
+            .wordplay_and_allusions
+            .iter()
+            .filter(|w| !w.source.trim().is_empty())
+            .map(|w| {
+                let source = w.source.trim();
+                let kind = w
+                    .kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|k| format!(" ({k})"))
+                    .unwrap_or_default();
+                let guidance = w
+                    .ru_guidance
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|g| format!(" → {g}"))
+                    .unwrap_or_default();
+                format!("[{source}{kind}]{guidance}")
+            })
+            .collect();
+        if !cards.is_empty() {
+            parts.push(format!("КАЛАМБУРЫ И АЛЛЮЗИИ: {}", cards.join("; ")));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("[АВТОРСКИЙ ГОЛОС] VOICE: {}", parts.join("; ")))
+}
+
+fn compose_bible_free_text(style: &BookBibleStyle) -> Option<String> {
+    let base = clean_opt(style.free_text_instructions.clone());
+    let voice = render_voice_card(style);
+    match (base, voice) {
+        (Some(base), Some(voice)) => Some(format!("{base}\n{voice}")),
+        (None, Some(voice)) => Some(voice),
+        (base, None) => base,
     }
 }
 
@@ -302,6 +439,18 @@ struct RawBibleStyle {
     tu_vy_pairs: Vec<String>,
     #[serde(default)]
     banned_calques: Vec<String>,
+    #[serde(default)]
+    rhythm_target: Option<String>,
+    #[serde(default)]
+    forbidden_register_words: Vec<String>,
+    #[serde(default)]
+    allowed_register_tone: Option<String>,
+    #[serde(default)]
+    strict_echo_guard: Option<bool>,
+    #[serde(default)]
+    echo_exceptions: Vec<String>,
+    #[serde(default)]
+    wordplay_and_allusions: Vec<WordplayAllusion>,
     #[serde(default)]
     chapter_recap: Option<String>,
     #[serde(default)]
@@ -510,9 +659,13 @@ pub fn build_book_bible_digest(
     }
     out.push('\n');
 
-    // Deterministic glossary/entity candidate mining.
-    let candidates =
-        extract_glossary_candidates(&translatable_blocks, source_language, 2, Some(80));
+    // Deterministic glossary/entity candidate mining (W2-07): 140 raw
+    // candidates, then prioritized so names/surnames from ALL chapters and
+    // capitalized faction/department terms (>= 3 occurrences) survive the
+    // digest budget and yield 25-45 real terms for a novel.
+    let raw_candidates =
+        extract_glossary_candidates(&translatable_blocks, source_language, 2, Some(140));
+    let candidates = prioritize_glossary_candidates(raw_candidates, &translatable_blocks, 140);
     let detected_candidates = candidates.len();
     if !candidates.is_empty() {
         out.push_str("=== Deterministically Mined Recurring Names & Terms ===\n");
@@ -525,6 +678,18 @@ pub fn build_book_bible_digest(
             ));
         }
         out.push('\n');
+    }
+
+    // STYLE-07: deterministic pre-flight idiom/allusion/neologism radar using
+    // the shared `bookforge_ru_qa::idiom_allusion_radar` scanner (no duplicated
+    // implementation in this crate).
+    if let Some(report) = crate::idiom_radar::scan_radar_from_blocks(&translatable_blocks) {
+        let radar = report.format_for_bible(2_400);
+        if !radar.trim().is_empty() {
+            out.push_str("=== Pre-flight Idiom, Allusion & Neologism Radar ===\n");
+            out.push_str(&radar);
+            out.push_str("\n\n");
+        }
     }
 
     // Select 4-6 stratified substantive sections spanning the book.
@@ -591,6 +756,124 @@ pub fn build_book_bible_digest(
     }
 
     (out, detected_candidates, sampled_chapters)
+}
+
+/// W2-07: rank mined candidates for the Book Bible digest. Proper names,
+/// multi-word capitalized terms (factions/departments/ships) and terms with
+/// `>= 3` occurrences get priority; single common capitalized words sink.
+fn prioritize_glossary_candidates(
+    candidates: Vec<GlossaryCandidate>,
+    blocks: &[Block],
+    limit: usize,
+) -> Vec<GlossaryCandidate> {
+    let mut by_key: HashMap<String, GlossaryCandidate> = candidates
+        .into_iter()
+        .map(|c| (c.source_text.to_lowercase(), c))
+        .collect();
+
+    // Supplement with capitalized multi-word / single terms from ALL chapters
+    // that occur >= 3 times, so late-chapter factions/departments are not
+    // lost when the raw extractor truncates by raw frequency.
+    let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+    for block in blocks {
+        let text = block_plain_text(block);
+        let words: Vec<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '’' || c == '\''))
+            .filter(|w| w.chars().any(|c| c.is_alphabetic()))
+            .collect();
+        let mut idx = 0usize;
+        while idx < words.len() {
+            if !starts_capitalized(words[idx]) {
+                idx += 1;
+                continue;
+            }
+            let mut end = idx + 1;
+            while end < words.len() && starts_capitalized(words[end]) {
+                end += 1;
+            }
+            for phrase_len in 1..=end - idx {
+                let phrase = words[idx..idx + phrase_len].join(" ");
+                if phrase.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+                    continue;
+                }
+                if phrase_len == 1 && is_bible_stop_word(words[idx]) {
+                    continue;
+                }
+                let key = phrase.to_lowercase();
+                let entry = counts.entry(key).or_insert((0, phrase.clone()));
+                entry.0 += 1;
+            }
+            idx += 1;
+        }
+    }
+    for (key, (count, form)) in counts {
+        if count < 3 || by_key.contains_key(&key) {
+            continue;
+        }
+        let category = if form.contains(' ') {
+            GlossaryCategory::Phrase
+        } else {
+            GlossaryCategory::Other
+        };
+        by_key.insert(
+            key,
+            GlossaryCandidate {
+                source_text: form,
+                category,
+                source_count: count,
+            },
+        );
+    }
+
+    let mut ranked: Vec<GlossaryCandidate> = by_key.into_values().collect();
+    ranked.sort_by(|left, right| {
+        candidate_priority(right)
+            .cmp(&candidate_priority(left))
+            .then_with(|| right.source_count.cmp(&left.source_count))
+            .then_with(|| left.source_text.cmp(&right.source_text))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+fn candidate_priority(candidate: &GlossaryCandidate) -> usize {
+    let mut score = candidate.source_count.min(40);
+    if matches!(
+        candidate.category,
+        GlossaryCategory::Person | GlossaryCategory::Place | GlossaryCategory::Invented
+    ) {
+        score += 60;
+    }
+    if candidate.source_text.contains(' ') {
+        score += 40;
+    }
+    if candidate.source_count >= 3 {
+        score += 25;
+    }
+    score
+}
+
+fn starts_capitalized(word: &str) -> bool {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) if first.is_uppercase() => true,
+        Some(first) if !first.is_alphabetic() => {
+            chars.next().is_some_and(|second| second.is_uppercase())
+        }
+        _ => false,
+    }
+}
+
+fn is_bible_stop_word(word: &str) -> bool {
+    const STOP: &[&str] = &[
+        "the", "a", "an", "and", "but", "or", "so", "yet", "for", "nor", "of", "in", "on", "at",
+        "to", "from", "by", "with", "as", "is", "was", "were", "are", "be", "been", "he", "she",
+        "it", "they", "we", "you", "i", "his", "her", "its", "their", "our", "this", "that",
+        "these", "those", "then", "there", "here", "when", "where", "why", "how", "who", "what",
+        "which", "if", "not", "no", "yes", "all", "any", "some", "one", "two", "three", "first",
+        "second", "last", "next", "just", "only", "also",
+    ];
+    STOP.contains(&word.to_lowercase().as_str())
 }
 
 fn block_plain_text(block: &Block) -> String {
@@ -696,6 +979,12 @@ fn normalize_proposal(
         genre: raw.style.genre.as_deref().and_then(BookGenre::parse),
         tu_vy_pairs: clean_vec(&raw.style.tu_vy_pairs),
         banned_calques: clean_vec(&raw.style.banned_calques),
+        rhythm_target: clean_opt(raw.style.rhythm_target),
+        forbidden_register_words: clean_vec(&raw.style.forbidden_register_words),
+        allowed_register_tone: normalize_register_tone(raw.style.allowed_register_tone),
+        strict_echo_guard: raw.style.strict_echo_guard,
+        echo_exceptions: clean_vec(&raw.style.echo_exceptions),
+        wordplay_and_allusions: normalize_wordplay(raw.style.wordplay_and_allusions),
         chapter_recap: clean_opt(raw.style.chapter_recap),
         yo_policy: clean_opt(raw.style.yo_policy),
         narrator_gender,
@@ -727,6 +1016,31 @@ fn normalize_proposal(
         glossary_terms,
         style,
     }
+}
+
+fn normalize_register_tone(raw: Option<String>) -> Option<String> {
+    let value = clean_opt(raw)?.to_ascii_lowercase();
+    ALLOWED_REGISTER_TONES
+        .contains(&value.as_str())
+        .then_some(value)
+}
+
+fn normalize_wordplay(items: Vec<WordplayAllusion>) -> Vec<WordplayAllusion> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let source = item.source.trim().to_string();
+            if source.is_empty() || !seen.insert(source.to_lowercase()) {
+                return None;
+            }
+            Some(WordplayAllusion {
+                source,
+                kind: clean_opt(item.kind),
+                ru_guidance: clean_opt(item.ru_guidance),
+            })
+        })
+        .collect()
 }
 
 fn parse_gender(raw: &str) -> Option<EntityGender> {
@@ -1131,5 +1445,120 @@ mod tests {
         s.narrator_gender = Some("none".to_string());
         let sheet_none = s.to_style_sheet(GlossaryScopeKind::Book, Some("b".into()), "Russian");
         assert!(sheet_none.narrator_gender.is_none());
+    }
+
+    #[test]
+    fn style_05_voice_fields_parse_and_render_voice_card() {
+        assert_eq!(
+            normalize_register_tone(Some("Austere_Alien".to_string())).as_deref(),
+            Some("austere_alien")
+        );
+        assert_eq!(normalize_register_tone(Some("random".to_string())), None);
+
+        let style = BookBibleStyle {
+            narrator_register: Some("отстранённый, холодный".to_string()),
+            banned_calques: vec!["делать разницу".to_string()],
+            rhythm_target: Some("короткие рубленые фразы".to_string()),
+            forbidden_register_words: vec!["короче".to_string(), "как бы".to_string()],
+            allowed_register_tone: Some("austere_alien".to_string()),
+            strict_echo_guard: Some(true),
+            echo_exceptions: vec!["Пелена".to_string()],
+            wordplay_and_allusions: vec![WordplayAllusion {
+                source: "cut corners".to_string(),
+                kind: Some("idiom".to_string()),
+                ru_guidance: Some("срезать углы".to_string()),
+            }],
+            ..Default::default()
+        };
+        let card = render_voice_card(&style).expect("voice card");
+        assert!(card.contains("ТОН: austere_alien"));
+        assert!(card.contains("РИТМ: короткие рубленые фразы"));
+        assert!(card.contains("ЗАПРЕЩЕНО: короче, как бы, делать разницу"));
+        assert!(card.contains("намеренные рефрены сохраняй: Пелена"));
+        assert!(card.contains("[cut corners (idiom)] → срезать углы"));
+
+        let sheet = style.to_style_sheet(GlossaryScopeKind::Book, Some("b".into()), "Russian");
+        let free = sheet.free_text_instructions.unwrap_or_default();
+        assert!(free.contains("VOICE:"));
+        assert!(free.contains("cut corners"));
+    }
+
+    #[test]
+    fn w2_07_prioritizes_faction_terms_from_late_chapters() {
+        let mut book = make_test_book();
+        book.sections.clear();
+        book.blocks.clear();
+        let mut filler_index = 0usize;
+        for chapter in 0..20 {
+            let sec_id = SectionId(format!("ch_fill_{chapter}"));
+            let mut block_ids = Vec::new();
+            for _ in 0..6 {
+                let name = format!("Filler{filler_index:03}x");
+                filler_index += 1;
+                let text = format!(
+                    "{name} reported. {name} waited. {name} moved. {name} spoke. {name} left."
+                );
+                let block_id = BlockId(format!("b_fill_{}", block_ids.len()));
+                block_ids.push(block_id.clone());
+                book.blocks.push(Block {
+                    id: block_id,
+                    section_id: sec_id.clone(),
+                    kind: BlockKind::Paragraph,
+                    dom_path: DomPath(vec![chapter, block_ids.len()]),
+                    text_runs: vec![TextRun {
+                        id: "r0".to_string(),
+                        text: text.clone(),
+                    }],
+                    inline_marks: Vec::new(),
+                    protected_spans: Vec::new(),
+                    token_estimate: estimate_tokens(&text),
+                });
+            }
+            book.sections.push(Section {
+                id: sec_id,
+                href: format!("ch_fill_{chapter}.xhtml"),
+                spine_index: chapter,
+                title: Some(format!("Chapter {chapter}")),
+                heading_level: Some(1),
+                block_ids,
+                prev: None,
+                next: None,
+            });
+        }
+        // Late chapter introduces the faction name only three times.
+        let late_section = SectionId("ch_late_faction".to_string());
+        let late_block_id = BlockId("b_late_faction".to_string());
+        let late_text =
+            "Resource Oversight watches. Resource Oversight signs. Resource Oversight remembers.";
+        book.blocks.push(Block {
+            id: late_block_id.clone(),
+            section_id: late_section.clone(),
+            kind: BlockKind::Paragraph,
+            dom_path: DomPath(vec![99, 0]),
+            text_runs: vec![TextRun {
+                id: "r0".to_string(),
+                text: late_text.to_string(),
+            }],
+            inline_marks: Vec::new(),
+            protected_spans: Vec::new(),
+            token_estimate: estimate_tokens(late_text),
+        });
+        book.sections.push(Section {
+            id: late_section,
+            href: "ch_late.xhtml".to_string(),
+            spine_index: 20,
+            title: Some("Late Chapter".to_string()),
+            heading_level: Some(1),
+            block_ids: vec![late_block_id],
+            prev: None,
+            next: None,
+        });
+
+        let (digest, detected, _) = build_book_bible_digest(&book, "English", 60_000);
+        assert!(detected >= 1);
+        assert!(
+            digest.contains("Resource Oversight"),
+            "late-chapter faction term must survive prioritization:\n{digest}"
+        );
     }
 }

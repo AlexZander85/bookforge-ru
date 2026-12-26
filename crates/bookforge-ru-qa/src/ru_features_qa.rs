@@ -4,6 +4,7 @@
 //! reviewer, never a hard gate, decides what to patch.
 
 use crate::{MorphEngine, MqmDimension, RuQaFinding, Severity};
+use bookforge_core::style::TuVyRule;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -78,6 +79,16 @@ pub struct RuFeatureOptions<'a> {
     pub tu_vy_pairs: &'a [String],
     /// Book Bible `do_not_translate` tokens (proper names/indeclinables).
     pub do_not_translate: &'a [String],
+    /// Enable austere/alien POV register-clash guard (`REGISTER-CLASH`).
+    pub austere_register: bool,
+    /// Active Book Bible register tone preset (`STYLE-04`).
+    pub allowed_register_tone: Option<&'a str>,
+    /// Book-level narrator register description (`W2-05`).
+    pub narrator_register: Option<&'a str>,
+    /// Strict anti-echo guard (`STYLE-03`).
+    pub strict_echo_guard: bool,
+    /// Intentional refrains exempt from the echo guard.
+    pub allowed_refrains: &'a [String],
 }
 
 #[derive(Debug, Clone)]
@@ -341,16 +352,7 @@ pub fn check_nonbinary_first_person_slips(target: &str, morph: &MorphEngine) -> 
     findings
 }
 
-/// N8-01: `RU-TUVY-DRIFT` — singular `ты` and plural `вы` address inside one
-/// dialogue replica, ignoring group address and scene-level transitions.
-pub fn check_tu_vy_drift(
-    target: &str,
-    morph: &MorphEngine,
-    tu_vy_pairs: &[String],
-) -> Vec<RuQaFinding> {
-    if target.trim().is_empty() || tu_vy_pairs_allow_switch(tu_vy_pairs) {
-        return Vec::new();
-    }
+fn replica_tu_vy_drift(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> {
     let mut findings = Vec::new();
     for replica in extract_replica_spans(target) {
         let mut sing_cue: Option<String> = None;
@@ -384,6 +386,111 @@ pub fn check_tu_vy_drift(
         }
     }
     findings
+}
+
+fn narrative_tu_vy_drift(target: &str, morph: &MorphEngine) -> Vec<RuQaFinding> {
+    let narrative = strip_direct_speech(target);
+    if narrative.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut sing_cue: Option<String> = None;
+    let mut plur_cue: Option<String> = None;
+    let mut group_address = false;
+    for word in WORD_RE.find_iter(&narrative) {
+        let (sing, plur, group) = token_marks_second_person(morph, word.as_str());
+        group_address |= group;
+        if sing && sing_cue.is_none() {
+            sing_cue = Some(word.as_str().to_string());
+        }
+        if plur && plur_cue.is_none() {
+            plur_cue = Some(word.as_str().to_string());
+        }
+    }
+    if group_address {
+        return Vec::new();
+    }
+    match (sing_cue, plur_cue) {
+        (Some(sing), Some(plur)) => vec![finding(
+            "RU-TUVY-DRIFT",
+            Severity::Warning,
+            format!(
+                "Narrator↔reader address drifts outside direct speech: singular '{sing}' vs plural '{plur}'"
+            ),
+            narrative.trim().chars().take(120).collect(),
+        )],
+        _ => Vec::new(),
+    }
+}
+
+/// N8-01: `RU-TUVY-DRIFT` — singular `ты` and plural `вы` address inside one
+/// dialogue replica, ignoring group address and scene-level transitions.
+pub fn check_tu_vy_drift(
+    target: &str,
+    morph: &MorphEngine,
+    tu_vy_pairs: &[String],
+) -> Vec<RuQaFinding> {
+    if target.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut findings = if tu_vy_pairs_allow_switch(tu_vy_pairs) {
+        Vec::new()
+    } else {
+        replica_tu_vy_drift(target, morph)
+    };
+    findings.extend(narrative_tu_vy_drift(target, morph));
+    findings
+}
+
+/// Structured `tu_vy_matrix` check (`W2-05`): an `allow_switch = true` pair
+/// for one speaker pair must not globally silence drift elsewhere in the book.
+pub fn check_tu_vy_matrix_drift(
+    target: &str,
+    morph: &MorphEngine,
+    matrix: &[TuVyRule],
+) -> Vec<RuQaFinding> {
+    if target.trim().is_empty() {
+        return Vec::new();
+    }
+    let strict_rules: Vec<&TuVyRule> = matrix.iter().filter(|rule| !rule.allow_switch).collect();
+    let mut findings = replica_tu_vy_drift(target, morph);
+    findings.extend(narrative_tu_vy_drift(target, morph));
+    if let (Some(rule), Some(first)) = (strict_rules.first(), findings.first_mut()) {
+        first.message = format!(
+            "{} (active register {} → {}: {})",
+            first.message, rule.from, rule.to, rule.register
+        );
+    }
+    findings
+}
+
+/// `REGISTER-COLLOQUIAL` (`W2-05`): flag colloquialisms in a detached/alien
+/// narrator register (e.g. `DARKNESS`). Shares the lexicon with
+/// `style_drift::check_register_tone_clash` (`STYLE-04`).
+pub fn check_register_colloquial(
+    target: &str,
+    narrator_register: Option<&str>,
+) -> Vec<RuQaFinding> {
+    if target.trim().is_empty() {
+        return Vec::new();
+    }
+    let Some(register) = narrator_register else {
+        return Vec::new();
+    };
+    crate::style_drift::check_register_tone_clash(target, None, Some(register))
+        .into_iter()
+        .filter(|f| f.code == "REGISTER-COLLOQUIAL")
+        .map(|f| {
+            finding(
+                "REGISTER-COLLOQUIAL",
+                Severity::Warning,
+                format!(
+                    "Colloquialism '{}' clashes with detached narrator register '{register}'",
+                    f.snippet
+                ),
+                f.snippet,
+            )
+        })
+        .collect()
 }
 
 fn en_top_tense(morph: &MorphEngine, token: &str) -> Option<&'static str> {
@@ -910,5 +1017,30 @@ mod tests {
         let short = m.check_glossary_compliance("Alien ships.", "Чужие корабли.", &gl);
         assert_eq!(short.expected, 1);
         assert_eq!(short.matched, 1);
+    }
+
+    #[test]
+    fn w2_05_matrix_drift_and_colloquial_register() {
+        let m = morph();
+        let allow_pair = vec![TuVyRule {
+            from: "A".to_string(),
+            to: "B".to_string(),
+            register: "ты".to_string(),
+            allow_switch: true,
+        }];
+        let drift = check_tu_vy_matrix_drift(
+            "— Если бы вы попробовали, прежде чем это убьёт тебя.",
+            &m,
+            &allow_pair,
+        );
+        assert_advisory(&drift, "RU-TUVY-DRIFT");
+
+        let narrative = check_tu_vy_matrix_drift("А ты знаешь? Вы понимаете.", &m, &[]);
+        assert_advisory(&narrative, "RU-TUVY-DRIFT");
+
+        let alien =
+            check_register_colloquial("Там кот наплакал.", Some("отстранённый, биологичный голос"));
+        assert_advisory(&alien, "REGISTER-COLLOQUIAL");
+        assert!(check_register_colloquial("Там кот наплакал.", Some("живой, лёгкий")).is_empty());
     }
 }

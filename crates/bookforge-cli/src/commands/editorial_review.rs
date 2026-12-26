@@ -355,6 +355,7 @@ pub(crate) async fn execute_editorial_review(
         entries_by_segment: selection.entries_by_segment,
         prompt_extra: snapshot.prompt_extra.clone(),
         guidance_by_segment: HashMap::new(),
+        radar_hints_by_segment: HashMap::new(),
     };
     let style_run_config =
         (!snapshot.style_rendered_block.trim().is_empty()).then(|| StyleRunConfig {
@@ -363,6 +364,7 @@ pub(crate) async fn execute_editorial_review(
             genre: bookforge_llm::ru_prompts::genre_from_style_block(
                 &snapshot.style_rendered_block,
             ),
+            sheet: None,
         });
     let entities_run_config =
         (!snapshot.entities_rendered_block.trim().is_empty()).then(|| EntityRunConfig {

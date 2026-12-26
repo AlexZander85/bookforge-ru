@@ -105,6 +105,18 @@ struct StyleToml {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     banned_calques: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    rhythm_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    forbidden_register_words: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowed_register_tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strict_echo_guard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    echo_exceptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    wordplay_and_allusions: Vec<bookforge_core::style::WordplayAllusion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     chapter_recap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     genre: Option<BookGenre>,
@@ -182,6 +194,12 @@ pub(crate) fn parse_style_toml(raw: &str) -> Result<StyleSheet> {
         do_not: parsed.do_not,
         tu_vy_pairs: parsed.tu_vy_pairs,
         banned_calques: parsed.banned_calques,
+        rhythm_target: parsed.rhythm_target,
+        forbidden_register_words: parsed.forbidden_register_words,
+        allowed_register_tone: parsed.allowed_register_tone,
+        strict_echo_guard: parsed.strict_echo_guard,
+        echo_exceptions: parsed.echo_exceptions,
+        wordplay_and_allusions: parsed.wordplay_and_allusions,
         chapter_recap: parsed.chapter_recap,
         genre: parsed.genre,
         yo_policy: parsed.yo_policy,

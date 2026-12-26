@@ -141,7 +141,14 @@ static RULES: LazyLock<Vec<PairedRule>> = LazyLock::new(|| {
             "PLEO-01",
             "style",
             "hint",
-            r"(?i)\bпериод времени\b|\bглавн\w+ приоритет\w*|\bсам\w+ оптимальн\w+|\bнаиболее оптимальн\w+|\bдруг\w+ альтернатив\w+|\bответн\w+ реакци\w+|\bкратк\w+ резюме\b|\bпредварительн\w+ планировани\w+|\bсовместн\w+ сотрудничеств\w+"
+            r"(?i)\bпериод времени\b|\bглавн\w+ приоритет\w*|\bсам\w+ оптимальн\w+|\bнаиболее оптимальн\w+|\bдруг\w+ альтернатив\w+|\bответн\w+ реакци\w+|\bкратк\w+ резюме\b|\bпредварительн\w+ планировани\w+|\bсовместн\w+ сотрудничеств\w+|\bсведени\w+\s+к\s+сведени\w+"
+        ),
+        // Calqued abstractions (`STYLE-01`)
+        rule!(
+            "CALQUE-ABSTRACT",
+            "calque",
+            "hint",
+            r"(?iu)\bизбегани\w+|\bприняти\w+\s+решени\w+|\bдостиг(?:ш\w+|нуть)\s+эт\w+\s+точк\w+|\bневозможност\w+\s+сделать|\bпозвол(?:яли|яло|ило)\s+(?:им|ему|ей|нам)\s+\w+ски\s+"
         ),
         // Double "который" chain (Crabbb CALQ-16)
         rule!(
@@ -160,17 +167,76 @@ static RULES: LazyLock<Vec<PairedRule>> = LazyLock::new(|| {
     ]
 });
 
+#[derive(Debug, Clone, Default)]
+pub struct StyleBookOptions<'a> {
+    pub austere_register: bool,
+    pub allowed_register_tone: Option<&'a str>,
+    pub narrator_register: Option<&'a str>,
+    pub strict_echo_guard: bool,
+    pub allowed_refrains: &'a [String],
+}
+
 pub fn check_style(src: &str, tgt: &str) -> Vec<StyleFinding> {
-    check_style_inner(src, tgt, None)
+    check_style_inner(src, tgt, None, false, None, None, false, &[])
 }
 
 /// Morphology-aware style check: `CALQUE-LONG-NOUN-CHAIN` requires 4+
-/// consecutive `NOUN + Gen` tokens via `rumorph` (`LIT-20`).
+/// consecutive `NOUN + Gen` tokens via `rumorph` (`LIT-20`), `COGNATE-REPEAT`
+/// uses `rumorph` lemmas, and `POSSESSIVE-BLOAT` checks possessive density.
 pub fn check_style_with_morph(src: &str, tgt: &str, morph: &MorphEngine) -> Vec<StyleFinding> {
-    check_style_inner(src, tgt, Some(morph))
+    check_style_inner(src, tgt, Some(morph), false, None, None, false, &[])
 }
 
-fn check_style_inner(src: &str, tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFinding> {
+/// Full morphology-aware style check with optional austere/alien register guard
+/// (`REGISTER-CLASH`).
+pub fn check_style_with_options(
+    src: &str,
+    tgt: &str,
+    morph: &MorphEngine,
+    austere_register: bool,
+) -> Vec<StyleFinding> {
+    check_style_inner(
+        src,
+        tgt,
+        Some(morph),
+        austere_register,
+        None,
+        None,
+        false,
+        &[],
+    )
+}
+
+/// Style check with book-level register tone and refrain guard (`STYLE-03/04`).
+pub fn check_style_with_book_options(
+    src: &str,
+    tgt: &str,
+    morph: Option<&MorphEngine>,
+    options: &StyleBookOptions<'_>,
+) -> Vec<StyleFinding> {
+    check_style_inner(
+        src,
+        tgt,
+        morph,
+        options.austere_register,
+        options.allowed_register_tone,
+        options.narrator_register,
+        options.strict_echo_guard,
+        options.allowed_refrains,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_style_inner(
+    src: &str,
+    tgt: &str,
+    morph: Option<&MorphEngine>,
+    austere_register: bool,
+    allowed_register_tone: Option<&str>,
+    narrator_register: Option<&str>,
+    strict_echo_guard: bool,
+    allowed_refrains: &[String],
+) -> Vec<StyleFinding> {
     let mut out = Vec::new();
     for r in RULES.iter() {
         for m in r.ru.find_iter(tgt) {
@@ -203,7 +269,50 @@ fn check_style_inner(src: &str, tgt: &str, morph: Option<&MorphEngine>) -> Vec<S
             });
         }
     }
-    out.extend(check_cognate_repeats(tgt));
+    out.extend(check_cognate_repeats(tgt, morph));
+    out.extend(check_pleo_root_duplicates(tgt, morph));
+    out.extend(check_possessive_bloat(src, tgt, morph));
+    if austere_register {
+        out.extend(check_register_clash(tgt));
+        out.extend(
+            check_register_tone_clash(tgt, None, Some("austere"))
+                .into_iter()
+                .filter(|f| f.code == "REGISTER-COLLOQUIAL"),
+        );
+    }
+    if allowed_register_tone.is_some() || narrator_register.is_some() {
+        out.extend(check_register_tone_clash(
+            tgt,
+            allowed_register_tone,
+            narrator_register,
+        ));
+    }
+    let colloquial_tone = allowed_register_tone.is_some_and(is_colloquial_ironic_tone)
+        || narrator_register.is_some_and(is_colloquial_ironic_tone);
+    if colloquial_tone {
+        let max_kanc_stamp = tgt.split('\n').map(kanc_stamp_count).max().unwrap_or(0);
+        if max_kanc_stamp >= 2 {
+            for f in out.iter_mut() {
+                if f.code.starts_with("KANC-") || f.code.starts_with("STAMP-") {
+                    f.severity = "major";
+                }
+            }
+        }
+    }
+    let paragraphs: Vec<&str> = tgt
+        .split('\n')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if paragraphs.len() >= 3 {
+        out.extend(check_style_echo(
+            &paragraphs,
+            morph,
+            strict_echo_guard,
+            allowed_refrains,
+        ));
+    }
+    out.extend(check_style_debt(src, tgt, morph));
     out
 }
 
@@ -243,43 +352,618 @@ fn long_noun_chains(tgt: &str, morph: &MorphEngine) -> Vec<String> {
 
 static CYR_WORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[А-Яа-яЁё]{3,}").expect("valid regex"));
+static EN_POSSESSIVE_CONTRAST_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bnot\s+(?:my|your|his|her|their|our|mine|yours|hers|theirs|ours)\b")
+        .expect("valid regex")
+});
+static REGISTER_CLASH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?iu)\b(?:кот\s+наплакал|кабы|небось|ежели|тут\s+как\s+тут|с\s+бухты-барахты|на\s+авось|как\s+пить\s+дать|за\s+милую\s+душу|ёлки-палки|по\s+ходу\s+дела|ну\s+да\s+ладно|фигн[яиюей]|чувак\w*|бабк(?:и|ах|ам)|норм|короче|ага|мол|вообще-то|ёпрст|епрст)\b",
+    )
+    .expect("valid regex")
+});
 
-fn check_cognate_repeats(tgt: &str) -> Vec<StyleFinding> {
-    let mut tokens: Vec<(String, bool)> = Vec::new();
-    for (idx, m) in CYR_WORD_RE.find_iter(tgt).enumerate() {
+const COGNATE_STOP_LEMMAS: &[&str] = &[
+    "быть",
+    "стать",
+    "мочь",
+    "хотеть",
+    "свой",
+    "этот",
+    "тот",
+    "такой",
+    "какой",
+    "один",
+    "весь",
+    "который",
+    "самый",
+    "более",
+    "менее",
+    "очень",
+    "только",
+    "еще",
+    "уже",
+    "другой",
+    "наш",
+    "ваш",
+    "мой",
+    "твой",
+    "себя",
+    "как",
+    "что",
+    "так",
+    "где",
+    "когда",
+    "или",
+    "для",
+    "при",
+    "под",
+    "над",
+    "про",
+    "без",
+    "через",
+    "после",
+    "перед",
+    "между",
+    "чтобы",
+    "потому",
+    "просто",
+    "здесь",
+    "там",
+    "туда",
+    "сюда",
+    "всегда",
+    "никогда",
+    "можно",
+    "нужно",
+    "надо",
+    "сказать",
+    "говорить",
+];
+
+fn is_content_pos(pos: &str) -> bool {
+    matches!(pos, "NOUN" | "PROPN" | "VERB" | "ADJ" | "ADV")
+}
+
+fn is_derived_tautology(a_lemma: &str, b_lemma: &str, a_pos: &str, b_pos: &str) -> bool {
+    if a_pos != "ADJ" || b_pos != "NOUN" {
+        return false;
+    }
+    let common = a_lemma
+        .chars()
+        .zip(b_lemma.chars())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if common < 3 {
+        return false;
+    }
+    let b_rest: String = b_lemma.chars().skip(common).collect();
+    matches!(
+        b_rest.as_str(),
+        "шество"
+            | "ство"
+            | "ость"
+            | "есть"
+            | "ота"
+            | "ета"
+            | "ина"
+            | "изм"
+            | "ение"
+            | "ание"
+    ) || b_rest.starts_with("шеств")
+        || b_rest.starts_with("ост")
+        || b_rest.starts_with("ств")
+}
+
+/// Detect nearby repeated lemmas (`земли на Земле`, `примет сведения к сведению`)
+/// and shared-root cognates (`перевёл перевод`, `новых новшеств`) using
+/// `rumorph` lemmas when available, skipping function words and intentional
+/// cross-sentence anaphora.
+fn check_cognate_repeats(tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFinding> {
+    struct Tok {
+        surface: String,
+        lemma: String,
+        pos: String,
+        sent_idx: usize,
+        sent_start: bool,
+    }
+    let mut tokens: Vec<Tok> = Vec::new();
+    let mut sent_idx = 0usize;
+    let mut prev_end = 0usize;
+    for m in CYR_WORD_RE.find_iter(tgt) {
+        let gap = &tgt[prev_end..m.start()];
+        if prev_end > 0
+            && gap
+                .chars()
+                .any(|c| matches!(c, '.' | '!' | '?' | '…' | '\n'))
+        {
+            sent_idx += 1;
+        }
+        prev_end = m.end();
         let before = &tgt[..m.start()];
-        let sentence_start = before
+        let sent_start = before
             .trim_end()
             .chars()
             .next_back()
             .is_none_or(|c| matches!(c, '.' | '!' | '?' | '…' | '\n'));
-        tokens.push((m.as_str().to_lowercase().replace('ё', "е"), sentence_start));
-        let _ = idx;
+        let surface = m.as_str().to_lowercase().replace('ё', "е");
+        if let Some(engine) = morph {
+            let analyses = engine.ru_dict().analyze(&surface);
+            if let Some(top) = analyses.first() {
+                let pos = engine
+                    .ru_dict()
+                    .ud_tag(top.ud)
+                    .map(|t| t.pos().to_string())
+                    .unwrap_or_default();
+                let lemma = top.lemma.to_lowercase().replace('ё', "е");
+                if (!pos.is_empty() && !is_content_pos(&pos))
+                    || COGNATE_STOP_LEMMAS.contains(&lemma.as_str())
+                {
+                    continue;
+                }
+                tokens.push(Tok {
+                    surface,
+                    lemma,
+                    pos,
+                    sent_idx,
+                    sent_start,
+                });
+            } else if !COGNATE_STOP_LEMMAS.contains(&surface.as_str()) {
+                tokens.push(Tok {
+                    surface: surface.clone(),
+                    lemma: surface,
+                    pos: String::new(),
+                    sent_idx,
+                    sent_start,
+                });
+            }
+        } else if !COGNATE_STOP_LEMMAS.contains(&surface.as_str()) {
+            tokens.push(Tok {
+                surface: surface.clone(),
+                lemma: surface,
+                pos: String::new(),
+                sent_idx,
+                sent_start,
+            });
+        }
     }
+
     let mut out = Vec::new();
+    let window = if morph.is_some() { 12 } else { 16 };
     for i in 0..tokens.len() {
-        for j in (i + 1)..tokens.len().min(i + 16) {
-            let (a, a_start) = &tokens[i];
-            let (b, b_start) = &tokens[j];
-            if a == b {
+        for j in (i + 1)..tokens.len().min(i + window) {
+            let a = &tokens[i];
+            let b = &tokens[j];
+            if a.sent_idx != b.sent_idx && (a.sent_start || b.sent_start) {
                 continue;
             }
-            let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-            if common < 4 {
-                continue;
-            }
-            // Intentional anaphora: repeated stem at sentence starts is allowed.
-            if *a_start && *b_start {
+            let same_lemma = morph.is_some() && a.lemma == b.lemma && a.lemma.chars().count() >= 4;
+            let common = a
+                .surface
+                .chars()
+                .zip(b.surface.chars())
+                .take_while(|(x, y)| x == y)
+                .count();
+            let same_stem = common >= 5
+                || (a.surface != b.surface && common >= 4 && a.lemma != b.lemma)
+                || (j == i + 1 && is_derived_tautology(&a.lemma, &b.lemma, &a.pos, &b.pos));
+            if !same_lemma && !same_stem {
                 continue;
             }
             out.push(StyleFinding {
                 code: "COGNATE-REPEAT",
                 category: "style",
                 severity: "minor",
-                snippet: format!("{a} … {b}"),
+                snippet: format!("{} … {}", a.surface, b.surface),
                 mirrored_from_source: false,
             });
             break;
+        }
+    }
+    out
+}
+
+fn stem_prefix_common(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+/// Extended `PLEO-01` (`STYLE-02`): adjacent same-root `ADJ + NOUN`
+/// (`новых новшеств`), `VERB + NOUN` (`работал работу`) and repeated noun
+/// lemmas (`сведения к сведению`) are tautologies, not honest emphasis.
+fn check_pleo_root_duplicates(tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFinding> {
+    let Some(engine) = morph else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sentence in engine.split_sentences_ru(tgt) {
+        struct Tok {
+            surface: String,
+            lemma: String,
+            pos: String,
+        }
+        let mut tokens: Vec<Tok> = Vec::new();
+        for m in CYR_WORD_RE.find_iter(&sentence) {
+            let surface = m.as_str().to_lowercase().replace('ё', "е");
+            if COGNATE_STOP_LEMMAS.contains(&surface.as_str()) {
+                continue;
+            }
+            let analyses = engine.ru_dict().analyze(&surface);
+            if let Some(top) = analyses.first() {
+                let pos = engine
+                    .ru_dict()
+                    .ud_tag(top.ud)
+                    .map(|t| t.pos().to_string())
+                    .unwrap_or_default();
+                if matches!(pos.as_str(), "NOUN" | "VERB" | "ADJ") {
+                    tokens.push(Tok {
+                        surface,
+                        lemma: top.lemma.to_lowercase().replace('ё', "е"),
+                        pos,
+                    });
+                }
+            }
+        }
+        for pair in tokens.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            let same_lemma = a.lemma == b.lemma && a.lemma.chars().count() >= 4;
+            let derived = (a.pos == "ADJ" && b.pos == "NOUN")
+                && is_derived_tautology(&a.lemma, &b.lemma, &a.pos, &b.pos);
+            let same_root = same_lemma
+                || derived
+                || ((a.pos == "VERB" && b.pos == "NOUN") || (a.pos == "NOUN" && b.pos == "VERB"))
+                    && stem_prefix_common(&a.lemma, &b.lemma) >= 4;
+            if same_root {
+                out.push(StyleFinding {
+                    code: "PLEO-01",
+                    category: "style",
+                    severity: "hint",
+                    snippet: format!("{} {}", a.surface, b.surface),
+                    mirrored_from_source: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn is_unambiguous_possessive(word: &str) -> bool {
+    let w = word.to_lowercase().replace('ё', "е");
+    w.starts_with("сво")
+        || matches!(
+            w.as_str(),
+            "мой"
+                | "моя"
+                | "мое"
+                | "мои"
+                | "моего"
+                | "моей"
+                | "моему"
+                | "моим"
+                | "моих"
+                | "моими"
+                | "мою"
+                | "твой"
+                | "твоя"
+                | "твое"
+                | "твои"
+                | "твоего"
+                | "твоей"
+                | "твоему"
+                | "твоим"
+                | "твоих"
+                | "твоими"
+                | "твою"
+                | "наш"
+                | "наша"
+                | "наше"
+                | "наши"
+                | "нашего"
+                | "нашей"
+                | "нашему"
+                | "нашим"
+                | "наших"
+                | "нашими"
+                | "нашу"
+                | "ваш"
+                | "ваша"
+                | "ваше"
+                | "ваши"
+                | "вашего"
+                | "вашей"
+                | "вашему"
+                | "вашим"
+                | "ваших"
+                | "вашими"
+                | "вашу"
+        )
+}
+
+/// Flag sentences overloaded with Russian possessive pronouns (>= 3 in one
+/// sentence when EN has no contrastive possessive like `not my`).
+fn check_possessive_bloat(src: &str, tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFinding> {
+    if EN_POSSESSIVE_CONTRAST_RE.is_match(src) {
+        return Vec::new();
+    }
+    let sentences: Vec<String> = match morph {
+        Some(engine) => engine.split_sentences_ru(tgt),
+        None => tgt
+            .split(['.', '!', '?', '…', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    };
+    let mut out = Vec::new();
+    for sent in sentences {
+        let words: Vec<&str> = CYR_WORD_RE.find_iter(&sent).map(|m| m.as_str()).collect();
+        let mut count = 0usize;
+        let mut hits: Vec<String> = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            let low = w.to_lowercase().replace('ё', "е");
+            let is_poss = if is_unambiguous_possessive(&low) {
+                true
+            } else if matches!(low.as_str(), "его" | "ее" | "их") {
+                words.get(i + 1).is_some_and(|next| match morph {
+                    Some(engine) => {
+                        engine
+                            .ru_dict()
+                            .analyze(&next.to_lowercase())
+                            .iter()
+                            .any(|p| {
+                                engine
+                                    .ru_dict()
+                                    .ud_tag(p.ud)
+                                    .is_some_and(|tag| matches!(tag.pos(), "NOUN" | "ADJ"))
+                            })
+                    }
+                    None => true,
+                })
+            } else {
+                false
+            };
+            if is_poss {
+                count += 1;
+                if hits.len() < 4 {
+                    hits.push(low);
+                }
+            }
+        }
+        if count >= 3 {
+            out.push(StyleFinding {
+                code: "POSSESSIVE-BLOAT",
+                category: "style",
+                severity: "minor",
+                snippet: format!("{count}x ({})", hits.join(", ")),
+                mirrored_from_source: false,
+            });
+        }
+    }
+    out
+}
+
+/// Detect folksy/colloquial Russian idioms and particles leaking into an
+/// austere or alien POV (`кот наплакал`, `кабы`, `небось`, etc.).
+pub fn check_register_clash(tgt: &str) -> Vec<StyleFinding> {
+    REGISTER_CLASH_RE
+        .find_iter(tgt)
+        .map(|m| StyleFinding {
+            code: "REGISTER-CLASH",
+            category: "register",
+            severity: "major",
+            snippet: m.as_str().to_string(),
+            mirrored_from_source: false,
+        })
+        .collect()
+}
+
+static CRUTCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?iu)\b(?:в\s+конце\s+концов|в\s+целом|по\s+сути|на\s+самом\s+деле)\b")
+        .expect("valid regex")
+});
+
+fn is_detached_narrator_register(register: &str) -> bool {
+    let low = register.to_lowercase();
+    ["отстран", "чужд", "биологич", "alien", "austere"]
+        .iter()
+        .any(|needle| low.contains(needle))
+}
+
+fn is_elevated_register_tone(tone: &str) -> bool {
+    let low = tone.to_ascii_lowercase().replace('-', "_");
+    low.contains("austere_alien") || low.contains("high_literary") || low.contains("formal")
+}
+
+fn is_colloquial_ironic_tone(tone: &str) -> bool {
+    let low = tone.to_ascii_lowercase().replace('-', "_");
+    low.contains("colloquial") && (low.contains("iron") || low.contains("ирон"))
+}
+
+fn kanc_stamp_count(para: &str) -> usize {
+    RULES
+        .iter()
+        .filter(|r| r.code.starts_with("KANC-") || r.code.starts_with("STAMP-"))
+        .map(|r| r.ru.find_iter(para).count())
+        .sum()
+}
+
+/// Unified `STYLE-04` register guard: elevated/alien tone flags colloquialisms
+/// (`REGISTER-COLLOQUIAL` for detached narrator registers, `REGISTER-CLASH`
+/// for `allowed_register_tone`), while `colloquial_ironic` escalates
+/// bureaucratic/slop markers to `REGISTER-CLASH` at >= 2 per paragraph.
+pub fn check_register_tone_clash(
+    tgt: &str,
+    allowed_register_tone: Option<&str>,
+    narrator_register: Option<&str>,
+) -> Vec<StyleFinding> {
+    if tgt.trim().is_empty() {
+        return Vec::new();
+    }
+    let detached_narrator = narrator_register.is_some_and(is_detached_narrator_register);
+    let elevated_tone = allowed_register_tone.is_some_and(is_elevated_register_tone);
+    let mut codes: Vec<&'static str> = Vec::new();
+    if detached_narrator {
+        codes.push("REGISTER-COLLOQUIAL");
+    }
+    if elevated_tone {
+        codes.push("REGISTER-CLASH");
+    }
+    let mut out = Vec::new();
+    if !codes.is_empty() {
+        for m in REGISTER_CLASH_RE.find_iter(tgt) {
+            for code in &codes {
+                out.push(StyleFinding {
+                    code,
+                    category: "register",
+                    severity: "major",
+                    snippet: m.as_str().to_string(),
+                    mirrored_from_source: false,
+                });
+            }
+        }
+    }
+    let colloquial_ironic = allowed_register_tone.is_some_and(is_colloquial_ironic_tone)
+        || narrator_register.is_some_and(is_colloquial_ironic_tone);
+    if colloquial_ironic {
+        for para in tgt.split('\n') {
+            let count = kanc_stamp_count(para);
+            if count >= 2 {
+                out.push(StyleFinding {
+                    code: "REGISTER-CLASH",
+                    category: "register",
+                    severity: "major",
+                    snippet: format!("KANC/STAMP x{count} in colloquial paragraph"),
+                    mirrored_from_source: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn style_echo_lemma(morph: Option<&MorphEngine>, surface: &str) -> String {
+    if let Some(engine) = morph {
+        let analyses = engine.ru_dict().analyze(surface);
+        if let Some(top) = analyses.first() {
+            let lemma = top.lemma.to_lowercase().replace('ё', "е");
+            if lemma.chars().count() >= 4 && !COGNATE_STOP_LEMMAS.contains(&lemma.as_str()) {
+                return lemma;
+            }
+        }
+    }
+    surface.to_string()
+}
+
+/// `STYLE-ECHO` (`STYLE-03`): a non-terminology word repeated across three
+/// adjacent paragraphs. Intentional refrains listed in `allowed_refrains` are
+/// exempt when `strict_echo_guard` is enabled.
+pub fn check_style_echo(
+    paragraphs: &[&str],
+    morph: Option<&MorphEngine>,
+    strict_echo_guard: bool,
+    allowed_refrains: &[String],
+) -> Vec<StyleFinding> {
+    if paragraphs.len() < 3 {
+        return Vec::new();
+    }
+    let exempt: std::collections::HashSet<String> = allowed_refrains
+        .iter()
+        .map(|w| w.trim().to_lowercase().replace('ё', "е"))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut sets: Vec<std::collections::HashSet<String>> = Vec::with_capacity(paragraphs.len());
+    for para in paragraphs {
+        let mut set = std::collections::HashSet::new();
+        for m in CYR_WORD_RE.find_iter(para) {
+            let raw = m.as_str();
+            let lower = raw.to_lowercase().replace('ё', "е");
+            if lower.chars().count() < 4 || COGNATE_STOP_LEMMAS.contains(&lower.as_str()) {
+                continue;
+            }
+            let before = &para[..m.start()];
+            let sentence_start = before
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_none_or(|c| matches!(c, '.' | '!' | '?' | '…' | '\n'));
+            if raw.chars().next().is_some_and(char::is_uppercase) && !sentence_start {
+                continue;
+            }
+            let lemma = style_echo_lemma(morph, &lower);
+            if lemma.chars().count() < 4 {
+                continue;
+            }
+            set.insert(lemma);
+        }
+        sets.push(set);
+    }
+    let mut out = Vec::new();
+    let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for i in 0..sets.len().saturating_sub(2) {
+        let mut common: Vec<&String> = sets[i]
+            .iter()
+            .filter(|w| sets[i + 1].contains(*w) && sets[i + 2].contains(*w))
+            .collect();
+        common.sort();
+        for word in common {
+            if strict_echo_guard && exempt.contains(word) {
+                continue;
+            }
+            if !reported.insert(word.clone()) {
+                continue;
+            }
+            out.push(StyleFinding {
+                code: "STYLE-ECHO",
+                category: "style",
+                severity: "minor",
+                snippet: format!("'{word}' in paragraphs {}-{}", i + 1, i + 3),
+                mirrored_from_source: false,
+            });
+        }
+    }
+    out
+}
+
+/// `STYLE-01` style-debt aggregator: per paragraph count of bureaucratic,
+/// calque, long noun-chain, and possessive-bloat markers; at
+/// `style_debt >= 3 && word_count >= 50` emit a single Warning `STYLE-DEBT`.
+pub fn check_style_debt(src: &str, tgt: &str, morph: Option<&MorphEngine>) -> Vec<StyleFinding> {
+    let mut out = Vec::new();
+    for para in tgt.split('\n').map(str::trim).filter(|p| !p.is_empty()) {
+        let word_count = para.split_whitespace().count();
+        let mut debt = 0usize;
+        for r in RULES.iter() {
+            if r.code.starts_with("KANC-") || r.code.starts_with("CALQUE-") || r.code == "CALQ-16" {
+                debt += r.ru.find_iter(para).count();
+            }
+        }
+        if let Some(engine) = morph {
+            debt += long_noun_chains(para, engine).len();
+        }
+        debt += check_possessive_bloat(src, para, morph).len();
+        let crutches = CRUTCH_RE.find_iter(para).count();
+        if crutches >= 2 {
+            out.push(StyleFinding {
+                code: "STYLE-CRUTCH",
+                category: "style",
+                severity: "hint",
+                snippet: format!(
+                    "{crutches} crutches: {}",
+                    para.chars().take(60).collect::<String>()
+                ),
+                mirrored_from_source: false,
+            });
+        }
+        if debt >= 3 && word_count >= 50 {
+            out.push(StyleFinding {
+                code: "STYLE-DEBT",
+                category: "style",
+                severity: "major",
+                snippet: format!(
+                    "debt={debt}, words={word_count}: {}",
+                    para.chars().take(60).collect::<String>()
+                ),
+                mirrored_from_source: false,
+            });
         }
     }
     out
@@ -431,5 +1115,172 @@ mod tests {
             "Он едва ли двинулся и вряд ли говорил.",
         );
         assert!(drift.is_empty(), "extended negations must match: {drift:?}");
+    }
+
+    #[test]
+    fn lemma_cognate_repeat_catches_shroud_tautologies_and_skips_anaphora() {
+        let morph = MorphEngine::bundled().expect("morph");
+        for bad in [
+            "Они высадились на плодородной земле на Земле.",
+            "Нам не нужно новых новшеств в системе.",
+            "Совет примет эти сведения к сведению.",
+        ] {
+            let found = check_style_with_morph("text", bad, &morph);
+            assert!(
+                found.iter().any(|f| f.code == "COGNATE-REPEAT"),
+                "expected COGNATE-REPEAT on {bad:?}: {found:?}"
+            );
+        }
+        let anaphora = check_style_with_morph(
+            "He wanted a quiet life. He wanted quiet walls. He wanted a quiet death.",
+            "Ему хотелось тихой жизни. Тихих стен. Тихой смерти.",
+            &morph,
+        );
+        assert!(
+            !anaphora.iter().any(|f| f.code == "COGNATE-REPEAT"),
+            "anaphora must stay allowed: {anaphora:?}"
+        );
+    }
+
+    #[test]
+    fn register_clash_and_possessive_bloat_guards() {
+        let morph = MorphEngine::bundled().expect("morph");
+        let clash = check_style_with_options(
+            "Little of the edible remained, save that they are oddly distributed.",
+            "Съедобного в этой вони — кот наплакал, кабы не распределены они странно.",
+            &morph,
+            true,
+        );
+        let hits: Vec<&str> = clash
+            .iter()
+            .filter(|f| f.code == "REGISTER-CLASH")
+            .map(|f| f.snippet.as_str())
+            .collect();
+        assert!(
+            hits.contains(&"кот наплакал") && hits.contains(&"кабы"),
+            "{clash:?}"
+        );
+        assert!(
+            !check_style_with_options("Little remained.", "Кот наплакал.", &morph, false)
+                .iter()
+                .any(|f| f.code == "REGISTER-CLASH")
+        );
+
+        let bloat = check_style_with_morph(
+            "He lifted his hand to his helmet over his chest.",
+            "Он поднял свою руку к своему шлему на своей груди.",
+            &morph,
+        );
+        assert!(
+            bloat.iter().any(|f| f.code == "POSSESSIVE-BLOAT"),
+            "{bloat:?}"
+        );
+
+        let contrast = check_style_with_morph(
+            "He took his bag, not my bag, and put it in his locker.",
+            "Он взял свою сумку, а не мою сумку, и положил её в свой шкафчик.",
+            &morph,
+        );
+        assert!(
+            !contrast.iter().any(|f| f.code == "POSSESSIVE-BLOAT"),
+            "contrastive possessive must stay quiet: {contrast:?}"
+        );
+    }
+
+    #[test]
+    fn style01_debt_aggregator_and_calque_abstracts() {
+        let long = "В настоящее время осуществляется принятие решения в целях повышения качества работы всех сотрудников отдела, которые каждый день собирают данные, проверяют отчёты, обсуждают планы, готовят документы, проводят встречи, обсуждают риски и следят за сроками выполнения задач, чтобы итоговый результат соответствовал ожиданиям руководства, потребностям пользователей, требованиям заказчика, стандартам качества, внутренним правилам компании и установленным нормам безопасности на всех этапах производства и сопровождения.";
+        let findings = check_style("We work on quality.", long);
+        assert!(
+            findings.iter().any(|f| f.code == "STYLE-DEBT"),
+            "{findings:?}"
+        );
+        let short = check_style(
+            "We work on quality.",
+            "В настоящее время осуществляется принятие решения в целях.",
+        );
+        assert!(!short.iter().any(|f| f.code == "STYLE-DEBT"), "{short:?}");
+        let abstract_calque = check_style("avoiding responsibility", "избегании ответственности");
+        assert!(
+            abstract_calque.iter().any(|f| f.code == "CALQUE-ABSTRACT"),
+            "{abstract_calque:?}"
+        );
+        let crutches = check_style(
+            "In general it is so, essentially right, and really so.",
+            "В целом это так, по сути верно, и на самом деле так.",
+        );
+        assert!(
+            crutches.iter().any(|f| f.code == "STYLE-CRUTCH"),
+            "{crutches:?}"
+        );
+    }
+
+    #[test]
+    fn style02_pleo01_catches_same_root_tautologies() {
+        let morph = MorphEngine::bundled().expect("morph");
+        for bad in ["Он работал работу.", "Нам не нужно новых новшеств."]
+        {
+            let findings = check_style_with_morph("text", bad, &morph);
+            assert!(
+                findings.iter().any(|f| f.code == "PLEO-01"),
+                "expected PLEO-01 on {bad:?}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn style03_echo_guard_and_style04_register_tones() {
+        let paras = [
+            "Над водой висел маяк.",
+            "Маяк мигал во тьме.",
+            "Он обогнул маяк.",
+        ];
+        let echo = check_style_echo(&paras, None, false, &[]);
+        assert!(echo.iter().any(|f| f.code == "STYLE-ECHO"), "{echo:?}");
+        let guarded = check_style_echo(&paras, None, true, &["маяк".to_string()]);
+        assert!(
+            !guarded.iter().any(|f| f.code == "STYLE-ECHO"),
+            "{guarded:?}"
+        );
+
+        let elevated = check_register_tone_clash("Там кот наплакал.", Some("austere_alien"), None);
+        assert!(
+            elevated.iter().any(|f| f.code == "REGISTER-CLASH"),
+            "{elevated:?}"
+        );
+        let alien = check_register_tone_clash(
+            "Там кот наплакал.",
+            None,
+            Some("отстранённый биологичный голос"),
+        );
+        assert!(
+            alien.iter().any(|f| f.code == "REGISTER-COLLOQUIAL"),
+            "{alien:?}"
+        );
+
+        let morph = MorphEngine::bundled().expect("morph");
+        let opts = StyleBookOptions {
+            austere_register: false,
+            allowed_register_tone: Some("colloquial_ironic"),
+            narrator_register: None,
+            strict_echo_guard: false,
+            allowed_refrains: &[],
+        };
+        let ironic = check_style_with_book_options(
+            "The system works.",
+            "В настоящее время это осуществляется.",
+            Some(&morph),
+            &opts,
+        );
+        assert!(
+            ironic.iter().any(|f| f.code == "REGISTER-CLASH"),
+            "{ironic:?}"
+        );
+        assert!(
+            ironic
+                .iter()
+                .any(|f| f.code.starts_with("KANC-") && f.severity == "major"),
+            "{ironic:?}"
+        );
     }
 }

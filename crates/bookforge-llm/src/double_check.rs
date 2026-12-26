@@ -2208,6 +2208,7 @@ mod tests {
             rendered_block: "=== Active style guide ===\nGenre: fiction.".to_string(),
             fingerprint: "ru".to_string(),
             genre: Some(crate::ru_prompts::BookGenre::Fiction),
+            sheet: None,
         });
         run_double_check(
             provider,
@@ -2387,6 +2388,7 @@ mod tests {
             rendered_block: "STYLE-MARKER живой слог".to_string(),
             fingerprint: "style".to_string(),
             genre: Some(crate::ru_prompts::BookGenre::Fiction),
+            sheet: None,
         });
         config.entities = Some(crate::EntityRunConfig {
             rendered_block: "ENTITY-MARKER Мари — она (сказала)".to_string(),
