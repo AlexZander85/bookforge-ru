@@ -115,6 +115,7 @@ test('wizard estimate sends resolved profile, qa, and context_window and separat
     App.wizard.file = new Blob(["epub"], { type: "application/epub+zip" });
     App.wizard.fileName = "book.epub";
     App.wizard.from = "English";
+    App.wizard.to = "Italian";
   `);
   d.respond((url, opts) => {
     assert.equal(url, '/api/estimate');
@@ -180,6 +181,61 @@ test('wizard estimate sends resolved profile, qa, and context_window and separat
   await d.context.requestEstimate();
   assert.ok(costbox.innerHTML.includes('Unavailable (unpriced)'));
   assert.ok(!costbox.innerHTML.includes('$0.00'));
+});
+
+test('author style preview defaults on for Russian and the switch also controls launch', async () => {
+  const d = await dashboard();
+  const card = { innerHTML: '' };
+  d.nodes.set('#author-style-card', card);
+  d.nodes.set('#wizbody', { innerHTML: '' });
+  d.run(`App.screen = 'wizard';
+    App.options.providers = [{id:'mock', label:'Mock', models:['mock-identity']}];
+    App.wizard = freshWizard();
+    Object.assign(App.wizard, {step:3, file:new Blob(['demo']), fileName:'example.epub',
+      from:'English', provider:'mock', model:'mock-identity'});`);
+  assert.equal(d.run('App.wizard.to'), 'Russian');
+  d.respond((url, opts) => ({ok:url==='/api/estimate', json:async () => ({
+    author_style:{mode:'catalog', guidance:hostile, refrains:4, sections:2, genre:'fiction',
+      advice:{delivered:5,candidates:9,modal:1,idioms:2,citations:0,tree_seen:3,tree_eligible:2,implicit:1,distinct:0,lines:4,tokens:hostile,duplicates:0},
+      semantic:{profile:{matched:2,content:3,imageability:null,valence:-0.10},modes:{dialogue:9},
+        predicted_ru:{valence:0},chapter_hint:[hostile,hostile],
+        citations:[{block:6}],
+        tree_decisions:[{block:4,subject:"he",governor:hostile,owner:"her",noun:"hand",advice:"distinct"}],
+        memory_cue:hostile,memory:[{source:hostile,kind:hostile,frame:true,
+          nodes:[{section:hostile,block:0,evidence:hostile},{section:"end",block:41,evidence:"повтор"}],
+          advice:{ru_guidance:hostile}}],
+        voices:[{name:hostile,turns:8,questions:1,exclamations:2}],candidates:[
+          {text:hostile,count:6,kind:"compound",syntax:true,variants:[{text:hostile,count:3}],related:[hostile]},
+          {text:"GPU",count:5}]}}
+  })}));
+  await d.context.requestEstimate();
+  assert.equal(d.calls[0][1].body.get('author_style'),'true');
+  assert.ok(card.innerHTML.includes('Saved passport') && card.innerHTML.includes(escaped));
+  assert.ok(card.innerHTML.includes('Protected openings</span> <span>4</span>'));
+  assert.ok(card.innerHTML.includes('выбрано 5 из 9') && card.innerHTML.includes('допущено 2, выбрано 1'));
+  assert.ok(card.innerHTML.includes('токенов подсказок · '+escaped));
+  assert.ok(card.innerHTML.includes('Диалог 100%') && card.innerHTML.includes(escaped+' × 6'));
+  assert.ok(card.innerHTML.includes('Объединены · '+escaped+' × 3'));
+  assert.ok(card.innerHTML.includes('Похожий контекст · '+escaped));
+  assert.ok(card.innerHTML.includes('Составные термины · '+escaped));
+  assert.ok(card.innerHTML.includes('Все кандидаты и варианты · 2'));
+  assert.ok(card.innerHTML.includes('Сквозная память книги · 1'));
+  assert.ok(card.innerHTML.includes('Возможные цитаты · 1') && card.innerHTML.includes('§7'));
+  assert.ok(card.innerHTML.includes('Принадлежность и жесты · 1') && card.innerHTML.includes('§5 · he → '+escaped+' → her hand'));
+  assert.ok(card.innerHTML.includes('начало и финал') && card.innerHTML.includes('end · §42'));
+  assert.ok(card.innerHTML.includes('Подсказка черновику · '+escaped));
+  assert.ok(card.innerHTML.includes('Валентность -0.10 → 0.00') && card.innerHTML.includes(escaped+' · '+escaped));
+  assert.ok(!card.innerHTML.includes(hostile) && !card.innerHTML.includes('Образность 0'));
+  const old = d.run('wizardEstimateKey(App.wizard)');
+  d.context.bfToggleAuthorStyle();
+  assert.notEqual(d.run('wizardEstimateKey(App.wizard)'),old);
+  assert.ok(card.innerHTML.includes('Off'));
+  assert.equal(d.calls.findLast(c=>c[0]==='/api/estimate')[1].body.get('author_style'),'false');
+  await d.context.launchTranslation();
+  assert.equal(d.calls.findLast(c=>c[0]==='/api/translate')[1].body.get('author_style'),'false');
+  assert.equal(d.context.authorStyleHtml({to:'Italian'}, null),'');
+  assert.equal(d.context.authorStyleHtml({to:'ru',from:'French'}, null),'');
+  assert.ok(d.context.authorStyleHtml({to:'ru-RU',from:'auto'}, {author_style:{mode:'local',guidance:'test'}}).includes('Local scan'));
 });
 
 test('rapid provider/model switches abort obsolete requests and ignore delayed out-of-order replies', async () => {

@@ -439,7 +439,7 @@ const IDIOM_SPECS: &[IdiomSpec] = &[
     ),
     idiom!(
         "make a difference",
-        r"(?i)\bmak(?:e|es|ing|made)\s+a\s+difference\b",
+        r"(?i)\b(?:mak(?:e|es|ing)|made)\s+a\s+difference\b",
         "idiom",
         "«Иметь значение / менять дело», не «делать разницу»"
     ),
@@ -2825,7 +2825,7 @@ const IDIOM_SPECS: &[IdiomSpec] = &[
     ),
     idiom!(
         "eat crow",
-        r"(?i)\b(?:eat|eats|ate|eating)\s+(?:crow|humble\s+pie)\b",
+        r"(?i)\b(?:eat|eats|ate|eating|eaten)\s+crow\b",
         "idiom",
         "Признать ошибку с позором, «посыпать голову пеплом»."
     ),
@@ -4746,9 +4746,21 @@ const IDIOM_SPECS: &[IdiomSpec] = &[
     ),
     idiom!(
         "intelligence agency",
-        r"(?i)\b(?:intelligence\s+(?:agency|community|officer|report|briefing|service|analyst|gathering|apparatus)|(?:artificial|military|human|signals)\s+intelligence)\b",
+        r"(?i)\bintelligence\s+(?:agency|community|officer|report|briefing|service|analyst|gathering|apparatus)\b",
         "false_friend",
         "«Разведка, разведданные». Не «интеллект, ум» в шпионском контексте."
+    ),
+    idiom!(
+        "artificial intelligence",
+        r"(?i)\bartificial\s+intelligence\b",
+        "scifi_term",
+        "Искусственный интеллект. Учитывай принятые в книге сокращения."
+    ),
+    idiom!(
+        "human intelligence",
+        r"(?i)\bhuman\s+intelligence\b",
+        "false_friend",
+        "По контексту — человеческий интеллект или агентурная разведка (HUMINT)."
     ),
     idiom!(
         "intelligence report",
@@ -4842,7 +4854,7 @@ const IDIOM_SPECS: &[IdiomSpec] = &[
     ),
     idiom!(
         "military intelligence",
-        r"(?i)\b(?:military|foreign|central|human|signals|enemy|naval|defense|defence|gather|gathering)\s+intelligence\b",
+        r"(?i)\b(?:military|foreign|central|signals|enemy|naval|defense|defence|gather|gathering)\s+intelligence\b",
         "false_friend",
         "Ложный друг: «разведка / разведданные / сведения». Не «интеллигенция» и не «интеллект»!"
     ),
@@ -6925,6 +6937,96 @@ static COMPILED_IDIOMS: LazyLock<Vec<CompiledIdiom>> = LazyLock::new(|| {
         .collect()
 });
 
+struct LocalIndex {
+    matcher: aho_corasick::AhoCorasick,
+    ids: Vec<Vec<usize>>,
+    fallback: Vec<usize>,
+}
+
+static LOCAL_INDEX: LazyLock<LocalIndex> = LazyLock::new(|| {
+    let mut prefixes = std::collections::BTreeMap::<Vec<u8>, Vec<usize>>::new();
+    let mut fallback = Vec::new();
+    for (id, spec) in IDIOM_SPECS.iter().enumerate() {
+        let hir = regex_syntax::parse(spec.pattern).expect("validated idiom");
+        let seq = regex_syntax::hir::literal::Extractor::new()
+            .limit_literal_len(5)
+            .limit_total(2048)
+            .extract(&hir);
+        let Some(values) = seq
+            .literals()
+            .filter(|v| !v.is_empty() && v.iter().all(|p| !p.as_bytes().is_empty()))
+        else {
+            fallback.push(id);
+            continue;
+        };
+        for literal in values {
+            prefixes
+                .entry(literal.as_bytes().to_vec())
+                .or_default()
+                .push(id);
+        }
+    }
+    LocalIndex {
+        matcher: aho_corasick::AhoCorasick::new(prefixes.keys()).expect("validated prefixes"),
+        ids: prefixes.into_values().collect(),
+        fallback,
+    }
+});
+
+pub(crate) fn idiom_labels() -> impl Iterator<Item = (&'static str, &'static str)> {
+    IDIOM_SPECS
+        .iter()
+        .filter(|s| s.category == "idiom")
+        .map(|s| (s.label, s.hint_ru))
+}
+
+pub fn local_matches(
+    text: &str,
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> + '_ {
+    let index = &*LOCAL_INDEX;
+    let mut candidates = index.fallback.clone();
+    for hit in index.matcher.find_overlapping_iter(text.as_bytes()) {
+        if !text.is_char_boundary(hit.start())
+            || text[..hit.start()].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        candidates.extend_from_slice(&index.ids[hit.pattern().as_usize()]);
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.into_iter().filter_map(move |index| {
+        let item = &COMPILED_IDIOMS[index];
+        bounded_matches(item, text).next()?;
+        Some((item.spec.label, item.spec.category, item.spec.hint_ru))
+    })
+}
+
+fn bounded_matches<'a>(
+    item: &'a CompiledIdiom,
+    text: &'a str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    // Some alternatives in older patterns only assert one boundary.
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    item.regex
+        .find_iter(text)
+        .filter(move |m| {
+            !text[..m.start()].ends_with(in_word) && !text[m.end()..].starts_with(in_word)
+        })
+        .map(|m| m.range())
+}
+
+pub(crate) fn occurrences<'a>(
+    text: &'a str,
+    label: &str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    COMPILED_IDIOMS
+        .iter()
+        .find(|item| item.spec.label == label)
+        .into_iter()
+        .flat_map(move |item| bounded_matches(item, text))
+}
+
 static HTML_ITALIC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<(?:i|em)\b[^>]*>([^<]{1,120})</(?:i|em)>").expect("regex"));
 static MD_STAR_ITALIC_RE: LazyLock<Regex> =
@@ -7302,7 +7404,7 @@ fn is_en_dictionary_word(morph: &MorphEngine, lower: &str) -> bool {
         .any(|a| a.source == EnSource::Dictionary)
 }
 
-fn has_ascii_word_neologism(morph: &MorphEngine, word: &str) -> bool {
+pub(crate) fn has_ascii_word_neologism(morph: &MorphEngine, word: &str) -> bool {
     if is_en_dictionary_word(morph, word) {
         return false;
     }
@@ -7590,6 +7692,58 @@ mod tests {
             "{:?}",
             report.hits
         );
+    }
+
+    #[test]
+    fn prefilter_agrees_with_full_radar_and_separates_intelligence_senses() {
+        for term in [
+            "artificial intelligence",
+            "human intelligence",
+            "military intelligence",
+            "intelligence agency",
+        ] {
+            assert_eq!(
+                local_matches(term)
+                    .map(|(label, _, _)| label)
+                    .collect::<Vec<_>>(),
+                [term]
+            );
+        }
+        let corpus = IDIOM_SPECS
+            .iter()
+            .map(|s| s.label)
+            .collect::<Vec<_>>()
+            .join(". ");
+        let expected = COMPILED_IDIOMS
+            .iter()
+            .filter(|entry| entry.regex.is_match(&corpus))
+            .map(|entry| entry.spec.label)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            local_matches(&corpus).map(|x| x.0).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn local_index_retains_variants_and_anchors() {
+        let represented: HashSet<_> = LOCAL_INDEX
+            .ids
+            .iter()
+            .flatten()
+            .chain(&LOCAL_INDEX.fallback)
+            .collect();
+        assert_eq!(represented.len(), IDIOM_SPECS.len());
+        assert!(IDIOM_SPECS.len() >= 1128);
+        for text in [
+            "They kick the bucket.",
+            "He kicked the bucket.",
+            "“Kicking the bucket?”",
+        ] {
+            assert!(local_matches(text).any(|(k, _, _)| k == "kick the bucket"));
+        }
+        assert!(!local_matches("She broke the iceberg.").any(|(k, _, _)| k == "break the ice"));
+        assert!(!local_matches("He kicked the buckets.").any(|(k, _, _)| k == "kick the bucket"));
     }
 
     #[test]

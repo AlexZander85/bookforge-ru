@@ -716,7 +716,7 @@ fn toki_pona_translation_automatically_activates_built_in_style() {
     let db_path = temp_path("toki_pona_style.sqlite");
     let store = JobStore::open(&db_path).expect("store should open");
 
-    let prepared = prepare_style_run_config(&store, &[], "Toki Pona", None, None, None)
+    let prepared = prepare_style_run_config(&store, &[], "Toki Pona", None, None, None, None)
         .expect("Toki Pona style should prepare");
 
     let run_config = prepared
@@ -737,8 +737,9 @@ fn toki_pona_translation_automatically_activates_built_in_style() {
 fn ru_genre_nonfiction_selects_nonfiction_builtin_without_style() {
     let db_path = temp_path("ru_genre_style.sqlite");
     let store = JobStore::open(&db_path).expect("store should open");
-    let prepared = prepare_style_run_config(&store, &[], "Russian", None, None, Some("nonfiction"))
-        .expect("ru built-in style should prepare");
+    let prepared =
+        prepare_style_run_config(&store, &[], "Russian", None, None, Some("nonfiction"), None)
+            .expect("ru built-in style should prepare");
     assert_eq!(
         prepared.genre,
         Some(bookforge_core::style::BookGenre::Nonfiction)
@@ -1577,6 +1578,7 @@ fn translate_args_with_preset(
         context_scope: bookforge_core::config::ContextScope::Chapter,
         context_strict: false,
         style: Vec::new(),
+        author_style: Default::default(),
         entities: Vec::new(),
         qa: QaMode::Off,
         qa_concurrency: 8,

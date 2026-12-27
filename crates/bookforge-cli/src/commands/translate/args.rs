@@ -178,6 +178,9 @@ pub struct TranslateArgs {
     #[arg(long = "style")]
     pub style: Vec<PathBuf>,
 
+    #[command(flatten)]
+    pub author_style: crate::commands::author_style::Options,
+
     /// Entities TOML to merge into prompts (repeatable). Entries become
     /// a grammatical-agreement table; helps the model keep gender concord
     /// consistent across paragraphs.

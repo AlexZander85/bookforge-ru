@@ -78,7 +78,7 @@ fn saved_input_path(job: &JobRecord, snapshot: &RunConfigSnapshot) -> Result<Pat
     )
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(super) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024];

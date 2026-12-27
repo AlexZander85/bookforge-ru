@@ -251,6 +251,10 @@ async fn launch_translate(
     };
     let auto_bible = field_value(&fields, "auto_bible")
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "on"));
+    let author_style = match upload_author_style(&fields, &bytes, &target) {
+        Ok(options) => options,
+        Err(message) => return Ok(bad_request(&message)),
+    };
     let bilingual_mode = match field_value(&fields, "bilingual_mode") {
         Some(raw) => match parse_dashboard_bilingual_mode(&raw) {
             Some(mode) => Some(mode),
@@ -359,6 +363,11 @@ async fn launch_translate(
         command.arg("--model").arg(model);
     }
     append_translate_launch_policy(&mut command, launch_policy);
+    if author_style.no_author_style {
+        command.arg("--no-author-style");
+    } else if let Some(hash) = author_style.author_style_source_sha256 {
+        command.arg("--author-style-source-sha256").arg(hash);
+    }
     if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
@@ -655,6 +664,10 @@ async fn estimate_translate(
         None => None,
     };
     let store_path_for_est = state.store_path.clone();
+    let author_style = match upload_author_style(&fields, &bytes, &target) {
+        Ok(options) => options,
+        Err(message) => return Ok(bad_request(&message)),
+    };
     let upload_dir_for_est = state.upload_dir.clone();
     let provider_for_passes = provider.clone();
     let provider_for_json = provider.clone();
@@ -692,6 +705,8 @@ async fn estimate_translate(
             glossary_budget_tokens: 800,
             glossary_format: bookforge_core::GlossaryFormat::Json,
             style: &[],
+            author_style,
+            genre: None,
             entities: &[],
             book_id: book_id.as_deref(),
             store_path: Some(&store_path_for_est),
@@ -748,6 +763,7 @@ async fn estimate_translate(
     Ok(Json(json!({
         "segments": est.segments,
         "primary_requests": est.primary_requests,
+        "author_style": est.author_style,
         "source_tokens": est.source_tokens,
         "prompt_overhead_tokens": est.prompt_overhead_tokens,
         "input_tokens": est.input_tokens,
@@ -1236,6 +1252,27 @@ async fn apply_book_bible_route(
 struct TranslateLaunchPolicy {
     ru_full: bool,
     decision_judge: bool,
+}
+
+fn upload_author_style(
+    fields: &HashMap<String, String>,
+    bytes: &[u8],
+    target: &str,
+) -> std::result::Result<crate::commands::author_style::Options, String> {
+    use sha2::{Digest, Sha256};
+    let enabled = parse_optional_bool(fields, "author_style", true)?;
+    Ok(crate::commands::author_style::Options {
+        no_author_style: !enabled,
+        // Use the original upload identity even when the child receives a normalized EPUB.
+        author_style_source_sha256: (enabled && bookforge_llm::is_russian_target(target)).then(
+            || {
+                Sha256::digest(bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            },
+        ),
+    })
 }
 
 fn parse_optional_bool(

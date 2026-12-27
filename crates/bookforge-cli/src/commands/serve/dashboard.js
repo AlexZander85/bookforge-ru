@@ -189,7 +189,7 @@ function freshWizard() {
     pdfConvert:freshPdfConvertState(), scheduledLaunch:null,
     advancedOpen:false, modelSearch:"", modelTab:"all",
     concurrency:4, qa:rec.qa, context:rec.context, validate:false,
-    bookId:"", bible:freshBookBible(),
+    bookId:"", bible:freshBookBible(), authorStyle:true,
     apiKey:"", baseUrl:"", estimate:null, status:"" };
 }
 
@@ -867,10 +867,10 @@ function renderWizBody() {
     const chips = ["Russian","English","Spanish","French","German","Italian","Japanese","Korean","Portuguese","Chinese (Simplified)"];
     body.innerHTML = `<div class="lang-row">
         <div class="col"><label class="field-label" for="w_from">Translate from</label>
-          <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}" oninput="App.wizard.from=this.value.trim();syncWizardSummary()"></div>
+          <input class="inp" id="w_from" list="langs" placeholder="Auto-detect" value="${esc(w.from)}" oninput="syncWizInputs();syncWizardSummary()"></div>
         <button type="button" class="swap" aria-label="Swap languages" title="Swap source and target" onclick="bfSwapLangs()">⇄</button>
         <div class="col"><label class="field-label" for="w_to">Into</label>
-          <input class="inp" id="w_to" list="langs" placeholder="Type a language…" value="${esc(w.to)}" oninput="App.wizard.to=this.value.trim();syncWizardSummary()"></div>
+          <input class="inp" id="w_to" list="langs" placeholder="Type a language…" value="${esc(w.to)}" oninput="syncWizInputs();syncWizardSummary()"></div>
       </div>
       <datalist id="langs">${(App.options.languages || []).map(l => `<option value="${esc(l)}">`).join("")}</datalist>
       <div class="field-label">Popular targets</div>
@@ -900,7 +900,7 @@ function renderWizBody() {
 
 function wizardEstimateKey(w) {
   if (!w) return "";
-  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.reasoning || "auto", w.qa || "", w.doubleCheckMode || "off", String(w.context ?? ""), w.bookId || ""].join("\u001f");
+  return [w.fileName || "", w.from || "", w.to || "", w.profile || "", w.provider || "", w.model || "", w.reasoning || "auto", w.qa || "", w.doubleCheckMode || "off", String(w.context ?? ""), w.bookId || "", String(w.authorStyle !== false)].join("\u001f");
 }
 function invalidateWizardEstimate() {
   App.estimateRequest += 1;
@@ -1488,6 +1488,7 @@ function renderReviewStep(body) {
     ${buildWizardPdfStatusHtml(w)}
     <div class="costbox" id="costbox">${renderEstimateSummaryHtml(est, w)}</div>
     <div id="deepseek-window-box"${dsWindowHtml ? "" : " hidden"}>${dsWindowHtml}</div>
+    <div id="author-style-card">${authorStyleHtml(w, est)}</div>
     ${buildWizardBookBibleHtml(w)}
     ${buildWizardBilingualHtml(w)}
     <button type="button" class="advtoggle" aria-expanded="${w.advancedOpen ? "true" : "false"}" onclick="bfToggleAdvanced()">
@@ -1650,6 +1651,106 @@ function ensureWizardBible(w) {
   if (!w.bible) w.bible = freshBookBible();
   return w.bible;
 }
+function authorStyleHtml(w, estimate, failed = false) {
+  if (!/^(ru|rus|russian|русский)(?:[-_]|$)/i.test((w.to || "").trim()) ||
+      !/^(?:$|auto$|(?:en|eng|english)(?:[-_]|$))/i.test((w.from || "").trim())) return "";
+  const active = w.authorStyle !== false;
+  const info = estimate && estimate.author_style;
+  const mode = !active ? "off" : failed ? "failed" : info?.mode || "loading";
+  const labels = { catalog:"Saved passport", local:"Local scan", off:"Off", manual:"Custom style",
+    language:"Not English", insufficient:"Not enough English text", loading:"Analyzing…", failed:"Preview unavailable" };
+  const applied = mode === "catalog" || mode === "local";
+  const detail = applied ? info.guidance : mode === "manual" ? "The selected style takes priority." :
+    mode === "off" ? "Only the automatic passport is disabled." : "Local analysis for English to Russian. No extra model requests.";
+  const facts = applied ? [
+    info.genre === "fiction" ? "Fiction" : info.genre === "nonfiction" ? "Nonfiction" : info.genre,
+    info.sentences ? ["Sentences", num(info.sentences)] : null,
+    ["Protected openings", num(info.refrains)], ["Sections with cues", num(info.sections)],
+  ].filter(Boolean) : [];
+  const factHtml = facts.map(item => (Array.isArray(item) ? item : [item])
+    .map(value => `<span>${esc(value)}</span>`).join(" ")).join(" · ");
+  const plan = applied && info.semantic;
+  const a = info?.advice;
+  const adviceHtml = a ? `<details class="bible-sub"><summary>План подсказок · выбрано ${esc(a.delivered)} из ${esc(a.candidates)}</summary>
+    <div>Блоки в расчётных запросах · после проверки совместимости и отбора по бюджету.</div>
+    <div>Модальность и отрицание · ${esc(a.modal)} · Идиомы · ${esc(a.idioms)} · Цитаты · ${esc(a.citations)}</div>
+    <div>Принадлежность · найдено ${esc(a.tree_seen)}, допущено ${esc(a.tree_eligible)}, выбрано ${esc(a.implicit + a.distinct)}</div>
+    <div>Строк · ${esc(a.lines)} · Оценка токенов подсказок · ${esc(a.tokens)} · Дублей исключено · ${esc(a.duplicates)}</div>
+  </details>` : "";
+  const semanticHtml = plan ? semanticPreview(plan) : "";
+  return `<section class="bible-card ${applied ? "approved" : ""}" aria-label="Author style">
+    <div class="bible-head"><div>
+      <div class="bible-title">Author style <span class="badge ${applied ? "done" : ""}" aria-live="polite">${esc(labels[mode] || "Unavailable")}</span></div>
+      <div class="bible-sub">${esc(detail)}</div>
+      ${factHtml ? `<div class="bible-sub">${factHtml} · <span>Analyzed locally without extra model calls</span></div>` : ""}
+      ${semanticHtml}
+      ${adviceHtml}
+    </div><button type="button" class="chip ${active ? "on" : ""}" aria-pressed="${active}" aria-label="Automatic author style" onclick="bfToggleAuthorStyle()">${active ? "Enabled" : "Disabled"}</button></div>
+  </section>`;
+}
+
+function semanticPreview(plan) {
+  const p = plan.profile;
+  const labels = {narration:"Повествование",description:"Описание",inner:"Внутренняя речь",
+    explanation:"Объяснение",reasoning:"Рассуждение",dialogue:"Диалог",unknown:"Не определено"};
+  const modes = Object.entries(plan.modes).sort((a,b)=>b[1]-a[1]);
+  const n = modes.reduce((sum,entry)=>sum+entry[1],0);
+  if (!n) return "";
+  const lines = modes.map(([k,w])=>labels[k]+" "+Math.round(100*w/n)+"%");
+  const scores = [["Конкретность","concreteness"],["Образность","imageability"],["Возбуждение","arousal"],["Валентность","valence"]]
+    .filter(([,key])=>Number.isFinite(p[key])).map(([label,key])=>{
+      const ru = plan.predicted_ru?.[key];
+      return label+" "+p[key].toFixed(2)+(Number.isFinite(ru) ? " → "+ru.toFixed(2) : "");
+    });
+  const shift = plan.chapter_hint;
+  const citations = (plan.citations || []).map(c=>"§"+esc(c.block+1));
+  const ownership = (plan.tree_decisions || []).map(d=>{
+    const cue = d.advice==="implicit" ? "Проверить избыточность притяжательного" : "Сохранить различие лиц";
+    return `<li>§${esc(d.block+1)} · ${esc(d.subject)} → ${esc(d.governor)} → ${esc(d.owner)} ${esc(d.noun)} · ${cue}</li>`;
+  });
+  const memory = (plan.memory || []).map(t=>{
+    const route = t.nodes.map(n=>esc(n.section)+" · §"+esc(n.block+1)+" ("+esc(n.evidence)+")").join(" → ");
+    const applied = t.advice && t.source===plan.memory_cue;
+    const action = applied ? "Подсказка черновику · "+esc(t.advice.ru_guidance) : "Для проверки редактором";
+    return `<li><b>${esc(t.source)}</b> · ${esc(t.kind)}${t.frame ? " · начало и финал" : ""}
+      <div>${route}</div><div>${action}</div></li>`;
+  });
+  const terms = plan.candidates.slice(0,12).map(t=>esc(t.text)+" × "+esc(t.count));
+  const termRows = plan.candidates.map(t=>{
+    const variants = (t.variants || []).map(v=>esc(v.text)+" × "+esc(v.count));
+    const related = (t.related || []).map(v=>esc(v));
+    return `<li><b>${esc(t.text)}</b> × ${esc(t.count)}
+      ${variants.length ? '<div>Объединены · '+variants.join(" · ")+'</div>' : ""}
+      ${related.length ? '<div>Похожий контекст · '+related.join(" · ")+'</div>' : ""}
+    </li>`;
+  });
+  const phrases = plan.candidates.filter(t=>t.kind==="compound" && t.syntax).slice(0,6);
+  const voices = plan.voices.slice(0,8).map(v=>`<div class="bible-sub">${esc(v.name)} · ${esc(v.turns)} репл. · вопросов ${esc(v.questions)} · восклицаний ${esc(v.exclamations)}${v.cue ? " · "+esc(v.cue) : ""}</div>`).join("");
+  return `<details class="bible-sub"><summary>Семантический паспорт и кандидаты в глоссарий</summary>
+    <div>Доля слов по типам речи · ${esc(lines.join(" · "))}</div>
+    <div>Оригинал → прогноз лексики перевода · ${esc(scores.join(" · "))}</div>
+    <div>Покрытие EN · ${esc(p.matched)} из ${esc(p.content)}. Прогноз служит ориентиром для редактора.</div>
+    ${shift ? '<div>Подсказка для главы · '+esc(shift[0])+' · '+esc(shift[1])+'</div>' : ""}
+    ${voices}
+    ${ownership.length ? '<details><summary>Принадлежность и жесты · '+ownership.length+'</summary><p>Слова приведены в начальной форме. Предложения до отбора по приоритетам и бюджету.</p><ol>'+ownership.join("")+'</ol></details>' : ""}
+    ${citations.length ? '<details><summary>Возможные цитаты · '+citations.length+'</summary><p>Проверить, где нужны кавычки вместо диалогового тире. Подсказка зависит от приоритетов и места в запросе.</p>'+citations.join(" · ")+'</details>' : ""}
+    ${memory.length ? '<details><summary>Сквозная память книги · '+memory.length+'</summary><p>Путь по разделам и номерам блоков. Совпадение ещё не доказывает замысел автора.</p><ol>'+memory.join("")+'</ol></details>' : ""}
+    ${terms.length ? '<div>Кандидаты для проверки · '+terms.join(" · ")+'</div>' : ""}
+    ${phrases.length ? '<div>Составные термины · '+phrases.map(t=>esc(t.text)).join(" · ")+'</div>' : ""}
+    ${termRows.length ? '<details><summary>Все кандидаты и варианты · '+termRows.length+'</summary><p>Частота включает варианты. Связи по контексту показаны отдельно. Перевод термина требует подтверждения.</p><ol>'+termRows.join("")+'</ol></details>' : ""}
+    </details>`;
+}
+
+function bfToggleAuthorStyle() {
+  const w = App.wizard;
+  if (!w || w.launching) return;
+  syncWizInputs();
+  bfCancelScheduledLaunch(true);
+  w.authorStyle = w.authorStyle === false;
+  invalidateWizardEstimate();
+  renderWizBody();
+}
+
 function buildWizardBookBibleHtml(w) {
   const b = ensureWizardBible(w);
   const entChecked = (b.entities || []).filter(e => e.checked && e.source_name.trim() && e.target_name.trim()).length;
@@ -1912,14 +2013,22 @@ async function requestEstimate() {
   if (w.doubleCheckMode && w.doubleCheckMode !== "off") fd.append("double_check", "full");
   if (w.bookId) fd.append("book_id", w.bookId);
   fd.append("context_window", String(w.context ?? 3));
+  fd.append("author_style", String(w.authorStyle !== false));
+  const current = () => reqId === App.estimateRequest && App.screen === "wizard" && App.wizard === w && wizardEstimateKey(w) === requestKey;
+  const updateStyle = (estimate, failed) => {
+    const card = $("#author-style-card");
+    if (card && current()) card.innerHTML = authorStyleHtml(w, estimate, failed);
+  };
+  updateStyle(null, false);
   try {
     const fetchOpts = { method: "POST", body: fd };
     if (controller) fetchOpts.signal = controller.signal;
     const r = await bfFetch("/api/estimate", fetchOpts);
     const j = await r.json();
-    if (!r.ok) return;
-    if (reqId === App.estimateRequest && App.screen === "wizard" && App.wizard === w && wizardEstimateKey(w) === requestKey) {
+    if (!r.ok) { updateStyle(null, true); return; }
+    if (current()) {
       w.estimate = j;
+      updateStyle(j, !j.author_style);
       const box = $("#costbox");
       if (box) box.innerHTML = renderEstimateSummaryHtml(j, w);
       const dsBox = $("#deepseek-window-box");
@@ -1929,7 +2038,7 @@ async function requestEstimate() {
         dsBox.hidden = !html;
       }
     }
-  } catch (e) {} finally {
+  } catch (e) { updateStyle(null, true); } finally {
     if (controller && App.estimateAbort === controller) App.estimateAbort = null;
   }
 }
@@ -1984,6 +2093,7 @@ async function launchTranslation() {
     if (w.reviewerApiKey) fd.append("double_check_api_key", w.reviewerApiKey);
   }
   fd.append("context_window", String(w.context));
+  fd.append("author_style", String(w.authorStyle !== false));
   if (w.bookId) fd.append("book_id", w.bookId);
   if (w.validate) fd.append("validate_output", "true");
   if (w.apiKey) fd.append("api_key", w.apiKey);

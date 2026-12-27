@@ -36,7 +36,9 @@ pub use book_bible::{
     BookBibleConfig, BookBibleEntity, BookBibleGlossaryTerm, BookBibleProposal, BookBibleReport,
     BookBibleStyle, build_book_bible_digest, generate_book_bible,
 };
-pub use budget::{RenderedPrimaryEstimate, estimate_rendered_primary_requests};
+pub use budget::{
+    RenderedPrimaryEstimate, estimate_rendered_primary_requests, estimate_with_advice,
+};
 pub use concurrency::{AdaptiveLimiter, PauseSignal, PauseState};
 pub use double_check::{
     CorrectionItem, CorrectionRecord, CorrectionStatus, DoubleCheckItem, run_double_check,

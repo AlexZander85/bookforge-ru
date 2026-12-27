@@ -30,6 +30,7 @@ mod extract {
         en: String,
         ru: String,
         nonfiction: bool,
+        narrator_gender: Option<String>,
     }
 
     struct Engines {
@@ -120,7 +121,17 @@ mod extract {
             let tr = translationese::bundled(m)
                 .expect("bundled classifier")
                 .assess(&p.ru, m);
-            let findings: Vec<_> = qa.findings.iter().map(|f| (&f.code, f.severity)).collect();
+            let mut findings: Vec<_> = qa
+                .findings
+                .iter()
+                .map(|f| (f.code.as_str(), f.severity))
+                .collect();
+            if let Some(gender) = p.narrator_gender.as_deref()
+                && !bookforge_ru_qa::check_first_person_gender_slips_with_morph(&p.ru, gender, m)
+                    .is_empty()
+            {
+                findings.push(("gender_slip", bookforge_ru_qa::Severity::Warning));
+            }
             let mut observed = BTreeMap::new();
             for f in &qa.findings {
                 let (data, n) = match f.code.as_str() {

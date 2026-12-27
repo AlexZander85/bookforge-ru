@@ -2,10 +2,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod context;
 mod decisions;
 mod preflight;
-pub use preflight::prompt_version;
-pub(crate) use preflight::{append_notes, reserve_tokens};
+pub use preflight::AdviceStats;
+pub(crate) use preflight::{append_notes, planned, reserve_tokens};
+pub use preflight::{context_preview, english_source, prompt_version};
 
 #[derive(Deserialize)]
 struct Predictor {

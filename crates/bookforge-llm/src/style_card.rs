@@ -12,6 +12,16 @@ use bookforge_core::style::{
 /// the chapter label.
 pub fn active_pov_card(sheet: &StyleSheet, section_title: &str) -> Option<String> {
     let rule = active_pov_for_chapter(sheet, section_title)?;
+    // A rhythm-only chapter rule belongs on VOICE. It supplies no tense or address.
+    if rule.rhythm_target.is_some()
+        && rule.narrator.is_none()
+        && rule.narrator_gender.is_none()
+        && rule.pair_gender.is_none()
+        && rule.tense.is_none()
+        && rule.address_to_reader.is_none()
+    {
+        return None;
+    }
     let narrator = clean_card_field(rule.narrator.as_deref()).unwrap_or_else(|| "-".to_string());
     let gender_raw = clean_card_field(rule.narrator_gender.as_deref())
         .or_else(|| clean_card_field(sheet.narrator_gender.as_deref()))
@@ -46,6 +56,14 @@ pub fn active_pov_card(sheet: &StyleSheet, section_title: &str) -> Option<String
 /// this book (with sheet-level fallback), plus the one-line anti-repeat
 /// checklist. No book-specific names are hardcoded in Rust.
 pub fn voice_card(sheet: &StyleSheet, section_title: Option<&str>) -> Option<String> {
+    render_voice(sheet, section_title, false)
+}
+
+pub(crate) fn render_voice(
+    sheet: &StyleSheet,
+    section_title: Option<&str>,
+    static_prefix: bool,
+) -> Option<String> {
     let label = section_title.unwrap_or("");
     let rule = active_pov_for_chapter(sheet, label);
     let mut parts: Vec<String> = Vec::new();
@@ -81,7 +99,10 @@ pub fn voice_card(sheet: &StyleSheet, section_title: Option<&str>) -> Option<Str
     if let Some(echo) = echo_guard_line(sheet, label) {
         parts.push(echo);
     }
-    let wordplay = wordplay_cards(effective_wordplay_and_allusions(sheet, label));
+    let wordplay = wordplay_cards(
+        effective_wordplay_and_allusions(sheet, label),
+        static_prefix,
+    );
     if !wordplay.is_empty() {
         parts.push(format!("КАЛАМБУРЫ={wordplay}"));
     }
@@ -119,20 +140,22 @@ fn echo_guard_line(sheet: &StyleSheet, label: &str) -> Option<String> {
         Some(pov) if !pov.echo_exceptions.is_empty() => &pov.echo_exceptions,
         _ => &sheet.echo_exceptions,
     };
-    if exceptions.is_empty() {
+    let visible = bookforge_core::style::prompt_refrains(exceptions);
+    if visible.is_empty() {
         Some("СТРОГИЙ АНТИ-ПОВТОР: вкл".to_string())
     } else {
         Some(format!(
             "СТРОГИЙ АНТИ-ПОВТОР: вкл; рефрены сохраняй: {}",
-            exceptions.join(", ")
+            visible
         ))
     }
 }
 
-fn wordplay_cards(cards: &[WordplayAllusion]) -> String {
+fn wordplay_cards(cards: &[WordplayAllusion], static_prefix: bool) -> String {
     let rendered: Vec<String> = cards
         .iter()
         .filter(|card| !card.source.trim().is_empty())
+        .filter(|card| !static_prefix || card.kind.as_deref() != Some("перекличка"))
         .map(|card| {
             let source = card.source.trim();
             let kind = card

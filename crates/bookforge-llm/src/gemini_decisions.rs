@@ -937,7 +937,13 @@ mod tests {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            // Accepted sockets may inherit the polling listener's mode on Windows.
+                            stream
+                                .set_nonblocking(false)
+                                .expect("blocking proxy request");
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(2)))
+                                .expect("proxy read timeout");
                             let mut buf = Vec::new();
                             let mut chunk = [0u8; 4096];
                             let mut content_length = 0usize;
@@ -964,9 +970,12 @@ mod tests {
                                     }
                                 }
                                 match stream.read(&mut chunk) {
-                                    Ok(0) => break,
+                                    Ok(0) => panic!("truncated proxy request"),
                                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                                    Err(_) => break,
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(e) => panic!("proxy read failed: {e}"),
                                 }
                             }
                             let request_line = String::from_utf8_lossy(&buf)
@@ -1019,6 +1028,26 @@ mod tests {
                 let _ = handle.join();
             }
         }
+    }
+
+    #[test]
+    fn f36_proxy_waits_for_request_body() {
+        use std::io::{Read, Write};
+        let proxy = LoopbackProxy::start();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        socket
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(proxy.requests().is_empty());
+        socket.write_all(b"}").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(proxy.requests(), ["POST / HTTP/1.1"]);
     }
 
     #[tokio::test]

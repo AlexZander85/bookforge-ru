@@ -1345,6 +1345,7 @@ pub(super) fn render_batch_prompt_extra(
     blocks.join("\n\n")
 }
 
+#[cfg(test)]
 pub(crate) fn render_batch_prompt(
     batch: &TranslationBatch,
     config: &TranslationRunConfig,
@@ -1379,17 +1380,44 @@ pub(crate) fn render_batch_prompt_for_section(
     section_label: Option<&str>,
     edge_context: Option<&str>,
 ) -> crate::prompt::Result<crate::prompt::Rendered> {
+    render_with_advice(
+        batch,
+        config,
+        library,
+        context_block,
+        compact_retry_attempt,
+        section_title,
+        section_label,
+        edge_context,
+    )
+    .map(|(prompt, _)| prompt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_with_advice(
+    batch: &TranslationBatch,
+    config: &TranslationRunConfig,
+    library: &PromptLibrary,
+    context_block: &str,
+    compact_retry_attempt: usize,
+    section_title: Option<&str>,
+    section_label: Option<&str>,
+    edge_context: Option<&str>,
+) -> crate::prompt::Result<(crate::prompt::Rendered, crate::draft_advice::AdviceStats)> {
     let items_json = render_batch_items(batch, config);
     let mut prompt_extra = render_batch_prompt_extra(&batch.items, config);
+    let mut stats = crate::draft_advice::AdviceStats::default();
     if batch.kind == BatchKind::Translation && compact_retry_attempt == 0 {
-        crate::draft_advice::append_notes(
+        stats = crate::draft_advice::append_notes(
             &mut prompt_extra,
             config,
+            section_label.or(section_title).unwrap_or_default(),
             batch.items.iter().map(|item| {
                 (
                     item.kind.as_str(),
                     item.source_text.as_str(),
                     item.segment_id.0.as_str(),
+                    item.block_id.0.as_str(),
                 )
             }),
         );
@@ -1470,7 +1498,7 @@ pub(crate) fn render_batch_prompt_for_section(
             "\nНапоминание: карточка рода/лица относится к авторской речи; у реплик свой говорящий.",
         );
     }
-    Ok(rendered)
+    Ok((rendered, stats))
 }
 
 pub(crate) fn active_pov_card(
@@ -1484,7 +1512,7 @@ pub(crate) fn voice_card(
     sheet: &bookforge_core::style::StyleSheet,
     section_title: Option<&str>,
 ) -> Option<String> {
-    crate::style_card::voice_card(sheet, section_title)
+    crate::style_card::render_voice(sheet, section_title, true)
 }
 
 pub(super) fn batch_prompt_template<'a>(

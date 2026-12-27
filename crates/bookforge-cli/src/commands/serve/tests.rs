@@ -3704,6 +3704,22 @@ async fn estimate_endpoint_honors_profile_qa_context_and_preserves_unknown_cost(
         }
     };
 
+    let (status_ru, ru) = send_estimate(&[("target", "Russian"), ("provider", "mock")]).await;
+    assert_eq!(status_ru, StatusCode::OK, "{ru}");
+    assert_eq!(ru["author_style"]["mode"], "local");
+    assert!(ru["author_style"]["sentences"].as_u64().unwrap() >= 500);
+    let (status_off, off) = send_estimate(&[
+        ("target", "Russian"),
+        ("provider", "mock"),
+        ("author_style", "false"),
+    ])
+    .await;
+    assert_eq!(status_off, StatusCode::OK);
+    assert_eq!(off["author_style"]["mode"], "off");
+    assert!(ru["input_tokens"].as_u64() > off["input_tokens"].as_u64());
+    let (bad, _) = send_estimate(&[("author_style", "invalid")]).await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
+
     let (status_fast, fast) = send_estimate(&[
         ("provider", "deepseek"),
         ("model", "deepseek-v4-flash"),
@@ -3714,6 +3730,7 @@ async fn estimate_endpoint_honors_profile_qa_context_and_preserves_unknown_cost(
     ])
     .await;
     assert_eq!(status_fast, StatusCode::OK, "fast: {fast}");
+    assert_eq!(fast["author_style"]["mode"], "off");
     assert_eq!(fast["profile"], json!("v1_fast"));
     assert_eq!(fast["qa"], json!("off"));
     assert!(

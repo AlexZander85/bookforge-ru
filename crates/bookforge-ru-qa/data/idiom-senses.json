@@ -1,0 +1,202 @@
+[
+  {
+    "label": "in the dark",
+    "literal": "Темнота, без света",
+    "figurative": "В неведении",
+    "neutral": "В темноте или в неведении?",
+    "physical": "\\b(?:stood|sat|lay|stand\\w*|walk\\w*|see|saw|read|drive|drove|glow\\w*|slept|alone|hid|hide|hiding|fumbled|waited|groped|awake|trembling|floating|sobbing|skulking|sleep\\w*|bed)\\b(?: \\w+){0,3} @|@ (?:of the night|room|closet|hall|forest|street|corridor|corner|alley|sky|water|waves|woods|cave|cellar|bedroom|house|window|void|soil|recesses|kitchenette|prison|blue|red|green)\\b",
+    "abstract": "\\b(?:keep|kept|keeping|keeps|leave|left|leaving|leaves) (?:me|you|them|him|her|us|everyone|people|the public|the staff|the team)(?: \\w+){0,2} @|\\b(?:been|being|was|were|be|are|am|is|got) (?:kept|left) @|@ (?:about|regarding|as to|on whether)\\b|\\bkept @ (?:under|by)\\b",
+    "lwords": "night lamp room closet shadow candle glow moonlight blackness darkness eye light blind bedroom cellar corridor hallway forest road bed star alley unlit blackout hide whisper stare stumble thud stair voice sky television daylight cold cave void sleep tree kitchen roof street",
+    "fwords": "secret secrecy meeting information unaware decision investigation truth news fact conceal ignorant uninformed clueless deliberately knowledge explain"
+  },
+  {
+    "label": "green light",
+    "literal": "Зелёный свет или огонёк",
+    "figurative": "Разрешение, «дать добро»",
+    "neutral": "Свет или разрешение?",
+    "physical": "@ (?:flicker\\w*|shone|shines?|glow\\w*|blink\\w*|shimmer\\w*|flash\\w*|puls\\w*|illuminat\\w*|solidif\\w*|was reflected|came on|went out)\\b|\\b(?:flash|beam|pool|wash|washes|shaft|ripples|glow) of @|\\b(?:pale|bright|dim|faint|flashing|blinking) @|\\b(?:emitted|gave off|cast) (?:a )?@|@ (?:from|on the dashboard|left on the board|and prickling)|\\b(?:pale|emerald|flashing|glowing|bright) @",
+    "abstract": "\\b(?:give|gives|gave|given|giving|grant|granted|got|get|gets|getting|received|receive|secured|seek|seeking|won|awaiting|needs?|needed|awaited|waiting for)(?: \\w+){0,3} the @|@ (?:to (?:proceed|start|launch|begin|build|publish|go|continue)|was given|for the project)\\b|\\bthe @ (?:he|she|they|we) (?:wanted|needed|had sought)",
+    "lwords": "light lamp laser switch traffic signal dashboard led bulb screen glow color colour shadow flash blink reflect beam illuminate shine wavelength engine bright flicker",
+    "fwords": "approve approval permit permission project launch grant funding authorize authorise proceed consent decision boardroom regulator budget authorization"
+  },
+  {
+    "label": "kick the bucket",
+    "literal": "Буквально пнуть ведро",
+    "figurative": "Умереть, шутливо «сыграть в ящик»",
+    "neutral": "Буквально пнуть ведро или «сыграть в ящик»?",
+    "physical": "@ (?:of|over|across|into|with|down|against|and spilled)\\b|\\b(?:boot|foot|boots|angrily)\\b(?: \\w+){0,4} @",
+    "abstract": "\\b(?:finally|nearly|almost|eventually) @|@ (?:at the age|of old age|in his sleep|in her sleep)\\b",
+    "lwords": "water boot foot paint pail spill floor toe milk sand dent mop liquid splash",
+    "fwords": "die death dead funeral inheritance coffin old illness will grave leave widow heir buried"
+  },
+  {
+    "label": "out of the woods",
+    "literal": "Из леса",
+    "figurative": "Речь о выходе из опасности",
+    "neutral": "Лес или конец опасности?",
+    "physical": "\\b(?:came|come|coming|ran|run|rushed|emerged|walk\\w*|headed|ride|rode|stepped|comes|stumbled|drove|fled|leapt|led)(?: \\w+){0,2} @|@ (?:and into|into|onto|toward\\w*)\\b|@ and walking",
+    "abstract": "\\b(?:not|never|hardly|almost|finally|nearly|safely) (?:quite |completely |entirely )?@|@ yet\\b",
+    "lwords": "tree path trees forest meadow field trail road clearing woods pasture deer figure barn wolf",
+    "fwords": "danger risk patient recover sick hospital surgery health crisis doctor survive safety prognosis"
+  },
+  {
+    "label": "break the ice",
+    "literal": "Расколоть лёд",
+    "figurative": "Разрядить обстановку",
+    "neutral": "Расколоть лёд или снять неловкость?",
+    "physical": "\\b(?:weight|hammer|axe|boat|ship|foot|boots|skates|rock|stone) @|@ (?:on|with a hammer|with an axe|under|beneath)\\b",
+    "abstract": "@ (?:with a joke|by asking|between us|at the meeting)|\\b(?:joke|smile|laugh|chat|saying|remark|question)\\w*\\b(?: \\w+){0,4} (?:to )?@|\\b(?:trying|tried|joked|joking|do|say) to @",
+    "lwords": "frozen lake river snow boot surface cold hole water pond frost boat winter weight hammer",
+    "fwords": "conversation awkward silence joke meeting chat laugh party strangers tension smile remark speak say introduce"
+  },
+  {
+    "label": "break a leg",
+    "literal": "Сломать ногу",
+    "figurative": "Пожелание удачи «ни пуха ни пера»",
+    "neutral": "Травма, пожелание удачи или игра слов?",
+    "physical": "@ (?:if|in a fall|on the|falling|skiing)|\\b(?:might|could|may|almost|nearly|going to) @",
+    "abstract": "^@$|\\b(?:wish|wished) (?:me|him|her|us) @|^@ (?:guys|everyone|folks)$",
+    "lwords": "fracture injury accident hospital fall bone stair skiing hurt doctor cliff",
+    "fwords": "performance stage concert play show luck premiere audition actor curtain theatre opening"
+  },
+  {
+    "label": "cold feet",
+    "literal": "Замёрзшие ноги",
+    "figurative": "Струсить, заколебаться",
+    "neutral": "Холод или нерешительность?",
+    "physical": "\\b(?:rubbed|warmed|wrapped|his|her|my|their|our|your) @",
+    "abstract": "\\b(?:get|gets|got|gotten|getting|developed) @",
+    "lwords": "sock boot snow ice water floor frost blanket warm rub bath freeze",
+    "fwords": "wedding decision hesitate doubt nervous fear plan deal cancel commit scared mind"
+  },
+  {
+    "label": "in hot water",
+    "literal": "В горячей воде",
+    "figurative": "В неприятностях",
+    "neutral": "Горячая вода или неприятности?",
+    "physical": "\\b(?:wash\\w*|soak\\w*|boil\\w*|immers\\w*|dissolve\\w*|steep\\w*|rinse\\w*)\\b(?: \\w+){0,4} @",
+    "abstract": "\\b(?:land\\w*|got|put|finds?|found) (?:me|you|him|her|us|them|himself|herself) @|@ (?:with|over|for)\\b",
+    "lwords": "bath kettle soap tap tea dish heat pot hand cup",
+    "fwords": "trouble boss police scandal law complaint authorities punish"
+  },
+  {
+    "label": "on thin ice",
+    "literal": "На тонком льду",
+    "figurative": "Рисковать, быть на грани",
+    "neutral": "Тонкий лёд или риск?",
+    "physical": "@ (?:on|over|above|across) (?:a |the )?(?:lake|river|pond)",
+    "abstract": "@ (?:with|here if)|\\b(?:job|career|position) (?:was|is) @",
+    "lwords": "frozen lake river snow water winter skate pond freeze",
+    "fwords": "risk boss warning fire patience tolerate trouble threaten"
+  },
+  {
+    "label": "on the same page",
+    "literal": "На одной странице",
+    "figurative": "Одинаково понимать, быть заодно",
+    "neutral": "Страница или согласие?",
+    "physical": "\\b(?:printed|appeared|written|found|listed|illustrated|located|shown|read)\\b(?: \\w+){0,3} @|@ of (?:a|the|this) (?:book|newspaper|report)",
+    "abstract": "\\b(?:we|they|everyone|everybody|both|all|team|ll|re|us) (?:are |were |be |stay |get |still |all |on board |always |to ){0,4}@|@ (?:about|regarding|on the|so that)|\\b(?:we|they) (?:were|are) @",
+    "lwords": "book print paragraph line text illustration diagram note footnote chapter",
+    "fwords": "agree consensus disagreement plan discuss meeting team everyone understand ensure"
+  },
+  {
+    "label": "red tape",
+    "literal": "Красная лента",
+    "figurative": "Бюрократическая волокита",
+    "neutral": "Лента или бюрократия?",
+    "physical": "\\b(?:roll|strip|piece|length) of @|\\b(?:wrapped|tied|sealed|marked|bound) (?:\\w+ )?with @",
+    "abstract": "\\b(?:bureaucratic|administrative|regulatory|internal|government) @|\\bcut through (?:the )?@",
+    "lwords": "adhesive parcel box ribbon scissors wrap knot door roll package",
+    "fwords": "bureaucracy regulation official permission policy permit paperwork delay administrative rule compliance"
+  },
+  {
+    "label": "piece of cake",
+    "literal": "Кусок торта или пирога",
+    "figurative": "Проще простого",
+    "neutral": "Угощение или лёгкая задача?",
+    "physical": "\\b(?:eat|ate|eating|bake|baked|cut|served|offered|another|last|second|delicious|chocolate)(?: \\w+){0,2} @",
+    "abstract": "\\b(?:task|job|test|exam|work|it|that|this) (?:was|is|s|seemed|will be|would be|should be) a @|@ after that",
+    "lwords": "plate icing dessert chocolate fork cream kitchen sugar birthday delicious bite",
+    "fwords": "easy simple task exam test job challenge solve difficult"
+  },
+  {
+    "label": "silver bullet",
+    "literal": "Серебряная пуля",
+    "figurative": "Панацея, универсальное решение",
+    "neutral": "Пуля или панацея?",
+    "physical": "\\b(?:shot|fired|loaded|dropped|held|found|aimed) (?:a|the) @",
+    "abstract": "\\b(?:no|not a|no single) @|@ (?:for|to solve|solution)",
+    "lwords": "gun pistol barrel revolver werewolf rifle shot wound ammunition",
+    "fwords": "problem solution solve policy reform strategy cure challenge method"
+  },
+  {
+    "label": "spill the beans",
+    "literal": "Рассыпать бобы",
+    "figurative": "Выдать секрет",
+    "neutral": "Бобы или секрет?",
+    "physical": "@ (?:onto|on the floor|into|all over)",
+    "abstract": "@ (?:about|to the police|on him|on her)",
+    "lwords": "kitchen pan bag bowl floor counter cooking food pot",
+    "fwords": "secret reveal tell police truth confess story plan"
+  },
+  {
+    "label": "on the fence",
+    "literal": "На ограде",
+    "figurative": "Колебаться, не занять сторону",
+    "neutral": "Ограда или нерешительность?",
+    "physical": "@ (?:post|rail|outside|next to|by the gate)",
+    "abstract": "@ (?:about|over|on whether|between|regarding)",
+    "lwords": "bird cat garden yard gate wall wooden wire property",
+    "fwords": "vote decide election choice undecided proposal question issue"
+  },
+  {
+    "label": "across the board",
+    "literal": "По поверхности доски",
+    "figurative": "По всем направлениям",
+    "neutral": "Доска или общий охват?",
+    "physical": "\\b(?:moved|move|slide|slid|rolled|pushed|scattered|sprinkled|drew|dragged)(?: \\w+){0,4} @",
+    "abstract": "\\b(?:cuts?|rise|increases?|improved|better|prices|applicable|fall|taxes|performance)\\b(?: \\w+){0,3} @|@ (?:differences|severity|cuts|improvements|increases)",
+    "lwords": "chess piece knight pawn rook game square chalk marker token",
+    "fwords": "performance price salary rate cost budget wage result increase decrease improve better differences results consistent protection improve"
+  },
+  {
+    "label": "cut corners",
+    "literal": "Срезать угол физически",
+    "figurative": "Экономить в ущерб качеству",
+    "neutral": "Срезать путь или нарушить требования?",
+    "physical": "@ (?:with scissors|off the|on the track)|\\b(?:driver|car|racer) @",
+    "abstract": "@ (?:on safety|on quality|to save|in the manufacture|in their haste)|\\b(?:accuse|accused|caught)\\b(?: \\w+){0,4} @|@ (?:on gathering|there was)\\b|\\b(?:for|of) @ (?:on|in|to save)\\b",
+    "lwords": "road path race turn paper scissors card street car",
+    "fwords": "safety money budget save cheaper standards quality cost manufacture resources risk inspection"
+  },
+  {
+    "label": "out of the blue",
+    "literal": "Из синевы",
+    "figurative": "Внезапно, ни с того ни с сего",
+    "neutral": "Внезапность или буквальный смысл?",
+    "physical": "@ (?:sky|water|sea|ocean|mist|fog|box|bag|coat|envelope|car|door)\\b",
+    "abstract": "\\b(?:came|called|phoned|appeared|email|message|bolt|asked|call|rang|arrived|then|entirely)(?: \\w+){0,3} @|@ (?:she|he|they|i|we|someone|comes|an email)\\b",
+    "lwords": "sky sea cloud ocean surface blue depths",
+    "fwords": "call phone answer email meeting surprise ask unexpected message address say"
+  },
+  {
+    "label": "gaslight",
+    "literal": "Газовый свет или фонарь",
+    "figurative": "Газлайтинг, внушение сомнений в себе",
+    "neutral": "Газовый свет или манипуляция?",
+    "physical": "\\b(?:by|under|faint|dim|brighter than|flickering|the glow of|lit by) @",
+    "abstract": "@ (?:me|you|him|her|us|them|yourself|people)\\b|@ (?:a |the )?(?:employees|partner|staff)\\b",
+    "lwords": "lamp flame candle glow shine light street flicker shutters lantern ivy",
+    "fwords": "manipulate psychological tactic lie abuse mental victim reality"
+  },
+  {
+    "label": "go dark",
+    "literal": "Потемнеть, погаснуть",
+    "figurative": "Прекратить связь или работу",
+    "neutral": "Потемнение или прекращение связи?",
+    "physical": "\\b(?:lights?|eyes?|screen\\w*|monitor|vision|sky|room|bedroom|display|window|lamp|laptop|world|face|everything|things)(?: \\w+){0,3} @",
+    "abstract": "\\b(?:agents?|team|network|station|website|server|unit|radio|channel|transmitter|account|satellite|communications?)(?: \\w+){0,2} @|@ (?:to avoid|to evade|for security|on the radio)",
+    "lwords": "light bulb switch darkness vision screen eye flash night room sky signal",
+    "fwords": "contact communication transmit agent mission security disappear offline operational radio network"
+  }
+]

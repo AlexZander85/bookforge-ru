@@ -5,8 +5,11 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?iu)\p{L}+(?:['’]\p{L}+)?").unwrap());
-static NEG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:не|нет|нельзя|никто|без|отказ\w*|невозмож\w*)\b").unwrap()
+static EXPLICIT_NEG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:не|нет|нельзя|никто|ничто|никого|ничего|никогда|некому|нечего)\b",
+    )
+    .unwrap()
 });
 static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[\s(=])(?P<sign>[-−+]|минус\s+|minus\s+)?(?P<n>\d+(?:[.,]\d+)?)\b")
@@ -178,9 +181,32 @@ fn check_pair(
             src,
         ));
     }
-    if en.iter().any(|t| t == "must")
-        && ru.iter().any(|t| matches!(t.as_str(), "стоит" | "следует"))
-        && !en.iter().any(|t| matches!(t.as_str(), "should" | "be"))
+    let en_must = en.iter().any(|t| t == "must");
+    let en_must_not = en.iter().any(|t| matches!(t.as_str(), "mustn't"))
+        || en.windows(2)
+            .any(|w| w[0] == "must" && w[1] == "not");
+    let en_modal_hedge = en
+        .iter()
+        .any(|t| matches!(t.as_str(), "can" | "could" | "may" | "might" | "should" | "perhaps" | "probably"));
+    let en_must_have_been = en.windows(3).any(|w| {
+        w[0] == "must" && w[1] == "have" && w[2] == "been"
+    });
+    let ru_weak = ru.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "стоит" | "следует" | "может" | "можно" | "вправе" | "желательно" | "лучше"
+        )
+    });
+    let tgt_lower = tgt.to_lowercase();
+    let ru_epistemic = ["должно быть", "наверняка", "похоже", "видимо", "вероятно"]
+        .iter()
+        .any(|marker| tgt_lower.contains(marker));
+    if en_must
+        && ru_weak
+        && !en_modal_hedge
+        && !en_must_not
+        && !en_must_have_been
+        && !ru_epistemic
     {
         return Some(warning(
             "EVENT-MODALITY",
@@ -197,7 +223,7 @@ fn check_pair(
         }
         let other = right.iter().find(|r| r.predicate == event.predicate)?;
         if event.negated != other.negated
-            && (left.len() > 1 || !NEG.is_match(tgt) || other.negated)
+            && (left.len() > 1 || !EXPLICIT_NEG.is_match(tgt) || other.negated)
             && !src.to_ascii_lowercase().contains("not only")
             && !tgt.to_lowercase().contains("не только")
         {
@@ -324,6 +350,7 @@ mod tests {
                 "Она обещала не оставаться.",
             ),
             ("You must leave.", "Вы должны уйти.", "Вам стоит уйти."),
+            ("You must be quiet.", "Вы должны молчать.", "Вам можно молчать."),
             (
                 "He didn’t open the door.",
                 "Он не открыл дверь.",
@@ -341,6 +368,62 @@ mod tests {
                 &m
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn cal01_polarity_not_masked_by_soft_negatives_and_epistemic_must_guarded() {
+        let m = MorphEngine::bundled().unwrap();
+        // Single-event sentence with soft `без` must still flag the lost negation.
+        let flagged = compare(
+            "He did not sign the letter.",
+            "Он подписал письмо без колебаний.",
+            &[],
+            &m,
+        );
+        assert!(
+            flagged.iter().any(|f| f.code == "EVENT-POLARITY"),
+            "{flagged:?}"
+        );
+        assert!(
+            compare(
+                "He did not sign the letter.",
+                "Он не подписал письмо без колебаний.",
+                &[],
+                &m
+            )
+            .is_empty()
+        );
+        // `must be` must not be suppressed by the word `be`.
+        assert!(
+            compare("You must be quiet.", "Вам можно помолчать.", &[], &m)
+                .iter()
+                .any(|f| f.code == "EVENT-MODALITY")
+        );
+        assert!(
+            compare("You must be quiet.", "Вы должны молчать.", &[], &m).is_empty()
+        );
+        // Permission/potential weakenings are caught.
+        for weak in ["Вам вправе уехать.", "Вам желательно уехать."] {
+            assert!(
+                compare("You must leave.", weak, &[], &m)
+                    .iter()
+                    .any(|f| f.code == "EVENT-MODALITY"),
+                "{weak}"
+            );
+        }
+        // Epistemic `must have been` / `должно быть` stays quiet.
+        assert!(
+            compare(
+                "He must have been tired.",
+                "Он, должно быть, устал.",
+                &[],
+                &m
+            )
+            .is_empty()
+        );
+        assert!(
+            compare("You must not leave.", "Вам нельзя уходить.", &[], &m).is_empty()
         );
     }
 }

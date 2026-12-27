@@ -7,11 +7,10 @@ use bookforge_core::entity::merge_scope_entities;
 use bookforge_core::glossary::{GlossaryFormat, merge_scope_terms, select_glossary_for_segments};
 use bookforge_core::providers::default_model_id;
 use bookforge_core::segment::{SEGMENT_UNIT_NAME, build_segments};
-use bookforge_core::style::{merge_style_sheets, render_style_block};
-use bookforge_epub::read_epub;
+use bookforge_epub::read_book;
 use bookforge_llm::{
-    ContextRunConfig, EngineRuntimeSettings, EntityRunConfig, GlossaryRunConfig, StyleRunConfig,
-    TranslationRunConfig, estimate_rendered_primary_requests,
+    ContextRunConfig, EngineRuntimeSettings, EntityRunConfig, GlossaryRunConfig,
+    TranslationRunConfig, estimate_with_advice,
 };
 use clap::Args;
 use std::path::{Path, PathBuf};
@@ -79,6 +78,13 @@ pub struct EstimateArgs {
     /// Style sheet TOML file(s) to include in rendered prompt sizing (read-only).
     #[arg(long = "style")]
     pub style: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub author_style: super::author_style::Options,
+
+    /// Match the explicit Russian genre used by translate.
+    #[arg(long)]
+    pub genre: Option<String>,
 
     /// Entity agreement TOML file(s) to include in rendered prompt sizing (read-only).
     #[arg(long = "entities")]
@@ -163,6 +169,8 @@ pub(crate) struct EstimateOptions<'a> {
     pub(crate) glossary_budget_tokens: usize,
     pub(crate) glossary_format: GlossaryFormat,
     pub(crate) style: &'a [PathBuf],
+    pub(crate) author_style: super::author_style::Options,
+    pub(crate) genre: Option<&'a str>,
     pub(crate) entities: &'a [PathBuf],
     pub(crate) book_id: Option<&'a str>,
     pub(crate) store_path: Option<&'a Path>,
@@ -173,6 +181,7 @@ pub(crate) struct EstimateOptions<'a> {
 /// implementation (read EPUB → segment → render planned prompts → price).
 #[derive(Debug, Clone)]
 pub(crate) struct EstimateResult {
+    pub(crate) author_style: super::author_style::Summary,
     pub(crate) segments: usize,
     pub(crate) primary_requests: usize,
     /// Raw source-prose token estimate across segments (before prompt overhead).
@@ -248,7 +257,7 @@ pub(crate) fn estimate_epub_with_options(
     input: &Path,
     options: &EstimateOptions<'_>,
 ) -> Result<EstimateResult> {
-    let book = read_epub(input)?;
+    let book = read_book(input)?;
     let mut settings = options.profile.resolve();
     if let Some(preset) = options.provider_preset.and_then(|preset| preset.resolve()) {
         settings.apply_provider_preset_runtime(preset.runtime);
@@ -280,18 +289,18 @@ pub(crate) fn estimate_epub_with_options(
         .map(str::to_string)
         .unwrap_or_else(|| default_model_id(options.provider).to_string());
 
-    let readonly_store = options
-        .book_id
-        .filter(|id| !id.trim().is_empty())
-        .and_then(|_| {
-            let db_path = options
-                .store_path
-                .unwrap_or_else(|| Path::new(".bookforge/jobs.sqlite"));
-            db_path
-                .is_file()
-                .then(|| bookforge_store::JobStore::open_read_only(db_path).ok())
-                .flatten()
-        });
+    let readonly_store = (options.book_id.is_some()
+        || bookforge_llm::is_russian_target(options.target_language))
+    .then_some(())
+    .and_then(|_| {
+        let db_path = options
+            .store_path
+            .unwrap_or_else(|| Path::new(".bookforge/jobs.sqlite"));
+        db_path
+            .is_file()
+            .then(|| bookforge_store::JobStore::open_read_only(db_path).ok())
+            .flatten()
+    });
 
     let glossary_run_config = load_readonly_glossary(
         options.glossary,
@@ -303,11 +312,31 @@ pub(crate) fn estimate_epub_with_options(
         options.glossary_budget_tokens,
         &segments,
     )?;
-    let style_run_config = load_readonly_style(
+    let user_styles = load_readonly_style(
         options.style,
         readonly_store.as_ref(),
         options.book_id,
         options.target_language,
+    )?;
+    let genre = options
+        .genre
+        .map(|g| {
+            bookforge_core::BookGenre::parse(g)
+                .ok_or_else(|| anyhow::anyhow!("unknown --genre '{g}'"))
+        })
+        .transpose()?;
+    let style = super::translate::compose_style(
+        options.target_language,
+        options.book_id,
+        genre,
+        Some(super::author_style::Request {
+            book: &book,
+            path: input,
+            source: options.source_language,
+            options: &options.author_style,
+        }),
+        !options.style.is_empty(),
+        user_styles,
     )?;
     let entity_run_config = load_readonly_entities(
         options.entities,
@@ -346,13 +375,17 @@ pub(crate) fn estimate_epub_with_options(
             strict: false,
         },
         context_registry: None,
-        style: style_run_config,
+        style: style.run_config,
         entities: entity_run_config,
         pause_signal: None,
         runtime_settings: Some(runtime_rx),
     };
 
-    let rendered = estimate_rendered_primary_requests(&segments, &run_config, &settings.batch);
+    let (rendered, advice) = estimate_with_advice(&segments, &run_config, &settings.batch);
+    let mut author_style = style.author_style;
+    if advice != bookforge_llm::draft_advice::AdviceStats::default() {
+        author_style.advice = Some(advice);
+    }
     let source_tokens = rendered.source_tokens;
     let input_tokens = rendered.total_input_tokens;
     let prompt_overhead_tokens = input_tokens.saturating_sub(source_tokens);
@@ -405,6 +438,7 @@ pub(crate) fn estimate_epub_with_options(
     );
 
     Ok(EstimateResult {
+        author_style,
         segments: segments.len(),
         primary_requests: rendered.primary_requests,
         source_tokens,
@@ -506,11 +540,11 @@ fn load_readonly_style(
     store: Option<&bookforge_store::JobStore>,
     book_id: Option<&str>,
     target_language: &str,
-) -> Result<Option<StyleRunConfig>> {
+) -> Result<Vec<bookforge_core::StyleSheet>> {
     let mut sheets = Vec::new();
-    if let (Some(store), Some(book_id)) = (store, book_id) {
+    if let Some(store) = store {
         for stored in store
-            .load_active_style_sheets(target_language, Some(book_id), None)
+            .load_active_style_sheets(target_language, book_id, None)
             .unwrap_or_default()
         {
             if let Ok(sheet) = crate::commands::style::parse_style_toml(&stored.content_toml) {
@@ -524,20 +558,7 @@ fn load_readonly_style(
             sheets.push(sheet);
         }
     }
-    let Some(merged) = merge_style_sheets(&sheets) else {
-        return Ok(None);
-    };
-    let rendered_block = render_style_block(Some(&merged));
-    if rendered_block.is_empty() {
-        return Ok(None);
-    }
-    let genre = bookforge_llm::ru_prompts::genre_from_style_block(&rendered_block);
-    Ok(Some(StyleRunConfig {
-        rendered_block,
-        fingerprint: String::new(),
-        genre,
-        sheet: Some(merged),
-    }))
+    Ok(sheets)
 }
 
 fn load_readonly_entities(
@@ -656,6 +677,8 @@ pub async fn run(args: EstimateArgs) -> Result<()> {
         glossary_budget_tokens: args.glossary_budget_tokens,
         glossary_format: args.glossary_format,
         style: &args.style,
+        author_style: args.author_style.clone(),
+        genre: args.genre.as_deref(),
         entities: &args.entities,
         book_id: args.book_id.as_deref(),
         store_path: None,
@@ -664,6 +687,15 @@ pub async fn run(args: EstimateArgs) -> Result<()> {
 
     println!("Input: {}", args.input.display());
     println!("Target: {}", args.language.target);
+    if bookforge_llm::is_russian_target(&args.language.target) {
+        println!("Author style: {}", result.author_style.mode);
+        if let Some(advice) = result.author_style.advice {
+            println!("Draft planner: {}", serde_json::to_string(&advice)?);
+        }
+        if !result.author_style.guidance.is_empty() {
+            println!("Author guidance: {}", result.author_style.guidance);
+        }
+    }
     println!("Provider: {}", effective_provider.provider);
     println!("Model: {}", result.model);
     println!("Profile: {:?}", result.profile);
@@ -1198,6 +1230,8 @@ category = "object"
             glossary_budget_tokens: 800,
             glossary_format: GlossaryFormat::Json,
             style: &[],
+            author_style: Default::default(),
+            genre: None,
             entities: &[],
             book_id: None,
             store_path: None,

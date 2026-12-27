@@ -912,7 +912,14 @@ where
         effective_book_id.as_deref(),
         cli_args.series_id.as_deref(),
         cli_args.genre.as_deref(),
+        Some(crate::commands::author_style::Request {
+            book: &book,
+            path: input,
+            source: config.source_language.as_deref(),
+            options: &cli_args.author_style,
+        }),
     )?;
+    tracing::info!(mode = style.author_style.mode, "resolved author style");
     if bookforge_llm::is_russian_target(&config.target_language) && style.needs_scene_strict {
         context_run_config.strict = true;
     }
@@ -1021,7 +1028,15 @@ where
         && let Some(report) = bookforge_llm::idiom_radar::scan_radar_from_blocks(&book.blocks)
         && !report.hits.is_empty()
     {
-        let cards = bookforge_llm::idiom_radar::calibrate_radar_cards(&provider, &report).await;
+        let mut cards = bookforge_llm::idiom_radar::calibrate_radar_cards(&provider, &report).await;
+        if let Some(sheet) = style.run_config.as_ref().and_then(|run| run.sheet.as_ref()) {
+            cards.retain(|item| {
+                !sheet
+                    .wordplay_and_allusions
+                    .iter()
+                    .any(|card| card.source.eq_ignore_ascii_case(&item.term))
+            });
+        }
         let hints = bookforge_llm::idiom_radar::radar_hints_by_segment(&segments, &cards);
         if !hints.is_empty() {
             let total = hints.len();

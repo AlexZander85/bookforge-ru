@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 pub(crate) static CYR_WORD_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[\p{Cyrillic}]+").expect("valid regex"));
-static WORD_TOKEN_RE: LazyLock<Regex> =
+pub(crate) static WORD_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[^\W\d_]+").expect("valid regex"));
 static ORDINAL_PAIR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(

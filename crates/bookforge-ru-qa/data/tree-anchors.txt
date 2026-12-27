@@ -1,0 +1,98 @@
+body hand arm : рука ладонь
+body eye : глаз
+body face : лицо
+body head : голова
+body finger : палец
+body foot leg : нога ступня
+body lip : губа
+body shoulder : плечо
+body mouth : рот
+body throat : горло
+body ear : ухо
+body heart : сердце
+body hair : волос волосы
+body chest : грудь
+body back : спина
+body nose : нос
+body neck : шея
+body stomach : живот желудок
+body skin : кожа
+body cheek : щека
+body tooth : зуб
+body knee : колено
+body brain : мозг
+body voice : голос
+body body : тело
+body wrist : запястье
+body tongue : язык
+body chin : подбородок
+body elbow : локоть
+body thumb : палец
+body fist : кулак
+body brow eyebrow : бровь
+kin father dad : отец папа
+kin mother mom mum : мать мама
+kin wife : жена супруга
+kin husband : муж супруг
+kin son : сын
+kin daughter : дочь
+kin family : семья
+kin child : ребенок дети
+kin friend : друг подруга
+kin sister : сестра
+kin brother : брат
+kin parent : родитель
+kin aunt : тетя тетка
+kin uncle : дядя
+kin colleague : коллега
+thing car : машина автомобиль
+thing pocket : карман
+thing money : деньги
+thing name : имя
+thing job work : работа
+thing team : команда
+thing company : компания
+thing book : книга
+thing house home : дом
+thing phone : телефон
+thing room : комната
+thing shirt : рубашка
+thing coat : пальто
+thing bag : сумка
+thing place : место
+thing door : дверь
+thing bed : кровать постель
+abstract life : жизнь
+abstract way : путь дорога
+abstract word : слово
+abstract dream : мечта сон
+abstract idea : идея
+abstract thought : мысль
+abstract problem : проблема
+abstract opinion : мнение
+abstract experience : опыт
+abstract memory : память воспоминание
+abstract attention : внимание
+abstract decision : решение
+abstract question : вопрос
+abstract plan : план
+abstract mistake : ошибка
+abstract story : история рассказ
+abstract world : мир
+time day : день днем
+time night : ночь ночью
+time year : год лет
+time morning : утро утром
+time week : неделя
+time evening : вечер вечером
+time month : месяц
+time hour : час
+time minute : минута
+time second : секунда
+time moment : момент мгновение
+time today : сегодня
+time tomorrow : завтра
+time yesterday : вчера
+time later : позже позднее
+time soon : скоро вскоре
+time now : сейчас теперь

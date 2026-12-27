@@ -177,8 +177,28 @@ pub struct RegisterFields {
     pub loanword_policy: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PossessorAdvice {
+    Implicit,
+    Distinct,
+}
+
+impl PossessorAdvice {
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Implicit => "В жесте можно опустить очевидное притяжательное. Сохрани контраст.",
+            Self::Distinct => "Сохрани, чья это часть тела. Не приписывай её действующему лицу.",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceFields {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub possessor_blocks: std::collections::BTreeMap<String, PossessorAdvice>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub citation_blocks: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub narrator_register: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,6 +481,16 @@ pub fn effective_echo_exceptions<'a>(sheet: &'a StyleSheet, section_label: &str)
     }
 }
 
+/// Machine-derived source keys are matchers, never instructions for the model.
+pub fn prompt_refrains(exceptions: &[String]) -> String {
+    exceptions
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.trim_start().starts_with("en:"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Active POV wordplay/allusion cards (POV override wins over sheet-level).
 pub fn effective_wordplay_and_allusions<'a>(
     sheet: &'a StyleSheet,
@@ -541,6 +571,8 @@ pub fn built_in_style_for_target_with_genre(
                 ),
             },
             voice: VoiceFields {
+                possessor_blocks: Default::default(),
+                citation_blocks: Default::default(),
                 narrator_register: Some(
                     "сохраняй голос автора, иронию, грубость и ритм; не смягчай и не канцеляризируй"
                         .to_string(),
@@ -713,6 +745,14 @@ pub fn merge_style_sheets(sheets: &[StyleSheet]) -> Option<StyleSheet> {
         if let Some(value) = sheet.voice.narrator_register.as_ref() {
             merged.voice.narrator_register = Some(value.clone());
         }
+        merged
+            .voice
+            .citation_blocks
+            .extend(sheet.voice.citation_blocks.iter().cloned());
+        merged
+            .voice
+            .possessor_blocks
+            .extend(sheet.voice.possessor_blocks.clone());
         if let Some(value) = sheet.voice.preserve_anglicisms {
             merged.voice.preserve_anglicisms = Some(value);
         }
@@ -833,6 +873,8 @@ fn has_content(s: &StyleSheet) -> bool {
         loanword_policy,
     } = &s.register;
     let VoiceFields {
+        possessor_blocks: _,
+        citation_blocks: _,
         narrator_register,
         preserve_anglicisms,
         target_audience,
@@ -933,11 +975,9 @@ pub fn render_style_block(merged: Option<&StyleSheet>) -> String {
     }
     if sheet.strict_echo_guard == Some(true) {
         let mut line = "Strict echo guard: on".to_string();
-        if !sheet.echo_exceptions.is_empty() {
-            line.push_str(&format!(
-                "; intentional refrains kept: {}",
-                sheet.echo_exceptions.join(", ")
-            ));
+        let visible = prompt_refrains(&sheet.echo_exceptions);
+        if !visible.is_empty() {
+            line.push_str(&format!("; intentional refrains kept: {visible}"));
         }
         out.push_str(&line);
         out.push_str(".\n");

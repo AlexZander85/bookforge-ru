@@ -1324,16 +1324,31 @@ pub(crate) fn render_prompt(
     mode: TranslationMode,
     context_pairs: &[CompletedContext],
 ) -> Result<crate::prompt::Rendered> {
+    render_prompt_with_advice(template, segment, config, mode, context_pairs)
+        .map(|(prompt, _)| prompt)
+}
+
+pub(crate) fn render_prompt_with_advice(
+    template: &PromptTemplate,
+    segment: &Segment,
+    config: &TranslationRunConfig,
+    mode: TranslationMode,
+    context_pairs: &[CompletedContext],
+) -> Result<(crate::prompt::Rendered, crate::draft_advice::AdviceStats)> {
     let (glossary_json, glossary_prose) = glossary_for_segment(config, &segment.id.0);
     let mut extra = prompt_extra_for_segment(config, &segment.id.0);
-    crate::draft_advice::append_notes(
+    let stats = crate::draft_advice::append_notes(
         &mut extra,
         config,
-        segment
-            .source
-            .blocks
-            .iter()
-            .map(|b| (b.kind.as_str(), b.text.as_str(), segment.id.0.as_str())),
+        &segment.metadata.section_label(),
+        segment.source.blocks.iter().map(|b| {
+            (
+                b.kind.as_str(),
+                b.text.as_str(),
+                segment.id.0.as_str(),
+                b.block_id.0.as_str(),
+            )
+        }),
     );
     let context_block = render_context_pairs(context_pairs);
     let mut vars = Substitutions::new();
@@ -1459,7 +1474,7 @@ pub(crate) fn render_prompt(
         style_hint,
         config.style.as_ref().and_then(|s| s.genre),
     );
-    Ok(rendered)
+    Ok((rendered, stats))
 }
 
 pub(crate) fn prompt_extra_for_segment(config: &TranslationRunConfig, segment_id: &str) -> String {

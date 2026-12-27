@@ -220,6 +220,8 @@ impl BookBibleStyle {
                 loanword_policy: clean_opt(self.loanword_policy.clone()),
             },
             voice: VoiceFields {
+                possessor_blocks: Default::default(),
+                citation_blocks: Default::default(),
                 narrator_register: clean_opt(self.narrator_register.clone()),
                 preserve_anglicisms: self.preserve_anglicisms,
                 target_audience: clean_opt(self.target_audience.clone()),
@@ -1137,7 +1139,7 @@ fn digest_for_target(
     // the shared `bookforge_ru_qa::idiom_allusion_radar` scanner (no duplicated
     // implementation in this crate).
     if let Some(report) = crate::idiom_radar::scan_radar_from_blocks(&translatable_blocks) {
-        let radar = report.format_for_bible(2_400);
+        let radar = crate::idiom_radar::global_digest(&report, 2_400);
         if !radar.trim().is_empty() {
             out.push_str("=== Pre-flight Idiom, Allusion & Neologism Radar ===\n");
             out.push_str(&radar);

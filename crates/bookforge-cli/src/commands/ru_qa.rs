@@ -172,7 +172,7 @@ fn parse_style_threshold(raw: &str) -> std::result::Result<f64, String> {
     Ok(value)
 }
 
-fn block_text(block: &Block) -> String {
+pub(super) fn block_text(block: &Block) -> String {
     block
         .text_runs
         .iter()
@@ -219,7 +219,7 @@ fn load_ru_syntax(explicit: Option<&Path>) -> Option<RuSyntaxChecker> {
     None
 }
 
-fn load_en_syntax(explicit: Option<&Path>) -> Option<bookforge_ru_qa::ensyntax::Parser> {
+pub(super) fn load_en_syntax(explicit: Option<&Path>) -> Option<bookforge_ru_qa::ensyntax::Parser> {
     if let Some(p) = resolve_model_path(explicit, "en-syntax.bin") {
         return bookforge_ru_qa::ensyntax::Parser::from_path(p).ok();
     }
@@ -474,6 +474,14 @@ fn run_index_bible(
 
     let candidates = index_en_candidates(&full_text, &morph, min_count, lowercase_min, max_items);
     let en_parser = load_en_syntax(en_syntax_model);
+    let plan = super::author_style::plan(&book, &morph, en_parser.as_ref(), min_count, max_items);
+    println!(
+        "Semantic plan: {} words, {} passages, {} voices, {} candidates",
+        plan.words,
+        plan.scenes.len(),
+        plan.voices.len(),
+        plan.candidates.len()
+    );
 
     let verifications = if let Some(bp) = bible_path {
         let b = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
@@ -524,10 +532,29 @@ fn run_index_bible(
     }
 
     if let Some(out) = json_out {
+        let mut senses = Vec::new();
+        let mut readings = Vec::new();
+        for (index, block) in book.blocks.iter().enumerate() {
+            let clean = bookforge_core::marker::strip_marker_tokens(&block_text(block));
+            for reading in bookforge_ru_qa::idiom_sense::spectrum::scan(
+                &clean,
+                bookforge_ru_qa::idiom_sense::EMBEDDED,
+            ) {
+                readings.push(serde_json::json!({"block":index,"decision":reading}));
+            }
+            for decision in bookforge_ru_qa::idiom_sense::scan(&clean) {
+                senses.push(serde_json::json!({"block":index,"decision":decision}));
+            }
+        }
         let payload = serde_json::json!({
             "source": source.display().to_string(),
             "en_syntax_active": en_parser.is_some(),
+            "idiom_syntax_embedded": bookforge_ru_qa::idiom_sense::EMBEDDED,
+            "idiom_senses": senses,
+            "idiom_readings": readings,
             "candidates": candidates,
+            "semantic_plan": plan,
+            "draft_cues": plan.guidance(),
             "gender_verifications": verifications,
         });
         fs::write(out, serde_json::to_string_pretty(&payload)?)?;
@@ -1360,7 +1387,7 @@ fn syntax_hint_route(code: &str, severity: Severity, automatic: bool) -> Option<
         return None;
     }
     match (code, automatic) {
-        ("SYN-CLAUSE-GAP", true) => Some(PatchRoute::DeepSeek),
+        ("SYN-CLAUSE-GAP", true) | ("OMIT-SIZE-OUTLIER", _) => Some(PatchRoute::DeepSeek),
         ("SYN-HEAVY-TREE", true) => Some(PatchRoute::Ignore),
         ("SYN-CLAUSE-GAP" | "SYN-HEAVY-TREE", false) => Some(PatchRoute::Helium),
         _ => None,
@@ -1411,6 +1438,7 @@ fn route_finding_code(code: &str, severity: Severity, is_nonfiction: bool) -> Pa
         | "DRIFT-NEG-ADD"
         | "DRIFT-MODAL-OBLIG"
         | "DRIFT-MODAL-RECOM"
+        | "OMIT-SIZE-OUTLIER"
         | "semantic_mismatch" => PatchRoute::DeepSeek,
         _ if severity == Severity::Error => PatchRoute::DeepSeek,
         _ => PatchRoute::Ignore,
@@ -2146,6 +2174,125 @@ fn flagged_block_priority(flagged: &FlaggedBlock) -> u8 {
     priority
 }
 
+fn should_rewrite_whole_block(total_sentences: usize, flagged_sentences: usize) -> bool {
+    (total_sentences == 2 && flagged_sentences >= 2)
+        || (total_sentences >= 3 && flagged_sentences * 2 >= total_sentences)
+}
+
+const SUBSTANTIVE_PREFIXES: &[&str] = &["EVENT-", "DRIFT-", "CALQUE-", "SYN-", "GLOSSARY-"];
+const SUBSTANTIVE_CODES: &[&str] = &[
+    "OMIT-SIZE-OUTLIER",
+    "NUMBER-MISSING",
+    "SCRIPT-MIXED",
+    "SCRIPT-LATIN",
+    "PROMPT-LEAK",
+    "CHAT-ARTIFACT",
+    "PAIR-GENDER-SLIP",
+    "ADDRESSEE-GENDER-SLIP",
+    "gender_slip",
+    "semantic_mismatch",
+];
+const NOISE_STYLE_PREFIXES: &[&str] = &["TYPO-"];
+const NOISE_STYLE_CODES: &[&str] = &[
+    "SPELL-UNKNOWN",
+    "RHYTHM-MONOTONOUS",
+    "RU-ASPECT-HINT",
+    "COGNATE-REPEAT",
+    "TERM-CASE-DRIFT",
+    "RU-COLLOCATION",
+    "TRANSLATIONESE-RISK",
+];
+
+fn is_substantive_escalation_code(code: &str) -> bool {
+    if NOISE_STYLE_PREFIXES.iter().any(|p| code.starts_with(p))
+        || NOISE_STYLE_CODES.contains(&code)
+    {
+        return false;
+    }
+    SUBSTANTIVE_PREFIXES.iter().any(|p| code.starts_with(p))
+        || SUBSTANTIVE_CODES.contains(&code)
+}
+
+fn issue_code(issue: &str) -> Option<&str> {
+    let trimmed = issue.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return Some(&rest[..end]);
+    }
+    if trimmed.starts_with("Gender mismatch")
+        || trimmed.starts_with("First-person gender mismatch")
+    {
+        return Some("gender_slip");
+    }
+    if trimmed.starts_with("semantic-judge:") {
+        return Some("semantic_mismatch");
+    }
+    None
+}
+
+fn issue_snippet(issue: &str) -> &str {
+    issue
+        .rsplit_once(": ")
+        .map(|(_, snippet)| snippet.trim())
+        .unwrap_or("")
+}
+
+fn flagged_sentence_count(issues: &[String], target: &str, morph: &MorphEngine) -> usize {
+    let sentences = morph.split_sentences_ru(target);
+    if sentences.is_empty() {
+        return 0;
+    }
+    let mut flagged: HashSet<usize> = HashSet::new();
+    for issue in issues {
+        let Some(code) = issue_code(issue) else {
+            continue;
+        };
+        if !is_substantive_escalation_code(code) {
+            continue;
+        }
+        let snippet = issue_snippet(issue);
+        let matched = if snippet.is_empty() {
+            None
+        } else {
+            let needle: String = snippet.chars().take(24).collect();
+            sentences
+                .iter()
+                .position(|sentence| sentence.contains(&needle) || sentence.contains(snippet))
+                .or_else(|| {
+                    let word = snippet
+                        .split_whitespace()
+                        .find(|word| word.chars().filter(|c| c.is_alphabetic()).count() >= 4)?;
+                    sentences.iter().position(|sentence| sentence.contains(word))
+                })
+        };
+        let index = matched.unwrap_or_else(|| {
+            (0..sentences.len())
+                .find(|index| !flagged.contains(index))
+                .unwrap_or(0)
+        });
+        flagged.insert(index);
+    }
+    flagged.len().min(sentences.len())
+}
+
+fn has_structural_escalation_code(issues: &[String]) -> bool {
+    issues.iter().any(|issue| {
+        issue_code(issue).is_some_and(|code| {
+            matches!(code.split('-').next(), Some("SYN" | "EVENT" | "CALQUE"))
+        })
+    })
+}
+
+fn should_promote_escalated_to_helium(
+    helium_len: usize,
+    max_helium_batches: usize,
+    already_helium: bool,
+    has_structural_code: bool,
+) -> bool {
+    !already_helium && has_structural_code && helium_len < max_helium_batches
+}
+
 fn flagged_block_style_debt(flagged: &FlaggedBlock) -> usize {
     flagged
         .issues_summary
@@ -2499,13 +2646,21 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         }
     }
 
-    let mut literary_notes = literary::analyze(&blocks, &bible, &morph);
     let style_hints = !options.is_nonfiction
         && !bible
             .style_sheet
             .as_ref()
             .and_then(|s| s.genre)
             .is_some_and(|g| g.is_nonfiction());
+    let (mut literary_notes, style_windows) =
+        literary::analyze(&blocks, &bible, &morph, !style_hints);
+    // Keep distributional signals outside all provider queues.
+    findings.extend(literary::local_findings(&blocks, &style_windows));
+    let edit_guard = bookforge_ru_qa::literary::guard::Guard {
+        morph: &morph,
+        terms: &bible.glossary,
+        names: &bible.name_pairs,
+    };
     let radar_hints: Vec<(String, String)> =
         bookforge_llm::idiom_radar::scan_radar_from_blocks(&src_book.blocks)
             .map(|report| {
@@ -2539,10 +2694,29 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
             };
             style_card.push_str(&format!("\nSpeaker ({source}): {speaker}"));
         }
-        let source_lower = block.source.to_lowercase();
-        if let Some((term, hint)) = radar_hints
-            .iter()
-            .find(|(term, _)| !term.is_empty() && source_lower.contains(term.as_str()))
+        let clean = bookforge_core::marker::strip_marker_tokens(&block.source);
+        let source_lower = clean.to_lowercase();
+        let local = bookforge_ru_qa::idiom_sense::spectrum::best(
+            &clean,
+            bookforge_ru_qa::idiom_sense::EMBEDDED,
+        );
+        let matched = local
+            .as_ref()
+            .map(|d| (d.label, d.hint.as_str()))
+            .or_else(|| {
+                radar_hints.iter().find_map(|(term, hint)| {
+                    (!term.is_empty()
+                        && source_lower.contains(term.as_str())
+                        && bookforge_ru_qa::idiom_sense::spectrum::policy(term).is_none())
+                    .then_some((term.as_str(), hint.as_str()))
+                })
+            });
+        if let Some((term, hint)) = matched
+            && !bible.style_sheet.as_ref().is_some_and(|sheet| {
+                bookforge_core::style::effective_wordplay_and_allusions(sheet, &block.section_label)
+                    .iter()
+                    .any(|card| card.source.eq_ignore_ascii_case(term))
+            })
         {
             style_card.push_str(&format!("\nIdiom/allusion radar: [{term}] → {hint}"));
             findings.push(ReviewFinding {
@@ -2551,7 +2725,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 kind: "IDIOM-RADAR".to_string(),
                 severity: "low".to_string(),
                 message: format!("Idiom/allusion radar candidate [{term}] → {hint}"),
-                snippet: term.clone(),
+                snippet: term.to_owned(),
                 suggested_translation: None,
                 reviewer_model: "bookforge-ru-qa/idiom-radar".to_string(),
             });
@@ -2668,7 +2842,9 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 }
                 PatchRoute::Ignore => {}
             }
-            if !matches!(syntax_route, Some(PatchRoute::Ignore)) {
+            let suppress_block_issue =
+                f.code == "OMIT-SIZE-OUTLIER" && finding_codes.contains("SYN-CLAUSE-GAP");
+            if !matches!(syntax_route, Some(PatchRoute::Ignore)) && !suppress_block_issue {
                 block_issues[block_index]
                     .push(format!("[{}] {}: {}", f.code, f.message, f.snippet));
             }
@@ -2893,6 +3069,22 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 .unwrap_or(echo.snippet.as_str())
                 .to_lowercase();
             let normalized_word = word.replace('ё', "е");
+            if blocks[a].section_label == *label
+                && blocks[b].section_label == *label
+                && bookforge_ru_qa::literary::motifs::mirrored_block_echo(
+                    [
+                        blocks[a].source.as_str(),
+                        blocks[b].source.as_str(),
+                        blocks[c].source.as_str(),
+                    ],
+                    texts,
+                    allowed,
+                    &normalized_word,
+                    &morph,
+                )
+            {
+                continue;
+            }
             let exempt = allowed.iter().any(|allowed_word| {
                 allowed_word.trim().to_lowercase().replace('ё', "е") == normalized_word
             }) || normalized_word.is_empty();
@@ -3275,9 +3467,37 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
         });
     }
 
+    let target_tokens = options
+        .patch_batch_token_target
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_PATCH_BATCH_TARGET_TOKENS);
+    let max_helium_batches = resolve_max_patch_batches();
+
     for (block_index, block) in blocks.iter().enumerate() {
         let has_src_tgt = !block.source.trim().is_empty() && !block.target.trim().is_empty();
         if options.do_patch && has_src_tgt {
+            let total_sentences = morph.split_sentences_ru(&block.target).len();
+            let flagged_sentences =
+                flagged_sentence_count(&block_issues[block_index], &block.target, &morph);
+            if should_rewrite_whole_block(total_sentences, flagged_sentences) {
+                block_issues[block_index].insert(
+                    0,
+                    format!(
+                        "[REWRITE-WHOLE-BLOCK] {flagged_sentences}/{total_sentences} предложений с содержательными дефектами — перепиши абзац целиком, устранив все пункты ниже и сохранив смысл, маркеры и стиль."
+                    ),
+                );
+                let structural = has_structural_escalation_code(&block_issues[block_index]);
+                if should_promote_escalated_to_helium(
+                    helium_queue.len(),
+                    max_helium_batches,
+                    block_he_flag[block_index],
+                    structural,
+                ) {
+                    block_he_flag[block_index] = true;
+                } else if !block_he_flag[block_index] && !block_ds_flag[block_index] {
+                    block_ds_flag[block_index] = true;
+                }
+            }
             if block_he_flag[block_index] {
                 helium_queue.push(FlaggedBlock {
                     block_index,
@@ -3296,12 +3516,6 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
 
     // Checkpoint audit + decision-2 findings into SQLite BEFORE any LLM patching.
     let mut saved = save_editorial_findings_snapshot(&store_path, &job_id_owned, &findings).await?;
-
-    let target_tokens = options
-        .patch_batch_token_target
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_PATCH_BATCH_TARGET_TOKENS);
-    let max_helium_batches = resolve_max_patch_batches();
 
     if options.do_patch {
         let spell_count = if options.enable_spell_batch {
@@ -3803,6 +4017,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                 let block = &blocks[flagged_block.block_index];
                 let mut block_verdicts: HashMap<(String, String), bookforge_llm::JudgeVerdict> =
                     HashMap::new();
+                let mut locally_held = false;
                 for patch in &patches {
                     if let Some(verdict) = verdicts.get(&(
                         block.block_id.clone(),
@@ -3810,11 +4025,13 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         patch.fixed_ru.clone(),
                     )) {
                         if let Some(reason) = literary::review_reason(
-                            &block.target,
+                            block,
+                            &edit_guard,
                             patch,
                             verdict,
                             options.min_confidence,
                         ) {
+                            locally_held = true;
                             findings.push(literary::held(block, reason));
                             continue;
                         }
@@ -3857,6 +4074,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         &block.target,
                         &applied.text,
                     )
+                    .or_else(|| edit_guard.regression(&block.source, &block.target, &applied.text))
                 {
                     findings.push(literary::held(block, reason));
                     continue;
@@ -3885,6 +4103,7 @@ pub(crate) async fn run_review_job_with_providers<P: LlmProvider, Q: LlmProvider
                         text: applied.text,
                     });
                 } else if is_fast_queue
+                    && !locally_held
                     && escalated_to_helium.len() < 12
                     && should_escalate_to_helium(flagged_block)
                 {
@@ -4380,8 +4599,15 @@ fn run_epub_audit(
     let tgt_book = bookforge_epub::read_book(target)
         .with_context(|| format!("reading {}", target.display()))?;
 
+    let mut literary_names = Vec::new();
     let (glossary, characters, narrator_gender) = if let Some(bp) = bible_path {
         let b = LegacyBible::load_json(bp).map_err(|e| anyhow::anyhow!(e))?;
+        literary_names.extend(
+            b.characters
+                .iter()
+                .filter(|c| !c.name_en.trim().is_empty() && !c.name_ru.trim().is_empty())
+                .map(|c| (c.name_en.clone(), c.name_ru.clone())),
+        );
         let chars: Vec<(String, String)> = b
             .characters
             .iter()
@@ -4561,7 +4787,19 @@ fn run_epub_audit(
     );
 
     if let Some(out_path) = json_out {
-        let payload = serde_json::to_string_pretty(&passport)?;
+        let mut report = serde_json::to_value(&passport)?;
+        if aligned && coverage.order_preserved != Some(false) {
+            let windows = literary::epub_windows(
+                &src_book,
+                &src_texts,
+                &tgt_texts,
+                &literary_names,
+                is_nonfiction,
+                &morph,
+            );
+            report["literary_windows"] = serde_json::to_value(windows)?;
+        }
+        let payload = serde_json::to_string_pretty(&report)?;
         fs::write(out_path, payload)?;
         println!("  passport saved to {}", out_path.display());
     }
@@ -5087,6 +5325,34 @@ mod review_job_tests {
     }
 
     #[tokio::test]
+    async fn literary_window_saves_a_local_hint_without_proposals() {
+        let en = "Wait now. Every morning the captain checked each door and carefully wrote down everything that had happened during his watch. ".repeat(6);
+        let ru = "Постой же. Каждое утро капитан проверял все двери и старательно записывал всё, что происходило за время его ночного дежурства. ".repeat(6);
+        let flat = "Каждое утро капитан внимательно проверял двери перед началом очередной вахты. Потом он подробно описывал в журнале события минувшей ночной смены. ".repeat(6);
+        let mut translations = [ru.as_str(); 6];
+        translations[5] = &flat;
+        let (fixture, store) = setup_job("Russian", None, &[en.as_str(); 6], &translations);
+        let provider = ScriptedReviewProvider::new("yes");
+        let mut opts = options();
+        opts.do_patch = false;
+        opts.do_semantic = false;
+        opts.enable_spell_batch = false;
+        let report =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", opts)
+                .await
+                .unwrap();
+        let saved = findings(&store, &fixture.job_id);
+        let warning = saved
+            .iter()
+            .find(|f| f.kind == "editorial_ruqa_rhythm_flat")
+            .expect("window-level rhythm finding");
+        assert_eq!(warning.block_id.as_ref(), fixture.block_ids.last());
+        assert!(warning.suggested_translation.is_none());
+        assert!(report.applied_patches.is_empty());
+        assert!(provider.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn literary_classifier_only_saves_advice() {
         let (fixture, store) = setup_job(
             "Russian",
@@ -5191,6 +5457,22 @@ mod review_job_tests {
         assert!(
             select_decision_indices(&blocks, &[false; 5], DecisionScope::Targeted, 0).is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn literary_guard_holds_modal_loss_after_positive_vote() {
+        let (fixture, store) =
+            setup_job("Russian", None, &["He must leave."], &["Он должен уйти."]);
+        let provider = ScriptedReviewProvider::new("no")
+            .with_proposal(r#"{"patches":[{"bad_ru":"должен","fixed_ru":"может","reason":"style","category":"style"}]}"#)
+            .with_verdict(r#"{"approved":true,"confidence":0.99,"reason":"ok"}"#);
+        let result =
+            run_review_job_with_provider(&store, &fixture.job_id, &provider, "local", options())
+                .await
+                .unwrap();
+        assert!(result.applied_patches.is_empty());
+        assert!(findings(&store, &fixture.job_id)
+            .iter().any(|f| f.kind=="editorial_ruqa_patch_held" && f.message.contains("модальности")));
     }
 
     #[tokio::test]
@@ -5793,7 +6075,7 @@ mod review_job_tests {
 
     impl DecisionStub {
         fn start(status: &'static str, body: &'static str) -> Self {
-            use std::io::{Read, Write};
+            use std::io::{BufRead, BufReader, Read, Write};
             use std::net::TcpListener;
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -5808,10 +6090,29 @@ mod review_job_tests {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ =
-                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                            let mut buf = [0u8; 4096];
-                            let _ = stream.read(&mut buf);
+                            // Windows may propagate nonblocking mode from the polling listener.
+                            stream.set_nonblocking(false).expect("blocking request");
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .expect("request timeout");
+                            // Closing a socket with unread POST data can cause a reset and retry.
+                            let mut reader = BufReader::new(&stream);
+                            let mut length = 0;
+                            for header in reader.by_ref().lines() {
+                                let header = header.expect("request header");
+                                if header.is_empty() {
+                                    break;
+                                }
+                                if let Some((key, value)) = header.split_once(':')
+                                    && key.eq_ignore_ascii_case("content-length")
+                                {
+                                    length = value.trim().parse::<u64>().expect("request length");
+                                }
+                            }
+                            let received =
+                                std::io::copy(&mut reader.take(length), &mut std::io::sink())
+                                    .expect("drain request");
+                            assert_eq!(received, length);
                             hits_bg.fetch_add(1, Ordering::SeqCst);
                             let response = format!(
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5851,6 +6152,27 @@ mod review_job_tests {
                 let _ = handle.join();
             }
         }
+    }
+
+    #[test]
+    fn f35_decision_stub_waits_for_split_request() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+        let stub = DecisionStub::start("200 OK", "{}");
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", stub.port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        socket.write_all(b"POST / HTTP/1.1\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        socket.write_all(b"Content-Length: 2\r\n\r\n{").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(stub.hits(), 0);
+        socket.write_all(b"}").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(stub.hits(), 1);
     }
 
     #[tokio::test]
@@ -6325,6 +6647,130 @@ mod review_job_tests {
             syntax_hint_route("STYLE-CRUTCH", Severity::Hint, true),
             None
         );
+    }
+
+    #[test]
+    fn cal05_omit_size_outlier_hint_routes_to_deepseek() {
+        for automatic in [true, false] {
+            assert_eq!(
+                syntax_hint_route("OMIT-SIZE-OUTLIER", Severity::Hint, automatic),
+                Some(PatchRoute::DeepSeek),
+                "automatic={automatic}"
+            );
+        }
+        assert_eq!(
+            syntax_hint_route("OMIT-SIZE-OUTLIER", Severity::Warning, true),
+            None
+        );
+        assert_eq!(
+            route_finding_code("OMIT-SIZE-OUTLIER", Severity::Hint, false),
+            PatchRoute::DeepSeek
+        );
+        assert!(bookforge_ru_qa::syntax_parity::omit_size_outlier(
+            "He walked into the room. He sat down by the window.",
+            "Он вошёл."
+        ));
+        assert!(!bookforge_ru_qa::syntax_parity::omit_size_outlier(
+            "He walked into the room.",
+            "Он вошёл в комнату."
+        ));
+        assert!(!bookforge_ru_qa::syntax_parity::omit_size_outlier(
+            "He walked into the room and sat down by the window. She watched him silently from the doorway.",
+            "Он вошёл в комнату и сел у окна. Она молча наблюдала за ним от двери."
+        ));
+    }
+
+    #[test]
+    fn esc01_paragraph_escalation_matrix_and_cap_guard() {
+        for (total, flagged, expected) in [
+            (0, 0, false),
+            (1, 1, false),
+            (2, 1, false),
+            (2, 2, true),
+            (3, 1, false),
+            (3, 2, true),
+            (4, 1, false),
+            (4, 2, true),
+            (5, 2, false),
+            (5, 3, true),
+        ] {
+            assert_eq!(
+                should_rewrite_whole_block(total, flagged),
+                expected,
+                "total={total} flagged={flagged}"
+            );
+        }
+        for code in [
+            "EVENT-POLARITY",
+            "DRIFT-NEG-DROP",
+            "CALQUE-ABSTRACT",
+            "SYN-CASE-GOV",
+            "GLOSSARY-MISSING",
+            "OMIT-SIZE-OUTLIER",
+            "NUMBER-MISSING",
+            "SCRIPT-MIXED",
+            "SCRIPT-LATIN",
+            "PROMPT-LEAK",
+            "CHAT-ARTIFACT",
+            "PAIR-GENDER-SLIP",
+            "ADDRESSEE-GENDER-SLIP",
+            "gender_slip",
+            "semantic_mismatch",
+        ] {
+            assert!(is_substantive_escalation_code(code), "{code}");
+        }
+        for code in [
+            "SPELL-UNKNOWN",
+            "RHYTHM-MONOTONOUS",
+            "RU-ASPECT-HINT",
+            "COGNATE-REPEAT",
+            "TERM-CASE-DRIFT",
+            "RU-COLLOCATION",
+            "TRANSLATIONESE-RISK",
+            "TYPO-01",
+            "TYPO-02",
+        ] {
+            assert!(!is_substantive_escalation_code(code), "{code}");
+        }
+        let morph = MorphEngine::bundled().expect("morph");
+        let target = "Он пришёл домой. Он ушёл в сад. Он остался там.";
+        let issues = vec![
+            "[SYN-CASE-GOV] Agreement mismatch: Он пришёл домой.".to_string(),
+            "[SPELL-UNKNOWN] Lowercase word: ушёл".to_string(),
+            "[RHYTHM-MONOTONOUS] Monotonous rhythm: x".to_string(),
+            "[EVENT-POLARITY] Check negation: Он ушёл в сад.".to_string(),
+            "Gender mismatch for Вашти (expected female, verb 'сказал')".to_string(),
+        ];
+        let flagged = flagged_sentence_count(&issues, target, &morph);
+        assert_eq!(flagged, 3, "only substantive issues map to sentences");
+        assert!(should_rewrite_whole_block(3, flagged));
+        let noise_only = vec![
+            "[SPELL-UNKNOWN] Lowercase word: ушёл".to_string(),
+            "[RHYTHM-MONOTONOUS] Monotonous rhythm: x".to_string(),
+            "[TYPO-01] typography".to_string(),
+            "[RU-ASPECT-HINT] aspect".to_string(),
+            "[COGNATE-REPEAT] repeat".to_string(),
+        ];
+        assert_eq!(flagged_sentence_count(&noise_only, target, &morph), 0);
+        assert!(has_structural_escalation_code(&issues));
+        let non_structural = vec!["[DRIFT-NEG-DROP] EN sentence 1".to_string()];
+        assert!(!has_structural_escalation_code(&non_structural));
+        // Cap guard: promotions never push helium_queue past max_helium_batches.
+        let max_helium_batches = 3;
+        let mut helium_queue_len = 0usize;
+        for _ in 0..10 {
+            if should_promote_escalated_to_helium(
+                helium_queue_len,
+                max_helium_batches,
+                false,
+                true,
+            ) {
+                helium_queue_len += 1;
+            }
+        }
+        assert_eq!(helium_queue_len, max_helium_batches);
+        assert!(!should_promote_escalated_to_helium(0, 3, true, true));
+        assert!(!should_promote_escalated_to_helium(0, 3, false, false));
     }
 
     #[test]

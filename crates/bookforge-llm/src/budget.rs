@@ -14,10 +14,10 @@ use bookforge_core::{
 use crate::{
     ContextRegistry, PromptLibrary, Rendered, TranslationRunConfig,
     batch::{
-        BatchMode, build_translation_batches, rendering::render_batch_prompt,
+        BatchMode, build_translation_batches, rendering::render_with_advice,
         repack_batches_for_prompt_overhead,
     },
-    scheduler::{TranslationMode, render_context_pairs, render_prompt, select_mode},
+    scheduler::{TranslationMode, render_context_pairs, render_prompt_with_advice, select_mode},
 };
 
 /// Estimated prompt tokens of a rendered request: system scaffold plus user
@@ -66,12 +66,21 @@ pub fn estimate_rendered_primary_requests(
     config: &TranslationRunConfig,
     batch_config: &BatchConfig,
 ) -> RenderedPrimaryEstimate {
+    estimate_with_advice(segments, config, batch_config).0
+}
+
+pub fn estimate_with_advice(
+    segments: &[Segment],
+    config: &TranslationRunConfig,
+    batch_config: &BatchConfig,
+) -> (RenderedPrimaryEstimate, crate::draft_advice::AdviceStats) {
+    let mut stats = crate::draft_advice::AdviceStats::default();
     let source_tokens = segments
         .iter()
         .map(|segment| segment.source.token_estimate as u64)
         .sum::<u64>();
     if segments.is_empty() {
-        return RenderedPrimaryEstimate::default();
+        return (RenderedPrimaryEstimate::default(), stats);
     }
 
     let library = PromptLibrary::global();
@@ -132,7 +141,23 @@ pub fn estimate_rendered_primary_requests(
                     .unwrap_or_default(),
                 None => String::new(),
             };
-            if let Ok(rendered) = render_batch_prompt(batch, config, library, &context_block, 0) {
+            let label = batch
+                .items
+                .iter()
+                .find_map(|item| segments_by_id.get(item.segment_id.0.as_str()))
+                .filter(|_| crate::draft_advice::planned(config))
+                .map(|s| s.metadata.section_label());
+            if let Ok((rendered, advice)) = render_with_advice(
+                batch,
+                config,
+                library,
+                &context_block,
+                0,
+                None,
+                label.as_deref(),
+                None,
+            ) {
+                stats.add(advice);
                 system_tokens =
                     system_tokens.saturating_add(estimate_tokens(&rendered.system) as u64);
                 user_tokens = user_tokens.saturating_add(estimate_tokens(&rendered.user) as u64);
@@ -167,7 +192,10 @@ pub fn estimate_rendered_primary_requests(
                 .as_ref()
                 .map(|reg| reg.snapshot_context_for(&segment.id, non_strict_context))
                 .unwrap_or_default();
-            if let Ok(rendered) = render_prompt(template, segment, config, mode, &pairs) {
+            if let Ok((rendered, advice)) =
+                render_prompt_with_advice(template, segment, config, mode, &pairs)
+            {
+                stats.add(advice);
                 system_tokens =
                     system_tokens.saturating_add(estimate_tokens(&rendered.system) as u64);
                 user_tokens = user_tokens.saturating_add(estimate_tokens(&rendered.user) as u64);
@@ -182,14 +210,17 @@ pub fn estimate_rendered_primary_requests(
         }
     }
 
-    RenderedPrimaryEstimate {
-        primary_requests,
-        source_tokens,
-        system_tokens,
-        user_tokens,
-        total_input_tokens: system_tokens.saturating_add(user_tokens),
-        output_envelope_tokens,
-    }
+    (
+        RenderedPrimaryEstimate {
+            primary_requests,
+            source_tokens,
+            system_tokens,
+            user_tokens,
+            total_input_tokens: system_tokens.saturating_add(user_tokens),
+            output_envelope_tokens,
+        },
+        stats,
+    )
 }
 
 #[cfg(test)]

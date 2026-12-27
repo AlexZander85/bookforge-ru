@@ -1569,6 +1569,277 @@ fn draft_radar_shared_once_and_budgeted_across_batch_modes() {
 }
 
 #[test]
+fn planned_advice_selects_by_evidence_and_keeps_user_guards() {
+    use bookforge_core::style::PossessorAdvice;
+    let mut cfg = test_run_config();
+    cfg.target_language = "Russian".into();
+    let mut sheet =
+        bookforge_core::style::built_in_style_for_target_with_genre("ru", None).unwrap();
+    sheet
+        .voice
+        .possessor_blocks
+        .insert("b".into(), PossessorAdvice::Distinct);
+    cfg.style = Some(crate::StyleRunConfig {
+        rendered_block: bookforge_core::render_style_block(Some(&sheet)),
+        fingerprint: bookforge_core::style::style_fingerprint(Some(&sheet)),
+        genre: None,
+        sheet: Some(sheet),
+    });
+    let pad = "Rain fell on the roof. ".repeat(180);
+    let render = |config: &crate::TranslationRunConfig, text: &str| {
+        let mut extra = String::new();
+        let repeated = "Gareth sips his tea. Gareth bites his biscuit. Gareth sips his tea.";
+        let stats = crate::draft_advice::append_notes(
+            &mut extra,
+            config,
+            "chapter",
+            [
+                ("paragraph", repeated, "first", "a"),
+                ("paragraph", text, "second", "b"),
+                ("paragraph", repeated, "third", "c"),
+                ("heading", &pad[..2700], "end", "d"),
+            ]
+            .into_iter(),
+        );
+        assert!(extra.len() <= 230);
+        (extra, stats)
+    };
+    let text = "He touched her cheek.";
+    cfg.prompt_version = "batch_v5_enru_3a3d92db_n8ef57352_lit1_ctx1_sense2".into();
+    let old = render(&cfg, text).0;
+    assert!(!old.contains("Сохрани, чья"));
+    for v in [
+        "batch_v5_enru_3a3d92db_n8ef57352_lit1_ctx1_sense2_plan1",
+        "v3_enru_3a3d92db_n8ef57352_lit1_ctx1_sense2lite_plan1",
+        "batch_v5_enru_3a3d92db_n8ef57352_lit1_ctx1_sense2_plan2",
+        "v3_enru_3a3d92db_n8ef57352_lit1_ctx1_sense2lite_plan2",
+    ] {
+        cfg.prompt_version = v.into();
+        let (note, stats) = render(&cfg, text);
+        assert!(note.contains("2. Сохрани, чья"), "{note}");
+        assert_eq!(
+            (stats.tree_seen, stats.tree_eligible, stats.distinct),
+            (1, 1, 1)
+        );
+        assert_eq!(stats.tokens, token_estimate(&note));
+        let (note, stats) = render(&cfg, "He must not touch her cheek.");
+        assert!(note.contains("запрет") && stats.modal == 1 && stats.distinct == 0);
+    }
+    cfg.glossary
+        .guidance_by_segment
+        .insert("second".into(), "Редактор".into());
+    assert_eq!(render(&cfg, text).1.tree_eligible, 0);
+    cfg.glossary.guidance_by_segment.clear();
+    cfg.glossary
+        .radar_hints_by_segment
+        .insert("second".into(), "Радар".into());
+    assert_eq!(render(&cfg, text).1.tree_eligible, 0);
+    cfg.glossary.radar_hints_by_segment.clear();
+    cfg.style
+        .as_mut()
+        .unwrap()
+        .rendered_block
+        .push_str("Сохрани, чья это часть тела.");
+    assert_eq!(render(&cfg, text).1.duplicates, 1);
+}
+
+#[test]
+fn tree_advice_is_scoped_and_does_not_replace_modality() {
+    use bookforge_core::style::PossessorAdvice;
+    let mut cfg = test_run_config();
+    cfg.target_language = "ru".into();
+    cfg.prompt_version = "batch_v5_enru_3a3d92db_n8ef57352_lit1_ctx1_sense2".into();
+    let mut sheet =
+        bookforge_core::style::built_in_style_for_target_with_genre("ru", None).unwrap();
+    let before = bookforge_core::style::style_fingerprint(Some(&sheet));
+    let system = bookforge_core::render_style_block(Some(&sheet));
+    sheet
+        .voice
+        .possessor_blocks
+        .insert("b".into(), PossessorAdvice::Distinct);
+    let fingerprint = bookforge_core::style::style_fingerprint(Some(&sheet));
+    assert_ne!(before, fingerprint);
+    assert_eq!(system, bookforge_core::render_style_block(Some(&sheet)));
+    cfg.style = Some(crate::StyleRunConfig {
+        rendered_block: system,
+        fingerprint,
+        genre: None,
+        sheet: Some(sheet),
+    });
+    let pad = "Rain fell on the roof. ".repeat(230);
+    let render = |config: &crate::TranslationRunConfig, line: &str| {
+        let mut out = String::new();
+        crate::draft_advice::append_notes(
+            &mut out,
+            config,
+            "chapter",
+            [
+                ("paragraph", line, "first", "a"),
+                ("paragraph", line, "second", "b"),
+                ("heading", pad.as_str(), "end", "c"),
+            ]
+            .into_iter(),
+        );
+        out
+    };
+    let text = "He touched her cheek.";
+    let hint = PossessorAdvice::Distinct.hint();
+    assert!(render(&cfg, text).contains(&format!("2. {hint}")));
+    assert!(!render(&cfg, "He must not touch her cheek.").contains(hint));
+    cfg.glossary
+        .guidance_by_segment
+        .insert("second".into(), "Ручная правка".into());
+    assert!(!render(&cfg, text).contains(hint));
+}
+
+#[test]
+fn scene_citation_is_local_and_respects_earlier_guidance() {
+    let mut cfg = test_run_config();
+    cfg.target_language = "ru".into();
+    cfg.prompt_version = "batch_v5_enru_3a3d92db_n8ef57352_lit1_ctx1_sense2".into();
+    let mut sheet =
+        bookforge_core::style::built_in_style_for_target_with_genre("ru", None).unwrap();
+    let before = bookforge_core::style::style_fingerprint(Some(&sheet));
+    let system = bookforge_core::render_style_block(Some(&sheet));
+    sheet.voice.citation_blocks.insert("second".into());
+    let fingerprint = bookforge_core::style::style_fingerprint(Some(&sheet));
+    assert_ne!(before, fingerprint);
+    assert_eq!(system, bookforge_core::render_style_block(Some(&sheet)));
+    cfg.style = Some(crate::StyleRunConfig {
+        rendered_block: system,
+        fingerprint,
+        genre: None,
+        sheet: Some(sheet),
+    });
+    let pad = "Rain fell on the empty road. ".repeat(180);
+    let render = |config: &crate::TranslationRunConfig| {
+        let mut out = String::new();
+        crate::draft_advice::append_notes(
+            &mut out,
+            config,
+            "chapter",
+            [
+                ("paragraph", "“Winter snow.”", "a", "first"),
+                ("paragraph", "“Winter snow.”", "b", "second"),
+                ("heading", pad.as_str(), "c", "other"),
+            ]
+            .into_iter(),
+        );
+        out
+    };
+    let note = render(&cfg);
+    assert!(
+        note.contains("2. Если это цитата") && note.len() <= 480,
+        "{note}"
+    );
+    cfg.glossary
+        .guidance_by_segment
+        .insert("b".into(), "Своя правка".into());
+    assert!(!render(&cfg).contains("цитата"));
+    cfg.glossary.guidance_by_segment.clear();
+    cfg.prompt_version = "batch_v5".into();
+    assert!(render(&cfg).is_empty());
+}
+
+#[test]
+fn local_idiom_respects_operator_radar_glossary_and_batch_budget() {
+    let mut cfg = test_run_config();
+    cfg.target_language = "ru".into();
+    cfg.prompt_version = "batch_v5_enru_3a3d92db_n8ef57352_lit1_ctx1".into();
+    let text = format!(
+        "He kicked the bucket. {}",
+        "Cold rain fell on the roof. ".repeat(110)
+    );
+    let render = |config: &TranslationRunConfig| {
+        let mut out = String::new();
+        crate::draft_advice::append_notes(
+            &mut out,
+            config,
+            "chapter",
+            [("paragraph", text.as_str(), "seg1", "block1")].into_iter(),
+        );
+        out
+    };
+    let note = render(&cfg);
+    assert!(note.contains("kick the bucket") && note.len() <= 480);
+    cfg.glossary
+        .radar_hints_by_segment
+        .insert("seg1".into(), "Приоритетная карточка".into());
+    assert!(render(&cfg).is_empty());
+    cfg.glossary.radar_hints_by_segment.clear();
+    cfg.glossary
+        .guidance_by_segment
+        .insert("seg1".into(), "Правило редактора".into());
+    assert!(render(&cfg).is_empty());
+    cfg.glossary.guidance_by_segment.clear();
+    cfg.glossary.entries_by_segment.insert(
+        "seg1".into(),
+        vec![bookforge_core::GlossaryPromptTerm {
+            source: "bucket".into(),
+            target: "ведро".into(),
+            category: bookforge_core::GlossaryCategory::Phrase,
+            note: None,
+            term_id: None,
+            case_sensitive: false,
+        }],
+    );
+    assert!(!render(&cfg).contains("kick the bucket"));
+}
+
+#[test]
+fn sense_radar_overrides_one_size_fits_all_in_ru_full() {
+    let cards = [crate::idiom_radar::RadarCard {
+        term: "in the dark".into(),
+        kind: "idiom".into(),
+        guidance: "общий ответ".into(),
+    }];
+    let segments = [
+        make_segment(
+            "physical",
+            vec![plain_block("He stood in the dark.")],
+            vec![],
+        ),
+        make_segment(
+            "secret",
+            vec![plain_block("They kept him in the dark.")],
+            vec![],
+        ),
+        make_segment(
+            "both",
+            vec![plain_block(
+                "He stood in the dark. They kept him in the dark.",
+            )],
+            vec![],
+        ),
+    ];
+    let hints = crate::idiom_radar::radar_hints_by_segment(&segments, &cards);
+    assert!(hints["physical"].contains("Темнота"));
+    assert!(hints["secret"].contains("В неведении"));
+    assert!(hints["both"].contains("или"));
+    assert!(!hints.values().any(|hint| hint.contains("общий ответ")));
+}
+
+#[test]
+fn radar_card_routes_inflected_idiom_even_with_markup() {
+    let cards = [crate::idiom_radar::RadarCard {
+        term: "kick the bucket".into(),
+        kind: "idiom".into(),
+        guidance: "проверить значение".into(),
+    }];
+    let segments = [
+        make_segment(
+            "a",
+            vec![plain_block("He <m1>kicked</m1> the bucket.")],
+            vec![],
+        ),
+        make_segment("b", vec![plain_block("He kicked the buckets.")], vec![]),
+    ];
+    let hints = crate::idiom_radar::radar_hints_by_segment(&segments, &cards);
+    assert_eq!(hints.len(), 1);
+    assert!(hints["a"].contains("ведро") && hints["a"].contains("ящик"));
+}
+
+#[test]
 fn draft_radar_respects_word_boundaries() {
     let cards = [crate::idiom_radar::RadarCard {
         term: "band".into(),
@@ -5823,6 +6094,8 @@ fn ru_pov_sheet() -> bookforge_core::style::StyleSheet {
             loanword_policy: None,
         },
         voice: VoiceFields {
+            possessor_blocks: Default::default(),
+            citation_blocks: Default::default(),
             narrator_register: Some("отстранённый, холодный".to_string()),
             preserve_anglicisms: Some(false),
             target_audience: None,

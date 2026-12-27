@@ -1,0 +1,76 @@
+[
+  {
+    "label": "in the dark",
+    "cue": "cramped",
+    "sense": "literal",
+    "groups": [
+      "1984",
+      "love"
+    ]
+  },
+  {
+    "label": "in the dark",
+    "cue": "drive",
+    "sense": "literal",
+    "groups": [
+      "code",
+      "correspondent"
+    ]
+  },
+  {
+    "label": "in the dark",
+    "cue": "experiment",
+    "sense": "literal",
+    "groups": [
+      "code",
+      "mary"
+    ]
+  },
+  {
+    "label": "in the dark",
+    "cue": "keep",
+    "sense": "figurative",
+    "groups": [
+      "children",
+      "code",
+      "thinking"
+    ]
+  },
+  {
+    "label": "in the dark",
+    "cue": "lay",
+    "sense": "literal",
+    "groups": [
+      "committed",
+      "love",
+      "wind"
+    ]
+  },
+  {
+    "label": "in the dark",
+    "cue": "sit",
+    "sense": "literal",
+    "groups": [
+      "love",
+      "wind"
+    ]
+  },
+  {
+    "label": "out of the blue",
+    "cue": "ask",
+    "sense": "figurative",
+    "groups": [
+      "code",
+      "love"
+    ]
+  },
+  {
+    "label": "out of the blue",
+    "cue": "call",
+    "sense": "figurative",
+    "groups": [
+      "code",
+      "gone"
+    ]
+  }
+]

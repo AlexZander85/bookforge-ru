@@ -338,16 +338,16 @@ pub struct FinalizeCheckpointSnapshot {
     pub producer: Option<String>,
     pub double_check_complete: bool,
     /// The `--ru-full` editorial stage was requested for this job.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ru_full: bool,
     /// The automatic RU review stage completed (never re-run on resume).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ru_review_complete: bool,
     /// Russian typography postprocessing was already applied and persisted.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub typography_complete: bool,
     /// Whether the Gemini decision pass was enabled for the review stage.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decision_judge: bool,
     /// Full merged style sheet so resume can rebuild per-chapter POV/voice
     /// cards and cache identity with `sheet: Some(...)`.
@@ -590,6 +590,26 @@ impl ResolvedRunSettingsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn author_style_and_completion_flags_survive_resume() {
+        let legacy = br#"{"double_check_complete":false}"#;
+        let blank: FinalizeCheckpointSnapshot = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(serde_json::to_vec(&blank).unwrap(), legacy);
+        let mut sheet = crate::style::built_in_style_for_target("ru").unwrap();
+        sheet.echo_exceptions.push("en:i remember how".into());
+        let current = FinalizeCheckpointSnapshot {
+            ru_full: true,
+            ru_review_complete: true,
+            typography_complete: true,
+            decision_judge: true,
+            style_sheet: Some(sheet),
+            ..blank
+        };
+        let saved = serde_json::to_vec(&current).unwrap();
+        let restored: FinalizeCheckpointSnapshot = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(current, restored);
+    }
 
     #[test]
     fn qa_output_cap_survives_snapshot_and_older_snapshots_remain_readable() {

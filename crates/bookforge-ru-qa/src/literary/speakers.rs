@@ -40,6 +40,45 @@ fn quoted(s: &str) -> bool {
     s.trim_start().starts_with(['—', '–', '«', '“', '‘', '"'])
 }
 
+/// A literal name can group turns without guessing gender or alternating speakers.
+pub(super) fn named_voice(source: &str) -> Option<&str> {
+    let mut matches = EN_TAG.captures_iter(source);
+    let cap = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let name = cap.get(1).or_else(|| cap.get(2))?;
+    let token = name.as_str();
+    if !token.starts_with(char::is_uppercase)
+        || matches!(
+            token,
+            "I" | "He"
+                | "She"
+                | "We"
+                | "You"
+                | "They"
+                | "It"
+                | "The"
+                | "My"
+                | "One"
+                | "Someone"
+                | "Nobody"
+        )
+    {
+        return None;
+    }
+    if cap.get(1).is_some()
+        && let Some(tail) = source[name.end()..].strip_prefix(' ')
+        && tail.starts_with(char::is_uppercase)
+    {
+        let n = tail
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(tail.len());
+        return Some(&source[name.start()..name.end() + 1 + n]);
+    }
+    Some(token)
+}
+
 fn single_name<'a>(token: &str, names: &'a [(String, String)]) -> Option<&'a str> {
     let mut candidates = names
         .iter()

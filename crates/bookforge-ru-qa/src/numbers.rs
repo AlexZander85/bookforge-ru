@@ -20,6 +20,10 @@ static TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RU_WORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[а-яё]+").expect("valid regex"));
+static RU_ONE_AND_HALF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:полтор[аы]|полутора)\s+(десятк(?:а|ов|ам|ами|ах)|сот(?:ни|ен|ням|нями|нях)|тысяч(?:и|ам|ами|ах)?)\b")
+        .expect("valid regex")
+});
 static COLLOQUIAL_HALF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bпол(?:овин[аы])?\s*([а-яё]+)(?:\s+(утра|ночи|дня|вечера))?")
         .expect("valid regex")
@@ -403,8 +407,18 @@ pub fn missing_numbers(src: &str, tgt: &str) -> Vec<String> {
     }
 
     let tgt_lower = tgt.to_lowercase();
+    // Reserve the whole expression: «полторы сотни» cannot also satisfy a second 100.
+    let remaining = RU_ONE_AND_HALF.replace_all(&tgt_lower, |c: &regex::Captures<'_>| {
+        let key = match c[1].chars().next() {
+            Some('д') => "15",
+            Some('с') => "150",
+            _ => "1500",
+        };
+        *tgt_counts.entry(key.to_owned()).or_default() += 1;
+        " "
+    });
     let mut ru_word_pool: Vec<Option<String>> = RU_WORD_RE
-        .find_iter(&tgt_lower)
+        .find_iter(&remaining)
         .map(|m| Some(normalize_yo_lower(m.as_str())))
         .collect();
     let mut missing = Vec::new();
@@ -499,6 +513,20 @@ mod tests {
             vec!["2"]
         );
         assert!(missing_numbers("There were 2 men.", "Два мужчины пришли.").is_empty());
+    }
+
+    #[test]
+    fn scaled_numerals_are_consumed_once() {
+        assert!(missing_numbers("150 people", "Полторы сотни человек").is_empty());
+        assert!(missing_numbers("1500", "к полутора тысячам").is_empty());
+        assert!(missing_numbers("15", "полтора десятка").is_empty());
+        assert_eq!(missing_numbers("150 and 150", "полторы сотни"), ["150"]);
+        assert_eq!(missing_numbers("100 and 150", "полторы сотни"), ["100"]);
+        for text in ["полторы тысячи", "полторы. Сотни", "полторы минуты"]
+        {
+            assert_eq!(missing_numbers("150", text), ["150"]);
+        }
+        assert_eq!(missing_numbers("-150", "полторы сотни"), ["-150"]);
     }
 
     #[test]

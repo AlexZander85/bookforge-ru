@@ -7,6 +7,8 @@ use rusyntax::{Parser as RuParser, Word as RuWord};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+pub mod transfer;
+
 static WORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?u)[^\W\d_]+").expect("valid regex"));
 
@@ -140,12 +142,71 @@ fn parse_en<'a>(
     parser.parse(&words)
 }
 
+#[cfg(feature = "embed-idiom-syntax")]
+pub(crate) fn linked_words(
+    sentence: &str,
+    span: std::ops::Range<usize>,
+    parser: &ensyntax::Parser,
+    morph: &MorphEngine,
+) -> Vec<String> {
+    let tokens = tokenize_sentence(morph, sentence, true);
+    if !(2..=64).contains(&tokens.len()) {
+        return Vec::new();
+    }
+    let inside = |tok: &SyntaxToken| tok.start >= span.start && tok.end <= span.end;
+    let mut words = Vec::new();
+    for (tok, arc) in tokens.iter().zip(parse_en(parser, &tokens)) {
+        let Some(head) = arc.head.checked_sub(1).and_then(|j| tokens.get(j)) else {
+            continue;
+        };
+        if inside(tok) == inside(head) {
+            continue;
+        }
+        let outside = if inside(tok) { head } else { tok };
+        words.push(outside.lemma.clone());
+        words.push(outside.raw.to_lowercase());
+    }
+    words
+}
+
+pub(crate) fn nominal_span(
+    sentence: &str,
+    span: std::ops::Range<usize>,
+    parser: &ensyntax::Parser,
+    morph: &MorphEngine,
+) -> bool {
+    let tokens = tokenize_sentence(morph, sentence, true);
+    if !(2..=60).contains(&tokens.len()) {
+        return false;
+    }
+    let start = tokens.partition_point(|t| t.start < span.start);
+    let end = tokens.partition_point(|t| t.end <= span.end);
+    if end < start + 2 {
+        return false;
+    }
+    let arcs = parse_en(parser, &tokens);
+    let Some(part) = arcs.get(start..end) else {
+        return false;
+    };
+    part.iter()
+        .filter(|r| {
+            (start + 1..=end).contains(&r.head)
+                && matches!(
+                    r.deprel,
+                    "compound" | "amod" | "flat" | "nummod" | "name" | "fixed"
+                )
+        })
+        .count()
+        == part.len() - 1
+}
+
 /// Sentence-local CoNLL-style heads (one-based, root = zero) for offline induction.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct TrainingToken {
     pub(crate) form: String,
     pub(crate) lemma: String,
     pub(crate) pos: String,
+    #[serde(default)]
     pub(crate) feats: String,
     pub(crate) head: usize,
     pub(crate) rel: String,
@@ -345,6 +406,54 @@ fn finding(code: &str, severity: Severity, message: String, snippet: String) -> 
     }
 }
 
+const OMIT_SIZE_MIN_EN_CHARS: usize = 40;
+const OMIT_SIZE_MAX_RATIO: f64 = 0.85;
+
+fn approx_sentence_count(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut has_word = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_alphanumeric() {
+            has_word = true;
+            continue;
+        }
+        if has_word && matches!(c, '.' | '!' | '?' | '…') {
+            while matches!(chars.peek(), Some('.' | '!' | '?' | '…')) {
+                chars.next();
+            }
+            let boundary = chars.peek().is_none_or(|next| next.is_whitespace());
+            if boundary {
+                count += 1;
+                has_word = false;
+            }
+        }
+    }
+    if has_word {
+        count += 1;
+    }
+    count
+}
+
+/// Soft omission signal: EN has multiple sentences but RU is shorter in both
+/// characters and sentence count. Advisory only (`Severity::Hint`).
+pub fn omit_size_outlier(en_text: &str, ru_text: &str) -> bool {
+    let en_chars = en_text.chars().count();
+    if en_chars < OMIT_SIZE_MIN_EN_CHARS {
+        return false;
+    }
+    let en_sentences = approx_sentence_count(en_text);
+    if en_sentences < 2 {
+        return false;
+    }
+    let ru_sentences = approx_sentence_count(ru_text);
+    if ru_sentences >= en_sentences {
+        return false;
+    }
+    let ru_chars = ru_text.chars().count();
+    (ru_chars as f64 / en_chars as f64) < OMIT_SIZE_MAX_RATIO
+}
+
 /// N8-04: whole-block clause parity and tree-depth checks.
 pub fn check_clause_parity(
     en_text: &str,
@@ -403,6 +512,20 @@ pub fn check_clause_parity_stats(
             format!(
                 "ru_depth={} en_depth={}",
                 stats.ru_max_depth, stats.en_max_depth
+            ),
+        ));
+    }
+    if omit_size_outlier(en_text, ru_text) {
+        findings.push(finding(
+            "OMIT-SIZE-OUTLIER",
+            Severity::Hint,
+            format!(
+                "RU is shorter than EN in both sentences and length (ratio {ratio:.2}) — check for omission"
+            ),
+            format!(
+                "en_chars={src} ru_chars={tgt} en_sentences={} ru_sentences={}",
+                approx_sentence_count(en_text),
+                approx_sentence_count(ru_text)
             ),
         ));
     }
@@ -758,6 +881,229 @@ fn has_subordinate_marker(tokens: &[SyntaxToken]) -> bool {
     })
 }
 
+const INDECLINABLE_POSSESSIVES: &[&str] = &["его", "её", "ее", "их"];
+const CHAIN_STOPWORDS: &[&str] = &[
+    "что", "кто", "как", "когда", "где", "куда", "откуда", "пока", "если", "чтобы", "хотя",
+    "ведь", "даже", "только", "именно", "который", "которая", "которое", "которые", "которого",
+    "которой", "которых", "этого", "всех",
+];
+
+fn modifier_case_readings(token: &SyntaxToken) -> Vec<FeatTriple> {
+    let mut out = Vec::new();
+    for (pos, case, number, gender) in &token.all_feats {
+        if !matches!(pos.as_str(), "ADJ" | "DET" | "PRON") || case.is_none() {
+            continue;
+        }
+        let reading = (case.clone(), number.clone(), gender.clone());
+        if !out.contains(&reading) {
+            out.push(reading);
+        }
+    }
+    out
+}
+
+fn nominal_case_readings(token: &SyntaxToken) -> Vec<FeatTriple> {
+    let mut out = Vec::new();
+    for (pos, case, number, gender) in &token.all_feats {
+        if !matches!(pos.as_str(), "NOUN" | "PROPN") || case.is_none() {
+            continue;
+        }
+        let reading = (case.clone(), number.clone(), gender.clone());
+        if !out.contains(&reading) {
+            out.push(reading);
+        }
+    }
+    out
+}
+
+fn readings_compatible(left: &FeatTriple, right: &FeatTriple) -> bool {
+    let (Some(left_case), Some(right_case)) = (&left.0, &right.0) else {
+        return false;
+    };
+    if left_case != right_case {
+        return false;
+    }
+    if let (Some(left_num), Some(right_num)) = (&left.1, &right.1)
+        && left_num != right_num
+    {
+        return false;
+    }
+    let plural = left.1.as_deref() == Some("Plur") || right.1.as_deref() == Some("Plur");
+    if plural {
+        return true;
+    }
+    match (&left.2, &right.2) {
+        (Some(left_gender), Some(right_gender)) => left_gender == right_gender,
+        _ => true,
+    }
+}
+
+fn readings_overlap(left: &[FeatTriple], right: &[FeatTriple]) -> bool {
+    left.iter()
+        .any(|a| right.iter().any(|b| readings_compatible(a, b)))
+}
+
+fn reading_cases_overlap(left: &[FeatTriple], right: &[FeatTriple]) -> bool {
+    left.iter().any(|a| {
+        a.0.as_deref().is_some_and(|left_case| {
+            right
+                .iter()
+                .any(|b| b.0.as_deref() == Some(left_case))
+        })
+    })
+}
+
+fn has_chain_boundary(sentence: &str, a: &SyntaxToken, b: &SyntaxToken) -> bool {
+    let (lo, hi) = if a.end <= b.start {
+        (a.end, b.start)
+    } else if b.end <= a.start {
+        (b.end, a.start)
+    } else {
+        return true;
+    };
+    sentence.get(lo..hi).is_none_or(|between| {
+        between
+            .chars()
+            .any(|c| matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '(' | ')' | '«' | '»' | '„' | '“' | '!' | '?' | '.'))
+    })
+}
+
+/// Adds `SYN-CASE-GOV` mismatches for contiguous modifier chains ending in a
+/// nominal (`в этой большом городе`), using every dictionary reading in
+/// `all_feats` instead of only the first parse.
+fn collect_modifier_chain_mismatches(
+    sentence: &str,
+    tokens: &[SyntaxToken],
+    mismatches: &mut HashMap<usize, usize>,
+) {
+    for (noun_index, noun) in tokens.iter().enumerate() {
+        if !matches!(noun.upos.as_str(), "NOUN" | "PROPN") {
+            continue;
+        }
+        // Hyphenated compounds (`пресс-конференции`) split into two word tokens.
+        let next_to_hyphen = sentence
+            .get(..noun.start)
+            .is_some_and(|prefix| prefix.ends_with('-'))
+            || sentence
+                .get(noun.end..)
+                .is_some_and(|suffix| suffix.starts_with('-'));
+        if next_to_hyphen {
+            continue;
+        }
+        let noun_readings = nominal_case_readings(noun);
+        if noun_readings.is_empty() {
+            continue;
+        }
+        let mut chain: Vec<usize> = Vec::new();
+        for step in 1..=3 {
+            if noun_index < step {
+                break;
+            }
+            let index = noun_index - step;
+            if has_chain_boundary(sentence, &tokens[index], &tokens[index + 1]) {
+                break;
+            }
+            let token = &tokens[index];
+            let raw_lower = token.raw.to_lowercase();
+            if INDECLINABLE_POSSESSIVES.contains(&raw_lower.as_str())
+                || CHAIN_STOPWORDS.contains(&raw_lower.as_str())
+                || raw_lower.starts_with("котор")
+            {
+                break;
+            }
+            if !matches!(token.upos.as_str(), "ADJ" | "DET")
+                || token.feats.contains("VerbForm=Part")
+                || token
+                    .all_feats
+                    .iter()
+                    .any(|(pos, ..)| matches!(pos.as_str(), "VERB" | "NOUN" | "PROPN"))
+                || looks_like_ru_active_participle(&token.raw)
+                || modifier_case_readings(token).is_empty()
+            {
+                break;
+            }
+            chain.insert(0, index);
+        }
+        if chain.len() < 2 {
+            continue;
+        }
+        let mut previous: Option<usize> = None;
+        for &index in &chain {
+            if let Some(prev) = previous {
+                let left = modifier_case_readings(&tokens[prev]);
+                let right = modifier_case_readings(&tokens[index]);
+                if !readings_overlap(&left, &right)
+                    && reading_cases_overlap(&left, &right)
+                    && !is_paucal_numeral_construction(sentence, tokens, prev, index)
+                {
+                    mismatches.entry(prev).or_insert(index);
+                }
+            }
+            previous = Some(index);
+        }
+        if let Some(last) = previous {
+            let last_readings = modifier_case_readings(&tokens[last]);
+            if !readings_overlap(&last_readings, &noun_readings)
+                && reading_cases_overlap(&last_readings, &noun_readings)
+                && !is_paucal_numeral_construction(sentence, tokens, last, noun_index)
+            {
+                mismatches.entry(last).or_insert(noun_index);
+            }
+        }
+    }
+}
+
+fn subject_gender_mismatch(verb: &SyntaxToken, noun: &SyntaxToken) -> bool {
+    if verb.upos != "VERB"
+        || !verb.feats.contains("Tense=Past")
+        || !verb.feats.contains("VerbForm=Fin")
+        || verb.number.as_deref() != Some("Sing")
+        || noun.upos != "NOUN"
+    {
+        return false;
+    }
+    // A parser can label an accusative object as nsubj («взгляд заволокло»).
+    if !matches!(
+        verb.lemma.as_str(),
+        "витать"
+            | "царить"
+            | "господствовать"
+            | "преобладать"
+            | "звучать"
+            | "раздаваться"
+            | "раздаться"
+            | "возникнуть"
+            | "появиться"
+            | "исчезнуть"
+            | "наступить"
+            | "воцариться"
+            | "доноситься"
+            | "разноситься"
+            | "царствовать"
+    ) || noun
+        .all_feats
+        .iter()
+        .any(|(p, c, _, _)| p == "NOUN" && c.as_deref() == Some("Gen"))
+    {
+        return false;
+    }
+    let Some(gender) = &verb.gender else {
+        return false;
+    };
+    let mut nominative = false;
+    for (pos, case, number, g) in &noun.all_feats {
+        if pos != "NOUN" || case.as_deref() != Some("Nom") {
+            continue;
+        }
+        if number.as_deref() != Some("Sing") || g.is_none() || g.as_ref() == Some(gender) {
+            return false;
+        }
+        nominative = true;
+    }
+    // Feminine semantic agreement with a masculine profession («врач пришла») is valid.
+    nominative && (gender == "Neut" || noun.gender.as_deref() == Some("Neut"))
+}
+
 fn sentence_checks(
     sentence: &str,
     tokens: &[SyntaxToken],
@@ -768,6 +1114,30 @@ fn sentence_checks(
     let punct = punctuation_tokens(sentence);
     if word_count == 0 || is_heading_like(tokens) {
         return findings;
+    }
+    for (i, rel) in rels.iter().enumerate() {
+        if rel.deprel != "nsubj"
+            || rel.head == 0
+            || rel.head > tokens.len()
+            || i.abs_diff(rel.head - 1) != 1
+        {
+            continue;
+        }
+        let verb = &tokens[rel.head - 1];
+        let noun = &tokens[i];
+        if subject_gender_mismatch(verb, noun) && !has_clause_boundary_between(sentence, verb, noun)
+        {
+            findings.push(finding(
+                "SYN-SUBJECT-GENDER",
+                Severity::Warning,
+                format!(
+                    "Проверьте согласование в роде: «{}» и «{}»",
+                    noun.raw, verb.raw
+                ),
+                sentence.trim().chars().take(140).collect(),
+            ));
+            break;
+        }
     }
     let subordinate = has_subordinate_marker(tokens);
     let long_for_root = word_count >= 8 || (word_count + punct >= 8 && subordinate);
@@ -839,7 +1209,17 @@ fn sentence_checks(
                 || is_genitive_complement_after_quantifier(tokens, head_index)
                 || is_predicative_or_appositive_pair(tokens, index, head_index)
                 || has_closer_compatible_nominal(tokens, index, head_index)
-                || is_elided_prepositional_nominal(tokens, index)
+                || (is_elided_prepositional_nominal(tokens, index)
+                    && !(head_index == index + 1
+                        && dep.upos == "ADJ"
+                        && head.upos == "NOUN"
+                        && matches!(tokens[index - 1].lemma.as_str(), "к" | "ко")
+                        && modifier_case_readings(dep)
+                            .iter()
+                            .any(|r| r.0.as_deref() == Some("Dat"))
+                        && nominal_case_readings(head)
+                            .iter()
+                            .any(|r| r.0.as_deref() == Some("Dat"))))
                 || is_participle_with_adjacent_object(tokens, index, head_index)
             {
                 continue;
@@ -848,6 +1228,7 @@ fn sentence_checks(
                 mismatches.entry(index).or_insert(head_index);
             }
         }
+        collect_modifier_chain_mismatches(sentence, tokens, &mut mismatches);
         if !mismatches.is_empty() {
             let pairs: Vec<String> = mismatches
                 .iter()
@@ -1064,6 +1445,42 @@ mod tests {
     }
 
     #[test]
+    fn past_subject_and_modifier_agreement() {
+        let Some((ru, _)) = models() else { return };
+        let m = morph();
+        let flagged = |text, code| {
+            check_ru_syntax_quality(text, &ru, &m)
+                .iter()
+                .any(|f| f.code == code)
+        };
+        assert!(flagged(
+            "В воздухе витало дух соперничества.",
+            "SYN-SUBJECT-GENDER"
+        ));
+        for text in [
+            "В воздухе витало напряжение.",
+            "В воздухе витал дух соперничества.",
+            "К вечеру врач пришла.",
+            "В окно светило солнце.",
+            "В зале стояли люди.",
+            "В мастерской собралось человек сорок.",
+            "На миг взгляд заволокло красным.",
+            "Он молча покинул собрание жильцов.",
+            "На улице показалось несколько человек.",
+        ] {
+            assert!(!flagged(text, "SYN-SUBJECT-GENDER"), "{text}");
+        }
+        assert!(flagged(
+            "Всё сводилось к неуклюжему возне с экранами.",
+            "SYN-CASE-GOV"
+        ));
+        assert!(!flagged(
+            "Всё сводилось к неуклюжей возне с экранами.",
+            "SYN-CASE-GOV"
+        ));
+    }
+
+    #[test]
     fn n8_05_broken_root_positive_and_short_parcels_negative() {
         let Some((ru, _en)) = models() else {
             return;
@@ -1138,6 +1555,47 @@ mod tests {
                 "false SYN-CASE-GOV on {sample:?}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn cal02_modifier_chain_agreement_catches_bad_and_skips_good() {
+        let Some((ru, _en)) = models() else {
+            return;
+        };
+        let m = morph();
+        let bad = check_ru_syntax_quality("В этой большом городе было тихо.", &ru, &m);
+        assert!(
+            bad.iter().any(|f| f.code == "SYN-CASE-GOV"),
+            "expected SYN-CASE-GOV, got {bad:?}"
+        );
+        for good in [
+            "В этом большом городе было тихо.",
+            "В этой большой комнате было тихо.",
+            "В этом большом старом городе было тихо.",
+            "В его большом городе было тихо.",
+        ] {
+            let found = check_ru_syntax_quality(good, &ru, &m);
+            assert!(
+                !found.iter().any(|f| f.code == "SYN-CASE-GOV"),
+                "false SYN-CASE-GOV on {good:?}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cal05_omit_size_outlier_requires_multi_sentence_and_length_drop() {
+        assert!(omit_size_outlier(
+            "The old sailor walked along the quiet embankment. He stopped and looked at the grey water.",
+            "Старый моряк."
+        ));
+        assert!(!omit_size_outlier(
+            "The old sailor walked along the quiet embankment.",
+            "Старый моряк шёл."
+        ));
+        assert!(!omit_size_outlier(
+            "The old sailor walked along the quiet embankment. He stopped and looked at the grey water.",
+            "Старый моряк шёл по тихой набережной. Он остановился и посмотрел на серую воду."
+        ));
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod bible_index;
 pub mod gender;
 pub mod glossary_master;
 pub mod idiom_allusion_radar;
+pub mod idiom_sense;
 pub mod literary;
 pub mod morph_qa;
 pub mod numbers;
@@ -70,8 +71,8 @@ pub use script_guard::{
 };
 pub use style_drift::{
     DriftIssue, StyleBookOptions, StyleFinding, check_register_clash, check_register_tone_clash,
-    check_semantic_drift, check_style, check_style_debt, check_style_echo,
-    check_style_with_book_options, check_style_with_morph, check_style_with_options,
+    check_semantic_drift, check_semantic_drift_with_morph, check_style, check_style_debt,
+    check_style_echo, check_style_with_book_options, check_style_with_morph, check_style_with_options,
 };
 #[cfg(feature = "syntax")]
 pub use syntax_parity::{
@@ -330,7 +331,7 @@ pub fn audit_pair_with_options(
     if !src.is_empty() && !tgt.is_empty() {
         findings.extend(literary::events::compare(src, tgt, glossary, morph));
     }
-    for d in check_semantic_drift(src, tgt) {
+    for d in check_semantic_drift_with_morph(src, tgt, morph) {
         findings.push(RuQaFinding {
             code: d.code.into(),
             dimension: MqmDimension::Accuracy,

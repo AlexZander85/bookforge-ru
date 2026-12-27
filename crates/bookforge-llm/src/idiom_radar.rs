@@ -755,6 +755,15 @@ fn radar_kind_label(kind: RuRadarKind) -> &'static str {
     }
 }
 
+pub(crate) fn global_digest(report: &IdiomAllusionReport, limit: usize) -> String {
+    // A chapter-local meaning must not become a glossary requirement for the entire book.
+    let mut global = report.clone();
+    global
+        .hits
+        .retain(|h| !bookforge_ru_qa::idiom_sense::spectrum::contextual(&h.term));
+    global.format_for_bible(limit)
+}
+
 /// STYLE-07: one cheap pre-translation LLM call that fills a single Russian
 /// adaptation per radar hit. Falls back to the radar's own built-in hints when
 /// the call fails or returns nothing parseable.
@@ -765,7 +774,7 @@ pub async fn calibrate_radar_cards<P: LlmProvider>(
     if report.hits.is_empty() {
         return Vec::new();
     }
-    let digest = report.format_for_bible(6_000);
+    let digest = global_digest(report, 6_000);
     let mut adaptations = HashMap::new();
     if !digest.trim().is_empty() {
         let user = format!(
@@ -807,6 +816,15 @@ pub async fn calibrate_radar_cards<P: LlmProvider>(
     cards
 }
 
+pub(crate) fn ambiguous_meanings(label: &str) -> Option<&'static str> {
+    match label {
+        "in the dark" => Some("«В темноте» или «в неведении»? Проверь контекст."),
+        "green light" => Some("Различай зелёный свет и разрешение действовать."),
+        "kick the bucket" => Some("По контексту — пнуть ведро или «сыграть в ящик»."),
+        _ => None,
+    }
+}
+
 /// Distribute radar cards to the exact segments whose source contains the
 /// term (case-insensitive), capped per segment so prompts stay compact.
 pub fn radar_hints_by_segment(
@@ -822,18 +840,47 @@ pub fn radar_hints_by_segment(
         .map(|card| (card.term.to_lowercase(), card))
         .filter(|(term, _)| !term.is_empty())
         .collect();
+    let variants = cards.iter().any(|card| card.kind == "idiom");
+    use bookforge_ru_qa::idiom_sense::{EMBEDDED, spectrum};
     for segment in segments {
-        let source_lower = segment.source.text.to_lowercase();
+        let clean = bookforge_core::marker::strip_marker_tokens(&segment.source.text);
+        let source_lower = clean.to_lowercase();
         if source_lower.is_empty() {
             continue;
         }
+        let labels: std::collections::HashSet<_> = if variants {
+            bookforge_ru_qa::idiom_allusion_radar::local_matches(&clean)
+                .map(|(label, _, _)| label.to_lowercase())
+                .collect()
+        } else {
+            Default::default()
+        };
         let mut lines = Vec::new();
+        let local = if labels.iter().any(|term| spectrum::policy(term).is_some()) {
+            spectrum::scan(&clean, EMBEDDED)
+        } else {
+            Vec::new()
+        };
         for (term, card) in &lowered_cards {
-            if count_phrase_occurrences(&source_lower, term) > 0 {
-                lines.push(format!(
-                    "[{} ({})] → {}",
-                    card.term, card.kind, card.guidance
-                ));
+            if count_phrase_occurrences(&source_lower, term) > 0
+                || (card.kind == "idiom" && labels.contains(term))
+            {
+                let guidance = if spectrum::contextual(term) {
+                    let Some(resolved) = local.iter().find(|r| r.label.eq_ignore_ascii_case(term))
+                    else {
+                        continue;
+                    };
+                    resolved.hint.as_str()
+                } else if let Some(play) = local.iter().find(|r| {
+                    r.label.eq_ignore_ascii_case(term) && r.sense == spectrum::Reading::Wordplay
+                }) {
+                    play.hint.as_str()
+                } else if card.kind == "idiom" {
+                    ambiguous_meanings(term).unwrap_or(&card.guidance)
+                } else {
+                    &card.guidance
+                };
+                lines.push(format!("[{} ({})] → {}", card.term, card.kind, guidance));
                 if lines.len() >= 8 {
                     break;
                 }
@@ -858,7 +905,7 @@ pub fn radar_call_prompt(report: &IdiomAllusionReport) -> (String, String) {
         radar_system_prompt(),
         format!(
             "{}\n\nFor every term above return exactly one short natural Russian adaptation; copy `term` verbatim.",
-            report.format_for_bible(6_000)
+            global_digest(report, 6_000)
         ),
     )
 }
@@ -933,6 +980,19 @@ mod tests {
         let prompt = report.prompt();
         assert!(prompt.contains("[cut corners]"));
         assert!(prompt.contains("единая RU-адаптация"));
+    }
+
+    #[test]
+    fn contextual_idioms_are_excluded_from_global_calibration() {
+        let r = scan_radar_from_blocks(&[block(
+            "They kept us in the dark. The green light flickered. We studied rocket science. They took it for granted.",
+        )])
+        .unwrap();
+        assert!(r.hits.iter().any(|h| h.term == "in the dark"));
+        let digest = global_digest(&r, 6000);
+        assert!(!digest.contains("in the dark") && !digest.contains("green light"));
+        assert!(!digest.contains("rocket science"));
+        assert!(digest.contains("take it for granted"));
     }
 
     #[test]

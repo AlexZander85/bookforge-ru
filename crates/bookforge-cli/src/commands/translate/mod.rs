@@ -134,6 +134,7 @@ pub(crate) fn context_run_config_from_args(cli_args: &TranslateArgs) -> ContextR
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedStyle {
+    pub author_style: super::author_style::Summary,
     pub run_config: Option<StyleRunConfig>,
     pub fingerprint: String,
     pub rendered_block: String,
@@ -226,6 +227,7 @@ pub(crate) fn prepare_style_run_config(
     book_id: Option<&str>,
     series_id: Option<&str>,
     genre: Option<&str>,
+    request: Option<super::author_style::Request<'_>>,
 ) -> Result<PreparedStyle> {
     let explicit_genre = genre
         .map(str::trim)
@@ -254,16 +256,7 @@ pub(crate) fn prepare_style_run_config(
         })?;
     }
     let stored = store.load_active_style_sheets(target_language, book_id, series_id)?;
-    // Target-specific built-ins establish the minimum viable translation
-    // contract. User sheets are appended afterwards, so equal-scope scalar
-    // values from an explicit sheet win during the stable merge.
-    let mut parsed: Vec<bookforge_core::style::StyleSheet> =
-        bookforge_core::style::built_in_style_for_target_with_genre(
-            target_language,
-            explicit_genre,
-        )
-        .into_iter()
-        .collect();
+    let mut parsed = Vec::new();
     for record in &stored {
         match crate::commands::style::parse_style_toml(&record.content_toml) {
             Ok(sheet) => parsed.push(sheet),
@@ -273,6 +266,39 @@ pub(crate) fn prepare_style_run_config(
             ),
         }
     }
+    compose_style(
+        target_language,
+        book_id,
+        explicit_genre,
+        request,
+        !style_files.is_empty(),
+        parsed,
+    )
+}
+
+pub(crate) fn compose_style(
+    target_language: &str,
+    book_id: Option<&str>,
+    explicit_genre: Option<bookforge_core::BookGenre>,
+    request: Option<super::author_style::Request<'_>>,
+    manual: bool,
+    mut parsed: Vec<bookforge_core::StyleSheet>,
+) -> Result<PreparedStyle> {
+    // Target-specific built-ins establish the minimum viable translation
+    // contract. User sheets are appended afterwards, so equal-scope scalar
+    // values from an explicit sheet win during the stable merge.
+    if let Some(base) =
+        bookforge_core::style::built_in_style_for_target_with_genre(target_language, explicit_genre)
+    {
+        parsed.insert(0, base);
+    }
+    let author_style = super::author_style::apply(
+        request,
+        target_language,
+        explicit_genre,
+        manual,
+        &mut parsed,
+    )?;
     let mut merged = bookforge_core::style::merge_style_sheets(&parsed);
     if let Some(explicit) = explicit_genre {
         if let Some(sheet) = merged.as_mut() {
@@ -325,6 +351,7 @@ pub(crate) fn prepare_style_run_config(
         })
     };
     Ok(PreparedStyle {
+        author_style,
         run_config,
         fingerprint,
         rendered_block,

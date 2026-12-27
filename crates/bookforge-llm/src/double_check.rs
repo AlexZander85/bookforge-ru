@@ -299,6 +299,22 @@ where
         validate_source_copy,
         section_titles: &section_titles,
     };
+    let compare_ru = crate::is_russian_target(&config.target_language)
+        && crate::draft_advice::english_source(
+            config.source_language.as_deref(),
+            config.prompt_version.contains("_enru_").then_some("en"),
+        );
+    // Keep the first draft as the baseline even when later rounds start from a failed edit.
+    let originals: HashMap<_, _> = correction_items
+        .iter()
+        .filter(|_| compare_ru)
+        .map(|r| {
+            (
+                r.item_id.clone(),
+                (r.source.clone(), r.current_translation.clone()),
+            )
+        })
+        .collect();
     let mut pending = correction_items;
     for round in 1..=rounds {
         if pending.is_empty() {
@@ -341,7 +357,49 @@ where
     // somewhere between its begin and here.
     ensure_not_stopped(config, "pass end")?;
 
+    if !originals.is_empty() {
+        guard_corrections(&mut records, &originals, config)?;
+    }
     Ok(records)
+}
+
+fn guard_corrections(
+    records: &mut [CorrectionRecord],
+    originals: &HashMap<String, (String, String)>,
+    config: &TranslationRunConfig,
+) -> Result<(), LlmError> {
+    let morph = bookforge_ru_qa::MorphEngine::bundled().map_err(LlmError::Provider)?;
+    for record in records
+        .iter_mut()
+        .filter(|r| matches!(r.status, CorrectionStatus::Applied))
+    {
+        let Some((source, old)) = originals.get(&record.item_id) else {
+            continue;
+        };
+        let Some(new) = record.corrected_translation.as_deref() else {
+            continue;
+        };
+        let terms: Vec<_> = config
+            .glossary
+            .entries_by_segment
+            .get(&record.segment_id.0)
+            .into_iter()
+            .flatten()
+            .map(|t| (t.source.clone(), t.target.clone()))
+            .collect();
+        let guard = bookforge_ru_qa::literary::guard::Guard {
+            morph: &morph,
+            terms: &terms,
+            names: &[],
+        };
+        record.original_translation.clone_from(old);
+        if let Some(reason) = guard.regression(source, old, new) {
+            record.status = CorrectionStatus::RejectedValidationFailed(format!(
+                "Литературный контроль: {reason}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Fold one corrected chunk into the record list. Items that resolved leave
@@ -1574,6 +1632,39 @@ mod tests {
             pause_signal: None,
             runtime_settings: None,
         }
+    }
+
+    #[tokio::test]
+    async fn literary_guard_holds_new_loss_without_an_extra_round() {
+        let provider=SequenceProvider::new(vec![
+            r#"{"items":[{"id":"seg:b","verdict":"fail","issues":[{"severity":"major","kind":"style","message":"fix it","needs_correction":true}]}]}"#.into(),
+            r#"{"items":[{"id":"seg:b","corrected_translation":"Он может уйти."}]}"#.into(),
+        ]);
+        let opts = DoubleCheckConfig {
+            mode: DoubleCheckMode::Full,
+            model: None,
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+            reasoning_mode: None,
+            consistency_pass: false,
+            concurrency: 1,
+            batch_target_tokens: 8000,
+            auto_correct: true,
+            correction_rounds: 3,
+        };
+        let mut cfg = run_config();
+        cfg.target_language = "ru".into();
+        let mut src = segment();
+        src.source.blocks[0].text = "He must leave.".into();
+        let mut target = translation();
+        target.blocks[0].text = "Он должен уйти.".into();
+        let results = run_double_check(provider, &[src], &[target], &cfg, &opts)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&results[0].status,CorrectionStatus::RejectedValidationFailed(msg) if msg.contains("модальности"))
+        );
     }
 
     #[tokio::test]

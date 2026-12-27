@@ -273,7 +273,8 @@ fn check_style_inner(
             });
         }
     }
-    out.extend(check_cognate_repeats(tgt, morph, is_nonfiction));
+    let mirrored = crate::literary::motifs::mirrored_positions(src, tgt, allowed_refrains);
+    out.extend(check_cognate_repeats(tgt, morph, is_nonfiction, &mirrored));
     out.extend(check_pleo_root_duplicates(tgt, morph));
     out.extend(check_possessive_bloat(src, tgt, morph));
     if austere_register {
@@ -533,8 +534,10 @@ fn check_cognate_repeats(
     tgt: &str,
     morph: Option<&MorphEngine>,
     is_nonfiction: bool,
+    mirrored: &[(usize, usize)],
 ) -> Vec<StyleFinding> {
     struct Tok {
+        offset: usize,
         surface: String,
         lemma: String,
         pos: String,
@@ -576,6 +579,7 @@ fn check_cognate_repeats(
                     continue;
                 }
                 tokens.push(Tok {
+                    offset: m.start(),
                     surface,
                     lemma,
                     pos,
@@ -584,6 +588,7 @@ fn check_cognate_repeats(
                 });
             } else if !COGNATE_STOP_LEMMAS.contains(&surface.as_str()) {
                 tokens.push(Tok {
+                    offset: m.start(),
                     surface: surface.clone(),
                     lemma: surface,
                     pos: String::new(),
@@ -593,6 +598,7 @@ fn check_cognate_repeats(
             }
         } else if !COGNATE_STOP_LEMMAS.contains(&surface.as_str()) {
             tokens.push(Tok {
+                offset: m.start(),
                 surface: surface.clone(),
                 lemma: surface,
                 pos: String::new(),
@@ -608,6 +614,9 @@ fn check_cognate_repeats(
         for j in (i + 1)..tokens.len().min(i + window) {
             let a = &tokens[i];
             let b = &tokens[j];
+            if mirrored.binary_search(&(a.offset, b.offset)).is_ok() {
+                continue;
+            }
             if a.sent_idx != b.sent_idx && (a.sent_start || b.sent_start) {
                 continue;
             }
@@ -1062,8 +1071,42 @@ static NEG_RU: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:не|нет|ни|никогда|без|нельзя|невозможно|отсутств\w+|вместо|едва\s+ли|вряд\s+ли|лиш(?:ён|ен|ена|ено|ены)|недо[а-яё]+|не[а-яё]*(?:возможн|достат|полн|эффектив|удоб|ясн|нужн|верн|точн|извест|доступ)\w*)\b")
         .expect("regex")
 });
-static NEG_RU_EXPLICIT: LazyLock<Regex> =
+static NEG_RU_EXPLICIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:не|нет|ни|никогда|нельзя|никто|ничто|никого|ничего|некому|нечего)\b",
+    )
+    .expect("regex")
+});
+// Lexical negation equivalents that may legitimately render an EN negation,
+// excluding `без`/`вместо`/`недо*` so they never mask a dropped explicit `не`.
+static NEG_RU_EXPLICIT_LEGACY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:не|нет|никогда|нельзя)\b").expect("regex"));
+static NEG_RU_LEXICAL_OK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:отсутств\w+|едва(?:\s+ли|-еле)?|еле(?:-еле)?|вряд\s+ли|лиш(?:ён|ен|ена|ено|ены|ить|ил\w*)|отказ\w*|переста\w*|прекрат\w*|избег\w*|избеж\w*|запрет\w*|запрещ\w*|бессмысл\w*|бесполез\w*|безнад\w*|бессил\w*|безуспешн\w*|безусловн\w*|беспрерывн\w*|невозможн\w*|неполн\w*|неэффектив\w*|неудоб\w*|неясн\w*|ненужн\w*|неверн\w*|неточн\w*|неизвестн\w*|недоступн\w*|недостаточн\w*)\b",
+    )
+    .expect("regex")
+});
+static NEG_RU_BEZ: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:без|безо)\b").expect("regex"));
+static NEG_EN_EXPLICIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:not|never|no|none|nothing|nobody|nowhere|neither|nor|cannot|can['’]t|won['’]t|don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|haven['’]t|hasn['’]t|hadn['’]t|wouldn['’]t|couldn['’]t|shouldn['’]t|mustn['’]t)\b",
+    )
+    .expect("regex")
+});
+static NEG_EN_WITHOUT_OR_NO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:without|lack\w*|no)\b").expect("regex"));
+static NEG_RU_NE_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bне[а-яё]{2,}\b").expect("regex"));
+// Words starting with `не` that are not negations (or that must stay masked:
+// `недо*` per CAL-01). Stripped before the soft `не-` prefix check.
+static NEG_RU_NE_PREFIX_NONNEG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:него|нему|неё|нее|ней|нем|нею|небо\w*|неб\w*|недел\w*|недр\w*|недуг\w*|недо\w*|несмотря|немного|несколько|недавно|нередко|некий|некая|некое|некие|некоем|некотор\w*|некогда|непременно|неважно|незачем|нечто|некто|немало|неужели|невеста\w*|невзрачн\w*|нелеп\w*|неплох\w*|нехорош\w*|ненавист\w*)\b",
+    )
+    .expect("regex")
+});
 static NEG_RU_IDIOM_SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(?:как\s+бы\s+то\s+ни\s+было|кто\s+бы\s+ни|что\s+ни\s+на\s+есть|где\s+бы\s+ни|сколько\s+бы\s+ни|ни\s+пуха|без\s+труда|без\s+сомнения|без\s+разницы|без\s+толку)\b",
@@ -1072,7 +1115,16 @@ static NEG_RU_IDIOM_SKIP: LazyLock<Regex> = LazyLock::new(|| {
 });
 static NEG_EN_IDIOM_SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:not\s+only|no\s+doubt|no\s+wonder|no\s+matter|not\s+to\s+mention|nothing\s+but|more\s+often\s+than\s+not)\b",
+        r"(?i)\b(?:not\s+only|no\s+doubt|no\s+wonder|no\s+matter|not\s+to\s+mention|nothing\s+but|more\s+often\s+than\s+not|whether\s+or\s+not)\b|,\s*(?:isn['’]t|aren['’]t|wasn['’]t|weren['’]t|don['’]t|doesn['’]t|didn['’]t|can['’]t|couldn['’]t|won['’]t|wouldn['’]t|shouldn['’]t|hasn['’]t|haven['’]t|hadn['’]t)\s+(?:it|you|he|she|we|they|i|there)\s*\?",
+    )
+    .expect("regex")
+});
+// Phrases frequently paraphrased positively in Russian (`not now` -> `потом`,
+// `not long` -> `скоро`); excluded only from DRIFT-NEG-DROP, never from
+// DRIFT-NEG-ADD (otherwise `not even` -> `даже не ... ни` triggers NEG-ADD).
+static NEG_EN_DROP_SKIP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:not\s+only|no\s+doubt|no\s+wonder|no\s+matter|not\s+to\s+mention|nothing\s+but|more\s+often\s+than\s+not|whether\s+or\s+not|not\s+long|not\s+now|no\s+longer|not\s+yet|not\s+even|not\s+at\s+all|why\s+not|if\s+not|no\s+problem|no\s+idea|not\s+bad|not\s+really|not\s+just|or\s+not)\b|,\s*(?:isn['’]t|aren['’]t|wasn['’]t|weren['’]t|don['’]t|doesn['’]t|didn['’]t|can['’]t|couldn['’]t|won['’]t|wouldn['’]t|shouldn['’]t|hasn['’]t|haven['’]t|hadn['’]t)\s+(?:it|you|he|she|we|they|i|there)\s*\?",
     )
     .expect("regex")
 });
@@ -1080,6 +1132,44 @@ static OBLIG_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:must|required|have to|has to)\b").expect("regex"));
 static OBLIG_EN_MUST_NOT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:must\s+not|mustn['’]t)\b").expect("regex"));
+static NEGATIVE_INFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:must\s+not|mustn['’]t)\s+(?:know|understand|remember|realize|realise|recognize|recognise|believe|have\s+been)\b").expect("regex")
+});
+static RU_NEGATIVE_INFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:видимо|видно|должно\s+быть|вероятно|похоже|наверное|наверняка|скорее\s+всего)\b(?:[,\s]+\p{L}+){0,4}[,\s]+не\s+(?:зна|понима|помн|осозна|узна|вер|бы)[а-яё]*\b").expect("regex")
+});
+static CHOICE_QUESTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:does|did|should|would|can|could|will)\s+(?:the\s+[\w-]+\s+(?:in|at|on|from|to)\s+)?which\b[^.!?]{1,180}\b(?:matter|make\s+(?:a|any|much|no)\s+difference|affect|change|influence)\b").expect("regex")
+});
+static RU_FACT_QUESTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:то|тот\s+факт|факт|тем|того)\s*,\s*что\b").expect("regex")
+});
+static RU_CHOICE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:как(?:ой|ая|ие|ое|ом|их|ую|ого|ому|ими|им)|котор\w+|выбор\w*|именно|где|куда|откуда|кто|чей|мест[аоеу]|разниц\w+)\b").expect("regex")
+});
+static SHOT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:was|were|is|been|got|gets?)\s+shot\b").expect("regex"));
+static FATAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:dead|death|died|killed|fatal\w*|murder\w*|assassinat\w*|lethal\w*)\b")
+        .expect("regex")
+});
+static RU_FATAL_SHOT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:застрел(?:или|ил[ао]?|ен[аыо]?)|убит[аыо]?|расстрелян[аыо]?)\b")
+        .expect("regex")
+});
+
+pub fn possible_negative_inference(src: &str) -> bool {
+    NEGATIVE_INFERENCE.is_match(src)
+}
+
+pub fn choice_question(src: &str) -> bool {
+    src.contains('?') && CHOICE_QUESTION.is_match(src)
+}
+
+pub fn shot_without_outcome(src: &str) -> bool {
+    SHOT.is_match(src) && !FATAL.is_match(src)
+}
+
 static OBLIG_EN_NOT_REQUIRED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(?:do(?:es)?\s+not\s+have\s+to|don['’]t\s+have\s+to|doesn['’]t\s+have\s+to|(?:is|are|was|were)\s+not\s+required|not\s+required|no\s+need\s+to)\b",
@@ -1096,52 +1186,94 @@ static OBLIG_RU_NOT_REQUIRED: LazyLock<Regex> = LazyLock::new(|| {
 static OBLIG_RU_MUST_NOT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:обязан\w*|долж\w*)\s+не\b|\bне\s+долж\w*\b|\bнельзя\b").expect("regex")
 });
+static OBLIG_EN_EPISTEMIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bmust\s+have\s+been\b").expect("regex"));
+static OBLIG_RU_EPISTEMIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:должно\s+быть|наверняка|похоже|видимо|вероятно|скорее\s+всего)\b")
+        .expect("regex")
+});
 static RECOM_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:should|recommended|ought to)\b").expect("regex"));
 static RECOM_RU: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:следует|стоит|рекоменд\w+|лучше|желательно)\b").expect("regex")
 });
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DriftIssue {
-    pub code: &'static str,
-    pub detail: String,
+fn fallback_split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if matches!(c, '.' | '!' | '?' | '…') {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, next)) = chars.peek() {
+                if matches!(next, '.' | '!' | '?' | '…') {
+                    end = j + next.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if chars.peek().is_none_or(|(_, next)| next.is_whitespace()) {
+                let piece = text[start..end].trim();
+                if !piece.is_empty() {
+                    out.push(piece.to_string());
+                }
+                start = end;
+            }
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
 }
 
-/// Flags likely polarity/modality drift candidates between EN source and RU translation.
-/// These are advisory candidates (never proof of an error on their own).
-pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
-    let mut issues = Vec::new();
-    let src_clean = NEG_EN_IDIOM_SKIP.replace_all(src, " ");
-    let en_neg = NEG_EN.find_iter(&src_clean).count();
-    let tgt_clean = NEG_RU_IDIOM_SKIP.replace_all(tgt, " ");
-    let ru_neg = NEG_RU.find_iter(&tgt_clean).count();
-    let ru_explicit = NEG_RU_EXPLICIT.find_iter(&tgt_clean).count();
-    if en_neg >= 1 && ru_neg == 0 {
-        issues.push(DriftIssue {
-            code: "DRIFT-NEG-DROP",
-            detail: format!("EN has {en_neg} negation(s), RU has 0"),
-        });
-    } else if en_neg == 0 && (ru_neg >= 3 || (ru_neg >= 2 && ru_explicit >= 1)) {
-        issues.push(DriftIssue {
-            code: "DRIFT-NEG-ADD",
-            detail: format!("EN has 0 negations, RU has {ru_neg}"),
-        });
+fn sentence_neg_drop(src: &str, tgt: &str, multi_sentence: bool) -> bool {
+    let src_clean = NEG_EN_DROP_SKIP.replace_all(src, " ");
+    let en_neg = if multi_sentence {
+        NEG_EN_EXPLICIT.find_iter(&src_clean).count()
+    } else {
+        NEG_EN.find_iter(&src_clean).count()
+    };
+    if en_neg == 0 {
+        return false;
     }
+    let tgt_clean = NEG_RU_IDIOM_SKIP.replace_all(tgt, " ");
+    let ru_explicit = NEG_RU_EXPLICIT.find_iter(&tgt_clean).count();
+    let ru_lexical = NEG_RU_LEXICAL_OK.find_iter(&tgt_clean).count();
+    let tgt_no_nonneg = NEG_RU_NE_PREFIX_NONNEG.replace_all(&tgt_clean, " ");
+    let ru_ne_prefix = NEG_RU_NE_PREFIX.find_iter(&tgt_no_nonneg).count();
+    if ru_explicit > 0 || ru_lexical > 0 || ru_ne_prefix > 0 {
+        return false;
+    }
+    // Allow `без`/`безо` only when every EN negation in the sentence is
+    // `without`/`lack*`/`no`, so `"He did not come." -> "Он пришёл без пальто."`
+    // is still caught while `"without trouble" -> "без забот"` stays quiet.
+    if NEG_RU_BEZ.is_match(&tgt_clean) {
+        let en_total = NEG_EN.find_iter(&src_clean).count();
+        let en_bez_ok = NEG_EN_WITHOUT_OR_NO.find_iter(&src_clean).count();
+        if en_bez_ok >= 1 && en_total == en_bez_ok {
+            return false;
+        }
+    }
+    true
+}
 
-    // Obligation vs recommendation are distinct modalities: `следует` never
-    // satisfies `must`, and `обязан` never satisfies `should`.
+fn modal_obligation_issue(src: &str, tgt: &str) -> Option<DriftIssue> {
     let en_must_not = OBLIG_EN_MUST_NOT.find_iter(src).count();
     let en_not_required = OBLIG_EN_NOT_REQUIRED.find_iter(src).count();
+    let en_epistemic = OBLIG_EN_EPISTEMIC.find_iter(src).count();
     let en_oblig_total = OBLIG_EN.find_iter(src).count();
-    let en_pos_oblig = en_oblig_total.saturating_sub(en_must_not + en_not_required);
+    let en_pos_oblig = en_oblig_total.saturating_sub(en_must_not + en_not_required + en_epistemic);
 
+    let ru_epistemic = OBLIG_RU_EPISTEMIC.find_iter(tgt).count();
     let ru_not_required = OBLIG_RU_NOT_REQUIRED.find_iter(tgt).count();
     let ru_must_not = OBLIG_RU_MUST_NOT.find_iter(tgt).count();
     let ru_oblig_total = OBLIG_RU.find_iter(tgt).count();
     let ru_pos_oblig = ru_oblig_total.saturating_sub(ru_not_required + ru_must_not);
 
-    if en_pos_oblig >= 1 && ru_pos_oblig == 0 {
+    if en_pos_oblig >= 1 && ru_pos_oblig == 0 && ru_epistemic == 0 {
         let detail = if ru_not_required >= 1 {
             "EN obligation negated in RU (не обязан / не требуется)"
         } else if ru_must_not >= 1 {
@@ -1149,12 +1281,14 @@ pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
         } else {
             "EN has obligation (must/have to/required), RU lacks obligation marker"
         };
-        issues.push(DriftIssue {
+        return Some(DriftIssue {
             code: "DRIFT-MODAL-OBLIG",
             detail: detail.into(),
         });
     }
-    if en_must_not >= 1 && ru_must_not == 0 {
+    let inferred =
+        en_must_not == 1 && possible_negative_inference(src) && RU_NEGATIVE_INFERENCE.is_match(tgt);
+    if en_must_not >= 1 && ru_must_not == 0 && !inferred {
         let detail = if ru_not_required >= 1 {
             "EN prohibition (must not) rendered as non-obligation (не обязан)"
         } else if ru_pos_oblig >= 1 {
@@ -1162,7 +1296,7 @@ pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
         } else {
             "EN prohibition (must not) lacks RU prohibition marker"
         };
-        issues.push(DriftIssue {
+        return Some(DriftIssue {
             code: "DRIFT-MODAL-OBLIG",
             detail: detail.into(),
         });
@@ -1175,12 +1309,128 @@ pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
         } else {
             "EN non-obligation (not required) lacks RU marker"
         };
-        issues.push(DriftIssue {
+        return Some(DriftIssue {
             code: "DRIFT-MODAL-OBLIG",
             detail: detail.into(),
         });
     }
-    if RECOM_EN.find_iter(src).count() >= 1 && RECOM_RU.find_iter(tgt).count() == 0 {
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriftIssue {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// Flags likely polarity/modality drift candidates between EN source and RU translation.
+/// These are advisory candidates (never proof of an error on their own).
+pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
+    let en = fallback_split_sentences(src);
+    let ru = fallback_split_sentences(tgt);
+    check_semantic_drift_parts(src, tgt, &en, &ru)
+}
+
+/// Sentence-aware variant used by the pipeline (`MorphEngine` sentence
+/// splitter), so a single lost `не` is not hidden by negation elsewhere in the
+/// paragraph.
+pub fn check_semantic_drift_with_morph(
+    src: &str,
+    tgt: &str,
+    morph: &MorphEngine,
+) -> Vec<DriftIssue> {
+    let en = morph.split_sentences_en(src);
+    let ru = morph.split_sentences_ru(tgt);
+    check_semantic_drift_parts(src, tgt, &en, &ru)
+}
+
+fn check_semantic_drift_parts(
+    src: &str,
+    tgt: &str,
+    en_sentences: &[String],
+    ru_sentences: &[String],
+) -> Vec<DriftIssue> {
+    let mut issues = Vec::new();
+    let aligned = en_sentences.len() == ru_sentences.len() && !en_sentences.is_empty();
+    if aligned {
+        for (en, ru) in en_sentences.iter().zip(ru_sentences) {
+            if choice_question(en) && RU_FACT_QUESTION.is_match(ru) && !RU_CHOICE.is_match(ru) {
+                issues.push(DriftIssue {
+                    code: "DRIFT-CHOICE",
+                    detail: "Проверьте, сохранился ли вопрос о выборе конкретного варианта.".into(),
+                });
+            }
+            if shot_without_outcome(en) && RU_FATAL_SHOT.is_match(ru) {
+                issues.push(DriftIssue {
+                    code: "DRIFT-SHOT-OUTCOME",
+                    detail: "Проверьте по контексту, подтверждена ли гибель от выстрела.".into(),
+                });
+            }
+        }
+    }
+    let src_clean = NEG_EN_IDIOM_SKIP.replace_all(src, " ");
+    let en_neg = NEG_EN.find_iter(&src_clean).count();
+    let tgt_clean = NEG_RU_IDIOM_SKIP.replace_all(tgt, " ");
+    let ru_neg = NEG_RU.find_iter(&tgt_clean).count();
+    let ru_explicit_legacy = NEG_RU_EXPLICIT_LEGACY.find_iter(&tgt_clean).count();
+
+    let multi = en_sentences.len() > 1;
+    if aligned {
+        let dropped = en_sentences
+            .iter()
+            .zip(ru_sentences)
+            .enumerate()
+            .find(|(_, (en, ru))| sentence_neg_drop(en, ru, multi));
+        if let Some((index, _)) = dropped {
+            let en_s = &en_sentences[index];
+            let en_clean_s = NEG_EN_DROP_SKIP.replace_all(en_s, " ");
+            let en_neg_s = NEG_EN.find_iter(&en_clean_s).count();
+            issues.push(DriftIssue {
+                code: "DRIFT-NEG-DROP",
+                detail: format!(
+                    "EN sentence {} has {en_neg_s} negation(s), RU dropped it (ru_explicit=0)",
+                    index + 1
+                ),
+            });
+        }
+    } else if sentence_neg_drop(src, tgt, false) {
+        issues.push(DriftIssue {
+            code: "DRIFT-NEG-DROP",
+            detail: format!("EN has {en_neg} negation(s), RU has 0 explicit negation"),
+        });
+    }
+    if en_neg == 0 && (ru_neg >= 3 || (ru_neg >= 2 && ru_explicit_legacy >= 1)) {
+        issues.push(DriftIssue {
+            code: "DRIFT-NEG-ADD",
+            detail: format!("EN has 0 negations, RU has {ru_neg}"),
+        });
+    }
+
+    // Obligation vs recommendation are distinct modalities: `следует` never
+    // satisfies `must`, and `обязан` never satisfies `should`.
+    if aligned {
+        let modal = en_sentences
+            .iter()
+            .zip(ru_sentences)
+            .enumerate()
+            .find_map(|(index, (en, ru))| {
+                modal_obligation_issue(en, ru).map(|issue| DriftIssue {
+                    detail: format!("{} (sentence {})", issue.detail, index + 1),
+                    ..issue
+                })
+            });
+        if let Some(issue) = modal {
+            issues.push(issue);
+        }
+    } else if let Some(issue) = modal_obligation_issue(src, tgt) {
+        issues.push(issue);
+    }
+    if RECOM_EN.is_match(src)
+        && !RECOM_RU.is_match(tgt)
+        && !(en_sentences.len() == 1
+            && choice_question(src)
+            && RECOM_EN.find_iter(src).count() == 1)
+    {
         issues.push(DriftIssue {
             code: "DRIFT-MODAL-RECOM",
             detail: "EN has recommendation (should/ought to), RU lacks recommendation marker"
@@ -1193,6 +1443,46 @@ pub fn check_semantic_drift(src: &str, tgt: &str) -> Vec<DriftIssue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_choice_and_outcome_require_local_evidence() {
+        let has = |en, ru, code| check_semantic_drift(en, ru).iter().any(|f| f.code == code);
+        let modal = "DRIFT-MODAL-OBLIG";
+        for ru in [
+            "Она его, видимо, ещё не знает.",
+            "Она, должно быть, его не знает.",
+            "Она, видно, не знает его.",
+        ] {
+            assert!(!has("She must not know him.", ru, modal), "{ru}");
+        }
+        assert!(has("She must not know him.", "Она его знает.", modal));
+        assert!(has("You must not leave.", "Ты, видимо, не знаешь.", modal));
+        assert!(has("You must not leave.", "Ты не обязан уходить.", modal));
+        let en = "Should the store in which he was shot make a difference?";
+        let ru = "Важно ли то, что его застрелили в магазине?";
+        assert!(has(en, ru, "DRIFT-CHOICE"));
+        assert!(has(en, ru, "DRIFT-SHOT-OUTCOME"));
+        assert!(!has(
+            en,
+            "Важно ли, в каком магазине в него стреляли?",
+            "DRIFT-CHOICE"
+        ));
+        assert!(!has(
+            "He was shot dead.",
+            "Его застрелили.",
+            "DRIFT-SHOT-OUTCOME"
+        ));
+        assert!(!has(
+            "He was shot.",
+            "В него стреляли.",
+            "DRIFT-SHOT-OUTCOME"
+        ));
+        assert!(!has(
+            "Does it matter that he left?",
+            "Важно ли то, что он ушёл?",
+            "DRIFT-CHOICE"
+        ));
+    }
 
     #[test]
     fn lit07_mirrored_calque_stays_visible() {
@@ -1236,6 +1526,22 @@ mod tests {
             chain.iter().any(|f| f.code == "CALQUE-LONG-NOUN-CHAIN"),
             "4+ NOUN+Gen must be flagged: {chain:?}"
         );
+    }
+
+    #[test]
+    fn refrain_exempts_only_the_mirrored_words() {
+        let src = "I remember how we met. I remember how we left. He repeated it.";
+        let tgt = "Я вспоминаю встречу. Я вспоминаю дорогу. Он повторил повторение.";
+        let allowed = ["en:i remember how".to_owned()];
+        let pairs = crate::literary::motifs::mirrored_positions(src, tgt, &allowed);
+        assert!(
+            check_cognate_repeats(tgt, None, false, &[])
+                .iter()
+                .any(|r| r.snippet.contains("вспоминаю"))
+        );
+        let checked = check_cognate_repeats(tgt, None, false, &pairs);
+        assert!(!checked.iter().any(|r| r.snippet.contains("вспоминаю")));
+        assert!(checked.iter().any(|r| r.snippet.contains("повтор")));
     }
 
     #[test]
@@ -1476,5 +1782,111 @@ mod tests {
             codes("He did not come.", "Как бы то ни было, он пришёл.")
                 .contains(&"DRIFT-NEG-DROP")
         );
+    }
+
+    #[test]
+    fn cal01_single_neg_drop_not_masked_by_soft_words() {
+        let codes = |src: &str, tgt: &str| -> Vec<&'static str> {
+            check_semantic_drift(src, tgt)
+                .into_iter()
+                .map(|i| i.code)
+                .collect()
+        };
+        // `вместо`, `без`, and `недо*` must not hide a dropped `не`.
+        for masked in [
+            "Он пришёл вместо брата.",
+            "Он пришёл без пальто.",
+            "Он пришёл, несмотря на недостаток времени.",
+        ] {
+            assert!(
+                codes("He did not come.", masked).contains(&"DRIFT-NEG-DROP"),
+                "{masked}"
+            );
+        }
+        // A different sentence's explicit `не` must not hide a single dropped one.
+        let multi = codes(
+            "He did not come. He did not write.",
+            "Он не пришёл. Он отправил письмо без адреса.",
+        );
+        assert!(multi.contains(&"DRIFT-NEG-DROP"), "{multi:?}");
+        assert!(
+            !codes(
+                "He did not come. He did not write.",
+                "Он не пришёл. Он не написал письма."
+            )
+            .contains(&"DRIFT-NEG-DROP")
+        );
+        // Soft-but-valid lexical equivalents (`лишён`, `отсутствует`, `едва ли`) stay quiet.
+        assert!(!codes("He lacks money.", "Он лишён денег.").contains(&"DRIFT-NEG-DROP"));
+        // Matched `without` -> `без` stays quiet (unlike `did not` -> `без`).
+        assert!(
+            !codes(
+                "Things were bad enough without extra trouble.",
+                "Дела были плохи и без лишних забот."
+            )
+            .contains(&"DRIFT-NEG-DROP")
+        );
+        assert!(
+            !codes(
+                "I barely managed to hold back. He smiled.",
+                "Я еле-еле сдержался. Он улыбнулся."
+            )
+            .contains(&"DRIFT-NEG-DROP")
+        );
+        // Russian negative concord is never DRIFT-NEG-ADD.
+        assert!(codes("Nobody came.", "Никто не пришёл.").is_empty());
+        // `not only` / `не только` stays quiet.
+        assert!(
+            !codes(
+                "Not only did he come, but he stayed.",
+                "Он не только пришёл, но и остался."
+            )
+            .contains(&"DRIFT-NEG-DROP")
+        );
+        // Already-negative English verbs stay matched.
+        assert!(codes("He cannot speak and hardly moves.", "Он не говорит и едва движется.").is_empty());
+        // Morph-based variant agrees on the multi-sentence case.
+        let morph = MorphEngine::bundled().expect("morph");
+        assert!(
+            check_semantic_drift_with_morph(
+                "He did not come. He did not write.",
+                "Он не пришёл. Он отправил письмо без адреса.",
+                &morph,
+            )
+            .iter()
+            .any(|i| i.code == "DRIFT-NEG-DROP")
+        );
+    }
+
+    #[test]
+    fn cal04_modality_must_be_and_permission_drift() {
+        let codes = |src: &str, tgt: &str| -> Vec<&'static str> {
+            check_semantic_drift(src, tgt)
+                .into_iter()
+                .map(|i| i.code)
+                .collect()
+        };
+        // `must be`/`must` weakened to permission/advice is caught per sentence.
+        assert!(codes("You must be quiet.", "Вам можно помолчать.").contains(&"DRIFT-MODAL-OBLIG"));
+        assert!(
+            codes("You must go.", "Тебе следует пойти.").contains(&"DRIFT-MODAL-OBLIG")
+        );
+        let masked = codes(
+            "You must go. You must be quiet.",
+            "Вам можно пойти. Здесь надо соблюдать тишину.",
+        );
+        assert!(masked.contains(&"DRIFT-MODAL-OBLIG"), "{masked:?}");
+        // Epistemic must stays quiet with epistemic RU hedges.
+        for epistemic in ["Он, должно быть, устал.", "Он, наверняка, устал.", "Он, похоже, устал.", "Он, видимо, устал."] {
+            assert!(
+                !codes("He must be tired.", epistemic).contains(&"DRIFT-MODAL-OBLIG"),
+                "{epistemic}"
+            );
+        }
+        assert!(
+            !codes("He must have been tired.", "Он устал.").contains(&"DRIFT-MODAL-OBLIG")
+        );
+        // Prohibition vs non-obligation remains distinct.
+        assert!(codes("You must not go.", "Ты не обязан идти.").contains(&"DRIFT-MODAL-OBLIG"));
     }
 }

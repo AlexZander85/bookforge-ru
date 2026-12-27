@@ -73,7 +73,7 @@ ocr-rten = ["bookforge-pdf/ocr-rten"]
 pdf-hayro = ["bookforge-pdf/pdf-hayro"]
 # Optional all-in-one build: embed all 4 local model files (18.62 MB, CC BY-SA 4.0)
 # directly inside `bookforge.exe`. Requires `models/` to be present at build time.
-embed-models = ["bookforge-pdf/embed-models"]
+embed-models = ["bookforge-pdf/embed-models", "bookforge-ru-qa/embed-idiom-syntax"]
 # Optional embedded pre-cleaned & gzipped master glossary (2.54 MB, 2662284 bytes, 161163 rows).
 embed-glossary = ["bookforge-ru-qa/embed-glossary"]
 # Terminal UI (`--ui tui` and the `watch` command). Default-on; build with

@@ -403,6 +403,7 @@ dependencies = [
  "ensyntax",
  "flate2",
  "regex",
+ "regex-syntax",
  "rumorph",
  "rusyntax",
  "serde",
